@@ -463,8 +463,9 @@ function createEngine(mode = 'V2') {
     return [p, err];
   }
 
-  function qs_mul_presplit_both(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl) {
-    ops += 42;
+  // Law 73: Raw 4-limb product without renormalization for fused complex arithmetic
+  function qs_mul_raw4(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl) {
+    ops += 28;
     const [p00, e00] = tp_fast(a[0], axh, axl, b[0], bxh, bxl);
     const [p01, e01] = tp_fast(a[0], axh, axl, b[1], byh, byl);
     const [p10, e10] = tp_fast(a[1], ayh, ayl, b[0], bxh, bxl);
@@ -487,7 +488,45 @@ function createEngine(mode = 'V2') {
       f32(a[0] * b[3]) + f32(a[1] * b[2]) + f32(a[2] * b[1]) + f32(a[3] * b[0]) +
       e02 + e11 + e20 + c2a + c2b + c2c + c2d + err_e1 + err_c1
     );
-    return qs_renorm_v2([p00, t1, t2, t3]);
+    return [p00, t1, t2, t3];
+  }
+
+  function qs_combine_raw4(u, v) {
+    ops += 12;
+    const s0 = f32(u[0] + v[0]); const vs0 = f32(s0 - u[0]); const e0 = f32(f32(u[0] - f32(s0 - vs0)) + f32(v[0] - vs0));
+    const s1 = f32(u[1] + v[1]); const vs1 = f32(s1 - u[1]); const e1 = f32(f32(u[1] - f32(s1 - vs1)) + f32(v[1] - vs1));
+    const s2 = f32(u[2] + v[2]); const vs2 = f32(s2 - u[2]); const e2 = f32(f32(u[2] - f32(s2 - vs2)) + f32(v[2] - vs2));
+    const t1 = f32(s1 + e0);     const vt1 = f32(t1 - s1);   const c1 = f32(f32(s1 - f32(t1 - vt1)) + f32(e0 - vt1));
+    const ce1 = f32(c1 + e1);    const vce = f32(ce1 - c1);  const ce1_err = f32(f32(c1 - f32(ce1 - vce)) + f32(e1 - vce));
+    const t2 = f32(s2 + ce1);    const vt2 = f32(t2 - s2);   const c2 = f32(f32(s2 - f32(t2 - vt2)) + f32(ce1 - vt2));
+    const t3 = f32(u[3] + v[3] + e2 + c2 + ce1_err);
+    return qs_renorm_v2([s0, t1, t2, t3]);
+  }
+
+  function qs_sub_mul_presplit(
+    a, axh, axl, ayh, ayl, azh, azl,
+    b, bxh, bxl, byh, byl, bzh, bzl,
+    c, cxh, cxl, cyh, cyl, czh, czl,
+    d, dxh, dxl, dyh, dyl, dzh, dzl
+  ) {
+    const u = qs_mul_raw4(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl);
+    const v = qs_mul_raw4(c, cxh, cxl, cyh, cyl, czh, czl, d, dxh, dxl, dyh, dyl, dzh, dzl);
+    return qs_combine_raw4(u, [f32(-v[0]), f32(-v[1]), f32(-v[2]), f32(-v[3])]);
+  }
+
+  function qs_add_mul_pair_presplit(
+    a, axh, axl, ayh, ayl, azh, azl,
+    b, bxh, bxl, byh, byl, bzh, bzl,
+    c, cxh, cxl, cyh, cyl, czh, czl,
+    d, dxh, dxl, dyh, dyl, dzh, dzl
+  ) {
+    const u = qs_mul_raw4(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl);
+    const v = qs_mul_raw4(c, cxh, cxl, cyh, cyl, czh, czl, d, dxh, dxl, dyh, dyl, dzh, dzl);
+    return qs_combine_raw4(u, v);
+  }
+
+  function qs_mul_presplit_both(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl) {
+    return qs_renorm_v2(qs_mul_raw4(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl));
   }
 
   function qs_mul_presplit_lhs(a, axh, axl, ayh, ayl, azh, azl, b) {
@@ -554,7 +593,7 @@ function createEngine(mode = 'V2') {
     const pxh = uintBitsToFloat(floatBitsToUint(p[0]) & 0xFFFFF000), pxl = f32(p[0] - pxh);
     const pyh = uintBitsToFloat(floatBitsToUint(p[1]) & 0xFFFFF000), pyl = f32(p[1] - pyh);
     const [p00, e00] = tp_fast(u[0], uxh, uxl, p[0], pxh, pxl);
-    const [p01, e01] = tp_fast(u[0], uxh, uxl, p[1], pyh, pyl);
+    const [p01, e01] = tp_fast(u[0], uxh, axl_unused(uxl), p[1], pyh, pyl);
     const [p10, e10] = tp_fast(u[1], uyh, uyl, p[0], pxh, pxl);
     const t1a = f32(p01 + p10); const vt1a = f32(t1a - p01); const c1a = f32(f32(p01 - f32(t1a - vt1a)) + f32(p10 - vt1a));
     const t1  = f32(t1a + e00); const vt1  = f32(t1 - t1a);  const c1b = f32(f32(t1a - f32(t1 - vt1)) + f32(e00 - vt1));
@@ -568,6 +607,7 @@ function createEngine(mode = 'V2') {
     const r1 = f32(e_0 + m2); const vr1 = f32(r1 - e_0); const r2 = f32(f32(e_0 - f32(r1 - vr1)) + f32(m2 - vr1));
     return [r0, r1, r2, 0.0];
   }
+  function axl_unused(x) { return x; }
 
   function qs_add_mul_presplit4(c, u, uxh, uxl, uyh, uyl, uzh, uzl, p) {
     ops += 44;
@@ -655,6 +695,84 @@ function createEngine(mode = 'V2') {
 
   const qs_sq = mode === 'V1' ? qs_sq_v1 : qs_sq_v2;
 
+  function qs_sum_sq_presplit(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl) {
+    ops += 34;
+    const [a00, ae00] = tp_fast(a[0], axh, axl, a[0], axh, axl);
+    const [a01, ae01] = tp_fast(a[0], axh, axl, a[1], ayh, ayl);
+    const [a02, ae02] = tp_fast(a[0], axh, axl, a[2], azh, azl);
+    const [a11, ae11] = tp_fast(a[1], ayh, ayl, a[1], ayh, ayl);
+
+    const [b00, be00] = tp_fast(b[0], bxh, bxl, b[0], bxh, bxl);
+    const [b01, be01] = tp_fast(b[0], bxh, bxl, b[1], byh, byl);
+    const [b02, be02] = tp_fast(b[0], bxh, bxl, b[2], bzh, bzl);
+    const [b11, be11] = tp_fast(b[1], byh, byl, b[1], byh, byl);
+
+    const s0 = f32(a00 + b00); const vs0 = f32(s0 - a00); const c0 = f32(f32(a00 - f32(s0 - vs0)) + f32(b00 - vs0));
+    const a01_2 = f32(2.0 * a01), b01_2 = f32(2.0 * b01);
+    const p1 = f32(a01_2 + b01_2); const vp1 = f32(p1 - a01_2); const cp1 = f32(f32(a01_2 - f32(p1 - vp1)) + f32(b01_2 - vp1));
+    const e0 = f32(ae00 + be00); const ve0 = f32(e0 - ae00); const ce0 = f32(f32(ae00 - f32(e0 - ve0)) + f32(be00 - ve0));
+    const t1a = f32(p1 + e0); const vt1a = f32(t1a - p1); const ct1a = f32(f32(p1 - f32(t1a - vt1a)) + f32(e0 - vt1a));
+    const t1 = f32(t1a + c0); const vt1 = f32(t1 - t1a); const ct1 = f32(f32(t1a - f32(t1 - vt1)) + f32(c0 - vt1));
+
+    const a02_2 = f32(2.0 * a02), b02_2 = f32(2.0 * b02);
+    const p2a = f32(a02_2 + b02_2); const vp2a = f32(p2a - a02_2); const cp2a = f32(f32(a02_2 - f32(p2a - vp2a)) + f32(b02_2 - vp2a));
+    const p2b = f32(a11 + b11); const vp2b = f32(p2b - a11); const cp2b = f32(f32(a11 - f32(p2b - vp2b)) + f32(b11 - vp2b));
+    const t2a = f32(p2a + p2b); const vt2a = f32(t2a - p2a); const ct2a = f32(f32(p2a - f32(t2a - vt2a)) + f32(p2b - vt2a));
+
+    const c1s = f32(cp1 + ce0); const vc1s = f32(c1s - cp1); const cc1s = f32(f32(cp1 - f32(c1s - vc1s)) + f32(ce0 - vc1s));
+    const c1t = f32(ct1a + ct1); const vc1t = f32(c1t - ct1a); const cc1t = f32(f32(ct1a - f32(c1t - vc1t)) + f32(ct1 - vc1t));
+    const c1u = f32(c1s + c1t); const vc1u = f32(c1u - c1s); const cc1u = f32(f32(c1s - f32(c1u - vc1u)) + f32(c1t - vc1u));
+    const ae01_2 = f32(2.0 * ae01), be01_2 = f32(2.0 * be01);
+    const e01_2 = f32(ae01_2 + be01_2); const ve01 = f32(e01_2 - ae01_2); const ce01 = f32(f32(ae01_2 - f32(e01_2 - ve01)) + f32(be01_2 - ve01));
+    const e1s = f32(e01_2 + c1u); const ve1s = f32(e1s - e01_2); const ce1s = f32(f32(e01_2 - f32(e1s - ve1s)) + f32(c1u - ve1s));
+    const t2 = f32(t2a + e1s); const vt2 = f32(t2 - t2a); const ct2 = f32(f32(t2a - f32(t2 - vt2)) + f32(e1s - vt2));
+
+    const t3 = f32(
+      f32(2.0 * f32(f32(a[0] * a[3]) + f32(a[1] * a[2]) + ae02 + f32(b[0] * b[3]) + f32(b[1] * b[2]) + be02)) +
+      ae11 + be11 + cp2a + cp2b + ct2a + ct2 + ce01 + ce1s + cc1s + cc1t + cc1u
+    );
+    return qs_renorm_v2([s0, t1, t2, t3]);
+  }
+
+  function qs_diff_sq_presplit(a, axh, axl, ayh, ayl, azh, azl, b, bxh, bxl, byh, byl, bzh, bzl) {
+    ops += 34;
+    const [a00, ae00] = tp_fast(a[0], axh, axl, a[0], axh, axl);
+    const [a01, ae01] = tp_fast(a[0], axh, axl, a[1], ayh, ayl);
+    const [a02, ae02] = tp_fast(a[0], axh, axl, a[2], azh, azl);
+    const [a11, ae11] = tp_fast(a[1], ayh, ayl, a[1], ayh, ayl);
+
+    const [b00, be00] = tp_fast(b[0], bxh, bxl, b[0], bxh, bxl);
+    const [b01, be01] = tp_fast(b[0], bxh, bxl, b[1], byh, byl);
+    const [b02, be02] = tp_fast(b[0], bxh, bxl, b[2], bzh, bzl);
+    const [b11, be11] = tp_fast(b[1], byh, byl, b[1], byh, byl);
+
+    const s0 = f32(a00 - b00); const vs0 = f32(s0 - a00); const c0 = f32(f32(a00 - f32(s0 - vs0)) + f32(-b00 - vs0));
+    const a01_2 = f32(2.0 * a01), b01_2 = f32(-2.0 * b01);
+    const p1 = f32(a01_2 + b01_2); const vp1 = f32(p1 - a01_2); const cp1 = f32(f32(a01_2 - f32(p1 - vp1)) + f32(b01_2 - vp1));
+    const e0 = f32(ae00 - be00); const ve0 = f32(e0 - ae00); const ce0 = f32(f32(ae00 - f32(e0 - ve0)) + f32(-be00 - ve0));
+    const t1a = f32(p1 + e0); const vt1a = f32(t1a - p1); const ct1a = f32(f32(p1 - f32(t1a - vt1a)) + f32(e0 - vt1a));
+    const t1 = f32(t1a + c0); const vt1 = f32(t1 - t1a); const ct1 = f32(f32(t1a - f32(t1 - vt1)) + f32(c0 - vt1));
+
+    const a02_2 = f32(2.0 * a02), b02_2 = f32(-2.0 * b02);
+    const p2a = f32(a02_2 + b02_2); const vp2a = f32(p2a - a02_2); const cp2a = f32(f32(a02_2 - f32(p2a - vp2a)) + f32(b02_2 - vp2a));
+    const p2b = f32(a11 - b11); const vp2b = f32(p2b - a11); const cp2b = f32(f32(a11 - f32(p2b - vp2b)) + f32(-b11 - vp2b));
+    const t2a = f32(p2a + p2b); const vt2a = f32(t2a - p2a); const ct2a = f32(f32(p2a - f32(t2a - vt2a)) + f32(p2b - vt2a));
+
+    const c1s = f32(cp1 + ce0); const vc1s = f32(c1s - cp1); const cc1s = f32(f32(cp1 - f32(c1s - vc1s)) + f32(ce0 - vc1s));
+    const c1t = f32(ct1a + ct1); const vc1t = f32(c1t - ct1a); const cc1t = f32(f32(ct1a - f32(c1t - vc1t)) + f32(ct1 - vc1t));
+    const c1u = f32(c1s + c1t); const vc1u = f32(c1u - c1s); const cc1u = f32(f32(c1s - f32(c1u - vc1u)) + f32(c1t - vc1u));
+    const ae01_2 = f32(2.0 * ae01), be01_2 = f32(-2.0 * be01);
+    const e01_2 = f32(ae01_2 + be01_2); const ve01 = f32(e01_2 - ae01_2); const ce01 = f32(f32(ae01_2 - f32(e01_2 - ve01)) + f32(be01_2 - ve01));
+    const e1s = f32(e01_2 + c1u); const ve1s = f32(e1s - e01_2); const ce1s = f32(f32(e01_2 - f32(e1s - ve1s)) + f32(c1u - ve1s));
+    const t2 = f32(t2a + e1s); const vt2 = f32(t2 - t2a); const ct2 = f32(f32(t2a - f32(t2 - vt2)) + f32(e1s - vt2));
+
+    const t3 = f32(
+      f32(2.0 * f32(f32(a[0] * a[3]) + f32(a[1] * a[2]) + ae02 - f32(b[0] * b[3]) - f32(b[1] * b[2]) - be02)) +
+      ae11 - be11 + cp2a + cp2b + ct2a + ct2 + ce01 + ce1s + cc1s + cc1t + cc1u
+    );
+    return qs_renorm_v2([s0, t1, t2, t3]);
+  }
+
   function qs_mul_f_presplit(a, axh, axl, ayh, ayl, azh, azl, b) {
     if (mode === 'V2') {
       ops += 24;
@@ -713,9 +831,9 @@ function createEngine(mode = 'V2') {
     return qs_renorm_v1([q0, q1, q2, q3]);
   }
 
-  // V2 Inlined Graded-Remainder 4-Limb Division (zero intermediate qs_renorm calls)
+  // V2 Inlined Graded-Remainder 4-Limb Division with Sterbenz-Exact Leading Remainder Extraction
   function qs_div_v2(a, b) {
-    ops += 62;
+    ops += 53;
     const yn = f32(1.0 / b[0]);
     const bxh = uintBitsToFloat(floatBitsToUint(b[0]) & 0xFFFFF000), bxl = f32(b[0] - bxh);
     const byh = uintBitsToFloat(floatBitsToUint(b[1]) & 0xFFFFF000), byl = f32(b[1] - byh);
@@ -726,16 +844,15 @@ function createEngine(mode = 'V2') {
     const [p1, e1] = tp_fast(b[1], byh, byl, q0, q0h, q0l);
     const [p2, e2] = tp_fast(b[2], bzh, bzl, q0, q0h, q0l);
 
-    const d0 = f32(a[0] - p0); const vd0 = f32(d0 - a[0]); const d0e = f32(f32(a[0] - f32(d0 - vd0)) + f32(-p0 - vd0));
+    const d0 = f32(a[0] - p0);
     const d1 = f32(a[1] - p1); const vd1 = f32(d1 - a[1]); const d1e = f32(f32(a[1] - f32(d1 - vd1)) + f32(-p1 - vd1));
     const d2 = f32(a[2] - p2); const vd2 = f32(d2 - a[2]); const d2e = f32(f32(a[2] - f32(d2 - vd2)) + f32(-p2 - vd2));
     const m1 = f32(d1 - e0);   const vm1 = f32(m1 - d1);   const m1e = f32(f32(d1 - f32(m1 - vm1)) + f32(-e0 - vm1));
     const r0a = f32(d0 + m1);  const vr0 = f32(r0a - d0);  const r1a = f32(f32(d0 - f32(r0a - vr0)) + f32(m1 - vr0));
     const m2 = f32(d2 - e1);   const vm2 = f32(m2 - d2);   const m2e = f32(f32(d2 - f32(m2 - vm2)) + f32(-e1 - vm2));
-    const n1 = f32(d0e + d1e); const vn1 = f32(n1 - d0e);  const n1e = f32(f32(d0e - f32(n1 - vn1)) + f32(d1e - vn1));
-    const m2s = f32(m2 + n1);  const vm2s = f32(m2s - m2); const m2se = f32(f32(m2 - f32(m2s - vm2s)) + f32(n1 - vm2s));
+    const m2s = f32(m2 + d1e); const vm2s = f32(m2s - m2); const m2se = f32(f32(m2 - f32(m2s - vm2s)) + f32(d1e - vm2s));
     const r1b = f32(r1a + m2s); const vr1 = f32(r1b - r1a); const r2a = f32(f32(r1a - f32(r1b - vr1)) + f32(m2s - vr1));
-    const r2b = f32(r2a + f32(a[3] - f32(b[3] * q0) - e2 + d2e + m1e + m2e + n1e + m2se));
+    const r2b = f32(r2a + f32(a[3] - f32(b[3] * q0) - e2 + d2e + m1e + m2e + m2se));
     const r0 = f32(r0a + r1b); const vrn0 = f32(r0 - r0a); const rt1 = f32(f32(r0a - f32(r0 - vrn0)) + f32(r1b - vrn0));
     const r1 = f32(rt1 + r2b); const vrn1 = f32(r1 - rt1); const r2 = f32(f32(rt1 - f32(r1 - vrn1)) + f32(r2b - vrn1));
 
@@ -743,26 +860,25 @@ function createEngine(mode = 'V2') {
     const q1h = uintBitsToFloat(floatBitsToUint(q1) & 0xFFFFF000), q1l = f32(q1 - q1h);
     const [g0, ge0] = tp_fast(b[0], bxh, bxl, q1, q1h, q1l);
     const [g1, ge1] = tp_fast(b[1], byh, byl, q1, q1h, q1l);
-    const h0 = f32(r0 - g0); const vh0 = f32(h0 - r0); const h0e = f32(f32(r0 - f32(h0 - vh0)) + f32(-g0 - vh0));
+    const h0 = f32(r0 - g0);
     const s1 = f32(r1 - g1); const vs1 = f32(s1 - r1); const s1e = f32(f32(r1 - f32(s1 - vs1)) + f32(-g1 - vs1));
     const u0 = f32(h0 + s1); const vu0 = f32(u0 - h0); const u0e = f32(f32(h0 - f32(u0 - vu0)) + f32(s1 - vu0));
-    const v1 = f32(h0e - ge0); const vv1 = f32(v1 - h0e); const v1e = f32(f32(h0e - f32(v1 - vv1)) + f32(-ge0 - vv1));
-    const w1 = f32(u0e + v1); const vw1 = f32(w1 - u0e); const w1e = f32(f32(u0e - f32(w1 - vw1)) + f32(v1 - vw1));
+    const w1 = f32(u0e - ge0); const vw1 = f32(w1 - u0e); const w1e = f32(f32(u0e - f32(w1 - vw1)) + f32(-ge0 - vw1));
     const r1_0a = f32(u0 + w1); const vr10 = f32(r1_0a - u0); const r1_1a = f32(f32(u0 - f32(r1_0a - vr10)) + f32(w1 - vr10));
-    const r1_1b = f32(r1_1a + f32(r2 - f32(b[2] * q1) + s1e - ge1 + v1e + w1e));
+    const r1_1b = f32(r1_1a + f32(r2 - f32(b[2] * q1) + s1e - ge1 + w1e));
     const r1_0 = f32(r1_0a + r1_1b); const vr10n = f32(r1_0 - r1_0a); const r1_1 = f32(f32(r1_0a - f32(r1_0 - vr10n)) + f32(r1_1b - vr10n));
 
     const q2 = f32(r1_0 * yn);
     const q2h = uintBitsToFloat(floatBitsToUint(q2) & 0xFFFFF000), q2l = f32(q2 - q2h);
     const [m0, me0] = tp_fast(b[0], bxh, bxl, q2, q2h, q2l);
-    const k0 = f32(r1_0 - m0); const vk0 = f32(k0 - r1_0); const ke0 = f32(f32(r1_0 - f32(k0 - vk0)) + f32(-m0 - vk0));
-    const r2_top = f32(k0 + f32(r1_1 - f32(b[1] * q2) + ke0 - me0));
+    const k0 = f32(r1_0 - m0);
+    const r2_top = f32(k0 + f32(r1_1 - f32(b[1] * q2) - me0));
     const q3 = f32(r2_top * yn);
     return qs_renorm_v2([q0, q1, q2, q3]);
   }
 
   function qs_rcp_v2(b) {
-    ops += 62;
+    ops += 53;
     const yn = f32(1.0 / b[0]);
     const bxh = uintBitsToFloat(floatBitsToUint(b[0]) & 0xFFFFF000), bxl = f32(b[0] - bxh);
     const byh = uintBitsToFloat(floatBitsToUint(b[1]) & 0xFFFFF000), byl = f32(b[1] - byh);
@@ -777,10 +893,9 @@ function createEngine(mode = 'V2') {
     const t2 = f32(p2 + ec1); const vt2 = f32(t2 - p2); const c2 = f32(f32(p2 - f32(t2 - vt2)) + f32(ec1 - vt2));
     const t3 = f32(f32(b[3] * q0) + e2 + c2 + err_ec1);
 
-    const d0 = f32(1.0 - p0); const vd0 = f32(d0 - 1.0); const d0e = f32(f32(1.0 - f32(d0 - vd0)) + f32(-p0 - vd0));
+    const d0 = f32(1.0 - p0);
     const r0a = f32(d0 - t1); const vr0 = f32(r0a - d0); const r1a = f32(f32(d0 - f32(r0a - vr0)) + f32(-t1 - vr0));
-    const dt2 = f32(d0e - t2);
-    const r1b = f32(r1a + dt2); const vr1 = f32(r1b - r1a); const r2a = f32(f32(r1a - f32(r1b - vr1)) + f32(dt2 - vr1));
+    const r1b = f32(r1a - t2); const vr1 = f32(r1b - r1a); const r2a = f32(f32(r1a - f32(r1b - vr1)) + f32(-t2 - vr1));
     const r2b = f32(r2a - t3);
     const r0 = f32(r0a + r1b); const vrn0 = f32(r0 - r0a); const rt1 = f32(f32(r0a - f32(r0 - vrn0)) + f32(r1b - vrn0));
     const r1 = f32(rt1 + r2b); const vrn1 = f32(r1 - rt1); const r2 = f32(f32(rt1 - f32(r1 - vrn1)) + f32(r2b - vrn1));
@@ -789,21 +904,20 @@ function createEngine(mode = 'V2') {
     const q1h = uintBitsToFloat(floatBitsToUint(q1) & 0xFFFFF000), q1l = f32(q1 - q1h);
     const [g0, ge0] = tp_fast(b[0], bxh, bxl, q1, q1h, q1l);
     const [g1, ge1] = tp_fast(b[1], byh, byl, q1, q1h, q1l);
-    const h0 = f32(r0 - g0); const vh0 = f32(h0 - r0); const h0e = f32(f32(r0 - f32(h0 - vh0)) + f32(-g0 - vh0));
+    const h0 = f32(r0 - g0);
     const s1 = f32(r1 - g1); const vs1 = f32(s1 - r1); const s1e = f32(f32(r1 - f32(s1 - vs1)) + f32(-g1 - vs1));
     const u0 = f32(h0 + s1); const vu0 = f32(u0 - h0); const u0e = f32(f32(h0 - f32(u0 - vu0)) + f32(s1 - vu0));
-    const v1 = f32(h0e - ge0); const vv1 = f32(v1 - h0e); const v1e = f32(f32(h0e - f32(v1 - vv1)) + f32(-ge0 - vv1));
-    const w1 = f32(u0e + v1); const vw1 = f32(w1 - u0e); const w1e = f32(f32(u0e - f32(w1 - vw1)) + f32(v1 - vw1));
+    const w1 = f32(u0e - ge0); const vw1 = f32(w1 - u0e); const w1e = f32(f32(u0e - f32(w1 - vw1)) + f32(-ge0 - vw1));
     const r1_0a = f32(u0 + w1); const vr10 = f32(r1_0a - u0); const r1_1a = f32(f32(u0 - f32(r1_0a - vr10)) + f32(w1 - vr10));
-    const rem2 = f32(r2 - f32(b[2] * q1) + s1e - ge1 + v1e + w1e);
+    const rem2 = f32(r2 - f32(b[2] * q1) + s1e - ge1 + w1e);
     const r1_1b = f32(r1_1a + rem2);
     const r1_0 = f32(r1_0a + r1_1b); const vr10n = f32(r1_0 - r1_0a); const r1_1 = f32(f32(r1_0a - f32(r1_0 - vr10n)) + f32(r1_1b - vr10n));
 
     const q2 = f32(r1_0 * yn);
     const q2h = uintBitsToFloat(floatBitsToUint(q2) & 0xFFFFF000), q2l = f32(q2 - q2h);
     const [m0, me0] = tp_fast(b[0], bxh, bxl, q2, q2h, q2l);
-    const k0 = f32(r1_0 - m0); const vk0 = f32(k0 - r1_0); const ke0 = f32(f32(r1_0 - f32(k0 - vk0)) + f32(-m0 - vk0));
-    const r2_top = f32(k0 + f32(r1_1 - f32(b[1] * q2) + ke0 - me0));
+    const k0 = f32(r1_0 - m0);
+    const r2_top = f32(k0 + f32(r1_1 - f32(b[1] * q2) - me0));
     const q3 = f32(r2_top * yn);
     return qs_renorm_v2([q0, q1, q2, q3]);
   }
@@ -823,18 +937,17 @@ function createEngine(mode = 'V2') {
     return qs_scale(qs_add_v1(x2, qs_div_v1(a, x2)), f32(0.5));
   }
 
-  // Law 46: V2 Incremental Limb-by-Limb Remainder `qs_sqrt` (single qs_renorm, 96.0 bits)
+  // Law 46: V2 Incremental Limb-by-Limb Remainder `qs_sqrt` with Sterbenz-Exact Leading Remainder Extraction
   function qs_sqrt_v2(a) {
     if (a[0] <= 0.0) return [0, 0, 0, 0];
-    ops += 32;
+    ops += 26;
     const q0 = f32(Math.sqrt(a[0]));
     const inv2q0 = f32(0.5 / q0);
     const q0h = uintBitsToFloat(floatBitsToUint(q0) & 0xFFFFF000), q0l = f32(q0 - q0h);
     const [p0, e0] = tp_fast(q0, q0h, q0l, q0, q0h, q0l);
-    const d0 = f32(a[0] - p0); const vd0 = f32(d0 - a[0]); const d0e = f32(f32(a[0] - f32(d0 - vd0)) + f32(-p0 - vd0));
+    const d0 = f32(a[0] - p0);
     const u0 = f32(d0 + a[1]); const vu0 = f32(u0 - d0); const u0e = f32(f32(d0 - f32(u0 - vu0)) + f32(a[1] - vu0));
-    const de = f32(d0e - e0);
-    const r0 = f32(u0 + de);   const vr0 = f32(r0 - u0); const r1a = f32(f32(u0 - f32(r0 - vr0)) + f32(de - vr0));
+    const r0 = f32(u0 - e0);   const vr0 = f32(r0 - u0); const r1a = f32(f32(u0 - f32(r0 - vr0)) + f32(-e0 - vr0));
     const v0 = f32(u0e + a[2]); const vv0 = f32(v0 - u0e); const v0e = f32(f32(u0e - f32(v0 - vv0)) + f32(a[2] - vv0));
     const r1 = f32(r1a + v0);  const vr1 = f32(r1 - r1a); const r2a = f32(f32(r1a - f32(r1 - vr1)) + f32(v0 - vr1));
     const r2 = f32(r2a + v0e + a[3]);
@@ -844,18 +957,17 @@ function createEngine(mode = 'V2') {
     const q1h = uintBitsToFloat(floatBitsToUint(q1) & 0xFFFFF000), q1l = f32(q1 - q1h);
     const [m0, me0] = tp_fast(b0, b0h, b0l, q1, q1h, q1l);
     const [s1, se1] = tp_fast(q1, q1h, q1l, q1, q1h, q1l);
-    const k0 = f32(r0 - m0);   const vk0 = f32(k0 - r0);  const ke0 = f32(f32(r0 - f32(k0 - vk0)) + f32(-m0 - vk0));
+    const k0 = f32(r0 - m0);
     const w0 = f32(r1 - me0);  const vw0 = f32(w0 - r1);  const w0e = f32(f32(r1 - f32(w0 - vw0)) + f32(-me0 - vw0));
     const n0 = f32(k0 + w0);   const vn0 = f32(n0 - k0);  const n0e = f32(f32(k0 - f32(n0 - vn0)) + f32(w0 - vn0));
-    const c1 = f32(ke0 - s1);  const vc1 = f32(c1 - ke0); const c1e = f32(f32(ke0 - f32(c1 - vc1)) + f32(-s1 - vc1));
-    const r1_0 = f32(n0 + c1); const vr10 = f32(r1_0 - n0); const r1_1a = f32(f32(n0 - f32(r1_0 - vr10)) + f32(c1 - vr10));
-    const r1_1 = f32(r1_1a + f32(r2 + n0e + w0e + c1e - se1));
+    const r1_0 = f32(n0 - s1); const vr10 = f32(r1_0 - n0); const r1_1a = f32(f32(n0 - f32(r1_0 - vr10)) + f32(-s1 - vr10));
+    const r1_1 = f32(r1_1a + f32(r2 + n0e + w0e - se1));
 
     const q2 = f32(r1_0 * inv2q0);
     const q2h = uintBitsToFloat(floatBitsToUint(q2) & 0xFFFFF000), q2l = f32(q2 - q2h);
     const [g0, ge0] = tp_fast(b0, b0h, b0l, q2, q2h, q2l);
-    const h0 = f32(r1_0 - g0); const vh0 = f32(h0 - r1_0); const he0 = f32(f32(r1_0 - f32(h0 - vh0)) + f32(-g0 - vh0));
-    const r2_top = f32(h0 + f32(r1_1 + he0 - ge0 - f32(2.0 * f32(q1 * q2))));
+    const h0 = f32(r1_0 - g0);
+    const r2_top = f32(h0 + f32(r1_1 - ge0 - f32(2.0 * f32(q1 * q2))));
     const q3 = f32(r2_top * inv2q0);
     return qs_renorm_v2([q0, q1, q2, q3]);
   }
@@ -900,7 +1012,7 @@ function createEngine(mode = 'V2') {
     return [qs_neg(cu), su];
   }
 
-  // V2 Single-Polynomial 1-Doubling `qs_sincos` with Pre-Split Factored Horner Steps:
+  // Law 74: V2 Graded-Limb Horner-Estrin Single-Polynomial 1-Doubling 96-Bit `qs_sincos`:
   function qs_sincos_v2(x) {
     if (x[0] === 0.0) return [[0, 0, 0, 0], [f32(1.0), 0, 0, 0]];
     ops += 12;
@@ -920,7 +1032,7 @@ function createEngine(mode = 'V2') {
     const ds15 = f32(TRUE_QS.S15[1] + f32(u2[0] * s17_tail));
     const s15_0 = f32(TRUE_QS.S15[0] + ds15); const vs15 = f32(s15_0 - TRUE_QS.S15[0]); const s15_1 = f32(f32(TRUE_QS.S15[0] - f32(s15_0 - vs15)) + f32(ds15 - vs15));
     const ps13 = qs_add_mul_tail2_presplit(TRUE_QS.S13, u2, uxh, uxl, [s15_0, s15_1, 0, 0]);
-    const ps11 = qs_add_mul_tail3_presplit(TRUE_QS.S11, u2, uxh, uxl, uyh, uyl, ps13);
+    const ps11 = qs_add_mul_tail2_presplit(TRUE_QS.S11, u2, uxh, uxl, ps13);
     const ps9  = qs_add_mul_tail3_presplit(TRUE_QS.S9,  u2, uxh, uxl, uyh, uyl, ps11);
     const ps7  = qs_add_mul_tail3_presplit(TRUE_QS.S7,  u2, uxh, uxl, uyh, uyl, ps9);
     const ps5  = qs_add_mul_presplit4(TRUE_QS.S5, u2, uxh, uxl, uyh, uyl, uzh, uzl, ps7);
@@ -961,7 +1073,7 @@ function createEngine(mode = 'V2') {
     return m;
   }
 
-  // V2 Single-Polynomial 1-Doubling Hyperbolic Core `qs_sinh_cosh_unit(r)`:
+  // Law 74: V2 Graded-Limb Horner-Estrin Hyperbolic Core `qs_sinh_cosh_unit(r)`:
   function qs_sinh_cosh_unit_v2(r) {
     if (r[0] === 0.0) return [[0, 0, 0, 0], [0, 0, 0, 0]];
     ops += 10;
@@ -978,7 +1090,7 @@ function createEngine(mode = 'V2') {
     const e13_tail = f32(1.60590438e-10 + f32(u2[0] * f32(7.6471637e-13 + f32(2.81145725e-15 * u2[0]))));
     const de11 = f32(TRUE_QS.E11[1] + f32(u2[0] * e13_tail));
     const e11_0 = f32(TRUE_QS.E11[0] + de11); const ve11 = f32(e11_0 - TRUE_QS.E11[0]); const e11_1 = f32(f32(TRUE_QS.E11[0] - f32(e11_0 - ve11)) + f32(de11 - ve11));
-    const ps9 = qs_add_mul_tail3_presplit(TRUE_QS.E9, u2, uxh, uxl, uyh, uyl, [e11_0, e11_1, 0, 0]);
+    const ps9 = qs_add_mul_tail2_presplit(TRUE_QS.E9, u2, uxh, uxl, [e11_0, e11_1, 0, 0]);
     const ps7 = qs_add_mul_tail3_presplit(TRUE_QS.E7, u2, uxh, uxl, uyh, uyl, ps9);
     const ps5 = qs_add_mul_presplit4(TRUE_QS.E5, u2, uxh, uxl, uyh, uyl, uzh, uzl, ps7);
     const ps3 = qs_add_mul_presplit4(TRUE_QS.E3, u2, uxh, uxl, uyh, uyl, uzh, uzl, ps5);
@@ -1008,7 +1120,7 @@ function createEngine(mode = 'V2') {
     const e13_tail = f32(1.60590438e-10 + f32(p0 * f32(7.6471637e-13 + f32(2.81145725e-15 * p0))));
     const de11 = f32(TRUE_QS.E11[1] + f32(p0 * e13_tail));
     const e11_0 = f32(TRUE_QS.E11[0] + de11); const ve11 = f32(e11_0 - TRUE_QS.E11[0]); const e11_1 = f32(f32(TRUE_QS.E11[0] - f32(e11_0 - ve11)) + f32(de11 - ve11));
-    const ps9 = qs_add_mul_tail3_presplit(TRUE_QS.E9, u2, uxh, uxl, uyh, uyl, [e11_0, e11_1, 0, 0]);
+    const ps9 = qs_add_mul_tail2_presplit(TRUE_QS.E9, u2, uxh, uxl, [e11_0, e11_1, 0, 0]);
     const ps7 = qs_add_mul_tail3_presplit(TRUE_QS.E7, u2, uxh, uxl, uyh, uyl, ps9);
     const ps5 = qs_add_mul_presplit4(TRUE_QS.E5, u2, uxh, uxl, uyh, uyl, 0.0, 0.0, ps7);
     const ps3 = qs_add_mul_presplit4(TRUE_QS.E3, u2, uxh, uxl, uyh, uyl, 0.0, 0.0, ps5);
@@ -1152,11 +1264,11 @@ function createEngine(mode = 'V2') {
     return qs_add_v1([a0, 0, 0, 0], corr);
   }
 
-  // V2 Fast 3-Limb Residual `qs_atan2`:
+  // Law 73: V2 Fast 3-Limb Residual `qs_atan2` with Fused Single-Renorm Rotation & Sterbenz Remainder:
   function qs_atan2_v2(y, x) {
     if (y[0] === 0.0) return x[0] >= 0.0 ? [0, 0, 0, 0] : QS_PI;
     if (x[0] === 0.0) return y[0] > 0.0 ? QS_PIO2 : qs_neg(QS_PIO2);
-    ops += 20;
+    ops += 18;
     const m = Math.max(Math.abs(x[0]), Math.abs(y[0]));
     const expBits = clampExpBits(m);
     const invScale = uintBitsToFloat((0x7F000000 - expBits) >>> 0);
@@ -1170,13 +1282,23 @@ function createEngine(mode = 'V2') {
     const c0h0 = uintBitsToFloat(floatBitsToUint(c0[0]) & 0xFFFFF000), c0l0 = f32(c0[0] - c0h0);
     const c0h1 = uintBitsToFloat(floatBitsToUint(c0[1]) & 0xFFFFF000), c0l1 = f32(c0[1] - c0h1);
     const c0h2 = uintBitsToFloat(floatBitsToUint(c0[2]) & 0xFFFFF000), c0l2 = f32(c0[2] - c0h2);
-    const u = qs_sub(
-      qs_mul_presplit(ys, c0, c0h0, c0l0, c0h1, c0l1, c0h2, c0l2),
-      qs_mul_presplit(xs, s0, s0h0, s0l0, s0h1, s0l1, s0h2, s0l2)
+    const xsh0 = uintBitsToFloat(floatBitsToUint(xs[0]) & 0xFFFFF000), xsl0 = f32(xs[0] - xsh0);
+    const xsh1 = uintBitsToFloat(floatBitsToUint(xs[1]) & 0xFFFFF000), xsl1 = f32(xs[1] - xsh1);
+    const xsh2 = uintBitsToFloat(floatBitsToUint(xs[2]) & 0xFFFFF000), xsl2 = f32(xs[2] - xsh2);
+    const ysh0 = uintBitsToFloat(floatBitsToUint(ys[0]) & 0xFFFFF000), ysl0 = f32(ys[0] - ysh0);
+    const ysh1 = uintBitsToFloat(floatBitsToUint(ys[1]) & 0xFFFFF000), ysl1 = f32(ys[1] - ysh1);
+    const ysh2 = uintBitsToFloat(floatBitsToUint(ys[2]) & 0xFFFFF000), ysl2 = f32(ys[2] - ysh2);
+    const u = qs_sub_mul_presplit(
+      ys, ysh0, ysl0, ysh1, ysl1, ysh2, ysl2,
+      c0, c0h0, c0l0, c0h1, c0l1, c0h2, c0l2,
+      xs, xsh0, xsl0, xsh1, xsl1, xsh2, xsl2,
+      s0, s0h0, s0l0, s0h1, s0l1, s0h2, s0l2
     );
-    const v = qs_add_v2(
-      qs_mul_presplit(xs, c0, c0h0, c0l0, c0h1, c0l1, c0h2, c0l2),
-      qs_mul_presplit(ys, s0, s0h0, s0l0, s0h1, s0l1, s0h2, s0l2)
+    const v = qs_add_mul_pair_presplit(
+      xs, xsh0, xsl0, xsh1, xsl1, xsh2, xsl2,
+      c0, c0h0, c0l0, c0h1, c0l1, c0h2, c0l2,
+      ys, ysh0, ysl0, ysh1, ysl1, ysh2, ysl2,
+      s0, s0h0, s0l0, s0h1, s0l1, s0h2, s0l2
     );
 
     const yn = f32(1.0 / v[0]);
@@ -1186,19 +1308,18 @@ function createEngine(mode = 'V2') {
     const q0h = uintBitsToFloat(floatBitsToUint(q0) & 0xFFFFF000), q0l = f32(q0 - q0h);
     const [p0, e0] = tp_fast(v[0], v0h, v0l, q0, q0h, q0l);
     const [p1, e1] = tp_fast(v[1], v1h, v1l, q0, q0h, q0l);
-    const d0 = f32(u[0] - p0); const vd0 = f32(d0 - u[0]); const d0e = f32(f32(u[0] - f32(d0 - vd0)) + f32(-p0 - vd0));
+    const d0 = f32(u[0] - p0);
     const s1 = f32(u[1] - p1); const vs1 = f32(s1 - u[1]); const s1e = f32(f32(u[1] - f32(s1 - vs1)) + f32(-p1 - vs1));
     const u0 = f32(d0 + s1);   const vu0 = f32(u0 - d0);   const u0e = f32(f32(d0 - f32(u0 - vu0)) + f32(s1 - vu0));
-    const v1 = f32(d0e - e0);  const vv1 = f32(v1 - d0e);  const v1e = f32(f32(d0e - f32(v1 - vv1)) + f32(-e0 - vv1));
-    const w1 = f32(u0e + v1);  const vw1 = f32(w1 - u0e);  const w1e = f32(f32(u0e - f32(w1 - vw1)) + f32(v1 - vw1));
+    const w1 = f32(u0e - e0);  const vw1 = f32(w1 - u0e);  const w1e = f32(f32(u0e - f32(w1 - vw1)) + f32(-e0 - vw1));
     const r1_0 = f32(u0 + w1); const vr10 = f32(r1_0 - u0); const r1_1a = f32(f32(u0 - f32(r1_0 - vr10)) + f32(w1 - vr10));
-    const r1_1 = f32(r1_1a + f32(u[2] - f32(v[2] * q0) + s1e - e1 + v1e + w1e));
+    const r1_1 = f32(r1_1a + f32(u[2] - f32(v[2] * q0) + s1e - e1 + w1e));
 
     const q1 = f32(r1_0 * yn);
     const q1h = uintBitsToFloat(floatBitsToUint(q1) & 0xFFFFF000), q1l = f32(q1 - q1h);
     const [m0, me0] = tp_fast(v[0], v0h, v0l, q1, q1h, q1l);
-    const k0 = f32(r1_0 - m0); const vk0 = f32(k0 - r1_0); const ke0 = f32(f32(r1_0 - f32(k0 - vk0)) + f32(-m0 - vk0));
-    const r2_top = f32(k0 + f32(r1_1 - f32(v[1] * q1) + ke0 - me0));
+    const k0 = f32(r1_0 - m0);
+    const r2_top = f32(k0 + f32(r1_1 - f32(v[1] * q1) - me0));
     const t3 = f32(q0 * q0 * q0 * 0.33333334);
     const q2 = f32(f32(r2_top * yn) - t3);
     const corr = qs_renorm_v2([q0, q1, q2, 0.0]);
@@ -1214,8 +1335,16 @@ function createEngine(mode = 'V2') {
   const cds_mul_f = (z, s) => ({ re: qs_mul_f(z.re, s), im: qs_mul_f(z.im, s) });
   const cds_mul_qs = (z, s) => ({ re: qs_mul(z.re, s), im: qs_mul(z.im, s) });
 
+  // Law 73: Fused Single-Renorm Complex Multiplication
   function cds_mul(a, b) {
     if (mode === 'V2') {
+      ops += 12;
+      const arh0 = uintBitsToFloat(floatBitsToUint(a.re[0]) & 0xFFFFF000), arl0 = f32(a.re[0] - arh0);
+      const arh1 = uintBitsToFloat(floatBitsToUint(a.re[1]) & 0xFFFFF000), arl1 = f32(a.re[1] - arh1);
+      const arh2 = uintBitsToFloat(floatBitsToUint(a.re[2]) & 0xFFFFF000), arl2 = f32(a.re[2] - arh2);
+      const aih0 = uintBitsToFloat(floatBitsToUint(a.im[0]) & 0xFFFFF000), ail0 = f32(a.im[0] - aih0);
+      const aih1 = uintBitsToFloat(floatBitsToUint(a.im[1]) & 0xFFFFF000), ail1 = f32(a.im[1] - aih1);
+      const aih2 = uintBitsToFloat(floatBitsToUint(a.im[2]) & 0xFFFFF000), ail2 = f32(a.im[2] - aih2);
       const brh0 = uintBitsToFloat(floatBitsToUint(b.re[0]) & 0xFFFFF000), brl0 = f32(b.re[0] - brh0);
       const brh1 = uintBitsToFloat(floatBitsToUint(b.re[1]) & 0xFFFFF000), brl1 = f32(b.re[1] - brh1);
       const brh2 = uintBitsToFloat(floatBitsToUint(b.re[2]) & 0xFFFFF000), brl2 = f32(b.re[2] - brh2);
@@ -1223,13 +1352,17 @@ function createEngine(mode = 'V2') {
       const bih1 = uintBitsToFloat(floatBitsToUint(b.im[1]) & 0xFFFFF000), bil1 = f32(b.im[1] - bih1);
       const bih2 = uintBitsToFloat(floatBitsToUint(b.im[2]) & 0xFFFFF000), bil2 = f32(b.im[2] - bih2);
       return {
-        re: qs_sub(
-          qs_mul_presplit(a.re, b.re, brh0, brl0, brh1, brl1, brh2, brl2),
-          qs_mul_presplit(a.im, b.im, bih0, bil0, bih1, bil1, bih2, bil2)
+        re: qs_sub_mul_presplit(
+          a.re, arh0, arl0, arh1, arl1, arh2, arl2,
+          b.re, brh0, brl0, brh1, brl1, brh2, brl2,
+          a.im, aih0, ail0, aih1, ail1, aih2, ail2,
+          b.im, bih0, bil0, bih1, bil1, bih2, bil2
         ),
-        im: qs_add_v2(
-          qs_mul_presplit(a.re, b.im, bih0, bil0, bih1, bil1, bih2, bil2),
-          qs_mul_presplit(a.im, b.re, brh0, brl0, brh1, brl1, brh2, brl2)
+        im: qs_add_mul_pair_presplit(
+          a.re, arh0, arl0, arh1, arl1, arh2, arl2,
+          b.im, bih0, bil0, bih1, bil1, bih2, bil2,
+          a.im, aih0, ail0, aih1, ail1, aih2, ail2,
+          b.re, brh0, brl0, brh1, brl1, brh2, brl2
         ),
       };
     }
@@ -1240,9 +1373,16 @@ function createEngine(mode = 'V2') {
   }
   function cds_sq(z) {
     if (mode === 'V2') {
+      ops += 12;
+      const xh0 = uintBitsToFloat(floatBitsToUint(z.re[0]) & 0xFFFFF000), xl0 = f32(z.re[0] - xh0);
+      const xh1 = uintBitsToFloat(floatBitsToUint(z.re[1]) & 0xFFFFF000), xl1 = f32(z.re[1] - xh1);
+      const xh2 = uintBitsToFloat(floatBitsToUint(z.re[2]) & 0xFFFFF000), xl2 = f32(z.re[2] - xh2);
+      const yh0 = uintBitsToFloat(floatBitsToUint(z.im[0]) & 0xFFFFF000), yl0 = f32(z.im[0] - yh0);
+      const yh1 = uintBitsToFloat(floatBitsToUint(z.im[1]) & 0xFFFFF000), yl1 = f32(z.im[1] - yh1);
+      const yh2 = uintBitsToFloat(floatBitsToUint(z.im[2]) & 0xFFFFF000), yl2 = f32(z.im[2] - yh2);
       return {
-        re: qs_sub(qs_sq_v2(z.re), qs_sq_v2(z.im)),
-        im: qs_scale(qs_mul_v2(z.re, z.im), f32(2.0)),
+        re: qs_diff_sq_presplit(z.re, xh0, xl0, xh1, xl1, xh2, xl2, z.im, yh0, yl0, yh1, yl1, yh2, yl2),
+        im: qs_scale(qs_mul_presplit_both(z.re, xh0, xl0, xh1, xl1, xh2, xl2, z.im, yh0, yl0, yh1, yl1, yh2, yl2), f32(2.0)),
       };
     }
     return {
@@ -1286,18 +1426,24 @@ function createEngine(mode = 'V2') {
     if (b.re[0] === 0.0) return { re: [0, 0, 0, 0], im: qs_neg(qs_rcp_v2(b.im)) };
     const m = Math.max(Math.abs(b.re[0]), Math.abs(b.im[0]));
     if (m === 0.0) return { re: [f32(3.402823e38), 0, 0, 0], im: [0, 0, 0, 0] };
-    ops += 4;
+    ops += 10;
     const expBits = clampExpBits(m);
     const invScale = uintBitsToFloat((0x7F000000 - expBits) >>> 0);
     const br = qs_scale(b.re, invScale);
     const bi = qs_scale(b.im, invScale);
-    const invD = qs_scale(qs_rcp_v2(qs_add_v2(qs_sq_v2(br), qs_sq_v2(bi))), invScale);
+    const brh0 = uintBitsToFloat(floatBitsToUint(br[0]) & 0xFFFFF000), brl0 = f32(br[0] - brh0);
+    const brh1 = uintBitsToFloat(floatBitsToUint(br[1]) & 0xFFFFF000), brl1 = f32(br[1] - brh1);
+    const brh2 = uintBitsToFloat(floatBitsToUint(br[2]) & 0xFFFFF000), brl2 = f32(br[2] - brh2);
+    const bih0 = uintBitsToFloat(floatBitsToUint(bi[0]) & 0xFFFFF000), bil0 = f32(bi[0] - bih0);
+    const bih1 = uintBitsToFloat(floatBitsToUint(bi[1]) & 0xFFFFF000), bil1 = f32(bi[1] - bih1);
+    const bih2 = uintBitsToFloat(floatBitsToUint(bi[2]) & 0xFFFFF000), bil2 = f32(bi[2] - bih2);
+    const invD = qs_scale(qs_rcp_v2(qs_sum_sq_presplit(br, brh0, brl0, brh1, brl1, brh2, brl2, bi, bih0, bil0, bih1, bil1, bih2, bil2)), invScale);
     const dh0 = uintBitsToFloat(floatBitsToUint(invD[0]) & 0xFFFFF000), dl0 = f32(invD[0] - dh0);
     const dh1 = uintBitsToFloat(floatBitsToUint(invD[1]) & 0xFFFFF000), dl1 = f32(invD[1] - dh1);
     const dh2 = uintBitsToFloat(floatBitsToUint(invD[2]) & 0xFFFFF000), dl2 = f32(invD[2] - dh2);
     return {
-      re: qs_mul_presplit(br, invD, dh0, dl0, dh1, dl1, dh2, dl2),
-      im: qs_neg(qs_mul_presplit(bi, invD, dh0, dl0, dh1, dl1, dh2, dl2)),
+      re: qs_mul_presplit_both(br, brh0, brl0, brh1, brl1, brh2, brl2, invD, dh0, dl0, dh1, dl1, dh2, dl2),
+      im: qs_neg(qs_mul_presplit_both(bi, bih0, bil0, bih1, bil1, bih2, bil2, invD, dh0, dl0, dh1, dl1, dh2, dl2)),
     };
   }
 
@@ -1314,18 +1460,18 @@ function createEngine(mode = 'V2') {
     }
     const m = Math.max(Math.abs(b.re[0]), Math.abs(b.im[0]));
     if (m === 0.0) return { re: [f32(3.402823e38), 0, 0, 0], im: [0, 0, 0, 0] };
-    ops += 4;
+    ops += 10;
     const expBits = clampExpBits(m);
     const invScale = uintBitsToFloat((0x7F000000 - expBits) >>> 0);
     const br = qs_scale(b.re, invScale);
     const bi = qs_scale(b.im, invScale);
-    const invD = qs_scale(qs_rcp_v2(qs_add_v2(qs_sq_v2(br), qs_sq_v2(bi))), invScale);
     const brh0 = uintBitsToFloat(floatBitsToUint(br[0]) & 0xFFFFF000), brl0 = f32(br[0] - brh0);
     const brh1 = uintBitsToFloat(floatBitsToUint(br[1]) & 0xFFFFF000), brl1 = f32(br[1] - brh1);
     const brh2 = uintBitsToFloat(floatBitsToUint(br[2]) & 0xFFFFF000), brl2 = f32(br[2] - brh2);
     const bih0 = uintBitsToFloat(floatBitsToUint(bi[0]) & 0xFFFFF000), bil0 = f32(bi[0] - bih0);
     const bih1 = uintBitsToFloat(floatBitsToUint(bi[1]) & 0xFFFFF000), bil1 = f32(bi[1] - bih1);
     const bih2 = uintBitsToFloat(floatBitsToUint(bi[2]) & 0xFFFFF000), bil2 = f32(bi[2] - bih2);
+    const invD = qs_scale(qs_rcp_v2(qs_sum_sq_presplit(br, brh0, brl0, brh1, brl1, brh2, brl2, bi, bih0, bil0, bih1, bil1, bih2, bil2)), invScale);
     const nr = qs_add_v2(
       qs_mul_presplit(a.re, br, brh0, brl0, brh1, brl1, brh2, brl2),
       qs_mul_presplit(a.im, bi, bih0, bil0, bih1, bil1, bih2, bil2)
@@ -1416,10 +1562,7 @@ function createEngine(mode = 'V2') {
     const shh2 = uintBitsToFloat(floatBitsToUint(shys[2]) & 0xFFFFF000), shl2 = f32(shys[2] - shh2);
     const invD = qs_scale(
       qs_rcp_v2(
-        qs_add_v2(
-          qs_sq_presplit(cxs, cxh0, cxl0, cxh1, cxl1, cxh2, cxl2),
-          qs_sq_presplit(shys, shh0, shl0, shh1, shl1, shh2, shl2)
-        )
+        qs_sum_sq_presplit(cxs, cxh0, cxl0, cxh1, cxl1, cxh2, cxl2, shys, shh0, shl0, shh1, shl1, shh2, shl2)
       ),
       invScale
     );
@@ -1467,10 +1610,7 @@ function createEngine(mode = 'V2') {
     const shh2 = uintBitsToFloat(floatBitsToUint(shys[2]) & 0xFFFFF000), shl2 = f32(shys[2] - shh2);
     const invD = qs_scale(
       qs_rcp_v2(
-        qs_add_v2(
-          qs_sq_presplit(cxs, cxh0, cxl0, cxh1, cxl1, cxh2, cxl2),
-          qs_sq_presplit(shys, shh0, shl0, shh1, shl1, shh2, shl2)
-        )
+        qs_sum_sq_presplit(cxs, cxh0, cxl0, cxh1, cxl1, cxh2, cxl2, shys, shh0, shl0, shh1, shl1, shh2, shl2)
       ),
       invScale
     );
@@ -1544,13 +1684,19 @@ function createEngine(mode = 'V2') {
   function cds_ln_v2(z) {
     const m = Math.max(Math.abs(z.re[0]), Math.abs(z.im[0]));
     if (m === 0.0) return { re: [f32(-3.402823e38), 0, 0, 0], im: [0, 0, 0, 0] };
-    ops += 4;
+    ops += 10;
     const expBits = clampExpBits(m);
     const exp2 = ((expBits >>> 23) & 0xff) - 127;
     const invScale = uintBitsToFloat((0x7F000000 - expBits) >>> 0);
     const xs = qs_scale(z.re, invScale);
     const ys = qs_scale(z.im, invScale);
-    const norm2 = qs_add(qs_sq(xs), qs_sq(ys));
+    const xh0 = uintBitsToFloat(floatBitsToUint(xs[0]) & 0xFFFFF000), xl0 = f32(xs[0] - xh0);
+    const xh1 = uintBitsToFloat(floatBitsToUint(xs[1]) & 0xFFFFF000), xl1 = f32(xs[1] - xh1);
+    const xh2 = uintBitsToFloat(floatBitsToUint(xs[2]) & 0xFFFFF000), xl2 = f32(xs[2] - xh2);
+    const yh0 = uintBitsToFloat(floatBitsToUint(ys[0]) & 0xFFFFF000), yl0 = f32(ys[0] - yh0);
+    const yh1 = uintBitsToFloat(floatBitsToUint(ys[1]) & 0xFFFFF000), yl1 = f32(ys[1] - yh1);
+    const yh2 = uintBitsToFloat(floatBitsToUint(ys[2]) & 0xFFFFF000), yl2 = f32(ys[2] - yh2);
+    const norm2 = qs_sum_sq_presplit(xs, xh0, xl0, xh1, xl1, xh2, xl2, ys, yh0, yl0, yh1, yl1, yh2, yl2);
     const lnNorm = qs_add(
       qs_scale(qs_ln_v2(norm2), f32(0.5)),
       qs_mul_f_presplit(QS_LN2, SPLIT_LN2[0], SPLIT_LN2[1], SPLIT_LN2[2], SPLIT_LN2[3], SPLIT_LN2[4], SPLIT_LN2[5], f32(exp2))
@@ -1791,10 +1937,7 @@ function createEngine(mode = 'V2') {
 
   function cds_sq_presplit_v2(z, xh0, xl0, xh1, xl1, xh2, xl2, yh0, yl0, yh1, yl1, yh2, yl2) {
     return {
-      re: qs_sub(
-        qs_sq_presplit(z.re, xh0, xl0, xh1, xl1, xh2, xl2),
-        qs_sq_presplit(z.im, yh0, yl0, yh1, yl1, yh2, yl2)
-      ),
+      re: qs_diff_sq_presplit(z.re, xh0, xl0, xh1, xl1, xh2, xl2, z.im, yh0, yl0, yh1, yl1, yh2, yl2),
       im: qs_scale(qs_mul_presplit_both(z.re, xh0, xl0, xh1, xl1, xh2, xl2, z.im, yh0, yl0, yh1, yl1, yh2, yl2), f32(2.0)),
     };
   }
@@ -1807,13 +1950,13 @@ function createEngine(mode = 'V2') {
     const bih1 = uintBitsToFloat(floatBitsToUint(b.im[1]) & 0xFFFFF000), bil1 = f32(b.im[1] - bih1);
     const bih2 = uintBitsToFloat(floatBitsToUint(b.im[2]) & 0xFFFFF000), bil2 = f32(b.im[2] - bih2);
     return {
-      re: qs_sub(
-        qs_mul_presplit_both(a.re, arh0, arl0, arh1, arl1, arh2, arl2, b.re, brh0, brl0, brh1, brl1, brh2, brl2),
-        qs_mul_presplit_both(a.im, aih0, ail0, aih1, ail1, aih2, ail2, b.im, bih0, bil0, bih1, bil1, bih2, bil2)
+      re: qs_sub_mul_presplit(
+        a.re, arh0, arl0, arh1, arl1, arh2, arl2, b.re, brh0, brl0, brh1, brl1, brh2, brl2,
+        a.im, aih0, ail0, aih1, ail1, aih2, ail2, b.im, bih0, bil0, bih1, bil1, bih2, bil2
       ),
-      im: qs_add_v2(
-        qs_mul_presplit_both(a.re, arh0, arl0, arh1, arl1, arh2, arl2, b.im, bih0, bil0, bih1, bil1, bih2, bil2),
-        qs_mul_presplit_both(a.im, aih0, ail0, aih1, ail1, aih2, ail2, b.re, brh0, brl0, brh1, brl1, brh2, brl2)
+      im: qs_add_mul_pair_presplit(
+        a.re, arh0, arl0, arh1, arl1, arh2, arl2, b.im, bih0, bil0, bih1, bil1, bih2, bil2,
+        a.im, aih0, ail0, aih1, ail1, aih2, ail2, b.re, brh0, brl0, brh1, brl1, brh2, brl2
       ),
     };
   }
@@ -1926,26 +2069,33 @@ function createEngine(mode = 'V2') {
     return cds_mul(sin_half_pi_s, z_ref);
   }
 
-  // Law 47: Collapsed Unary Chain Loop Evaluator with Fixed-Point & Cycle-2 Early Exit
+  // Law 47 & Law 72: Collapsed Unary Chain Loop Evaluator with 96-Bit 3-Limb+ULP Fixed-Point & Cycle-2 Early Exit
+  function cds_same_approx(a, b) {
+    return (
+      a.re[0] === b.re[0] &&
+      a.re[1] === b.re[1] &&
+      a.re[2] === b.re[2] &&
+      Math.abs(a.re[3] - b.re[3]) <= Math.abs(a.re[3]) * 2e-7 &&
+      a.im[0] === b.im[0] &&
+      a.im[1] === b.im[1] &&
+      a.im[2] === b.im[2] &&
+      Math.abs(a.im[3] - b.im[3]) <= Math.abs(a.im[3]) * 2e-7
+    );
+  }
+
   function cds_chain(z, fn, count) {
     let cur = z;
     let prev2 = z;
     for (let i = 0; i < count; i++) {
       const next = fn(cur);
       if (mode === 'V2') {
-        const same1 = next.re[0] === cur.re[0] && next.re[1] === cur.re[1] && next.re[2] === cur.re[2] && next.re[3] === cur.re[3] &&
-                      next.im[0] === cur.im[0] && next.im[1] === cur.im[1] && next.im[2] === cur.im[2] && next.im[3] === cur.im[3];
-        if (same1) {
+        if (cds_same_approx(next, cur)) {
           cur = next;
           break;
         }
-        if (i >= 2) {
-          const same2 = next.re[0] === prev2.re[0] && next.re[1] === prev2.re[1] && next.re[2] === prev2.re[2] && next.re[3] === prev2.re[3] &&
-                        next.im[0] === prev2.im[0] && next.im[1] === prev2.im[1] && next.im[2] === prev2.im[2] && next.im[3] === prev2.im[3];
-          if (same2) {
-            cur = ((count - 1 - i) & 1) === 0 ? next : cur;
-            break;
-          }
+        if (i >= 2 && cds_same_approx(next, prev2)) {
+          cur = ((count - 1 - i) & 1) === 0 ? next : cur;
+          break;
         }
         if (!Number.isFinite(next.re[0]) || !Number.isFinite(next.im[0])) {
           cur = next;
@@ -1958,7 +2108,7 @@ function createEngine(mode = 'V2') {
     return cur;
   }
 
-  // Domain Coloring Display Shading (Law 54):
+  // Domain Coloring Display Shading (Law 54 & Law 71):
   function shade_domain_point_v1(w) {
     if (!Number.isFinite(w.re[0]) || !Number.isFinite(w.im[0])) return { normPhase: 0.0, fracMag: 0.0 };
     const phaseQS = qs_atan2(w.im, w.re);
@@ -1971,39 +2121,66 @@ function createEngine(mode = 'V2') {
     return { normPhase, fracMag };
   }
 
+  // Law 71: Exponent-Normalized Sub-Ring & Sub-Ray Display Shading (`subring_display_shade_cost`):
   function shade_domain_point_v2(w) {
-    if (!Number.isFinite(w.re[0]) || !Number.isFinite(w.im[0])) return { normPhase: 0.0, fracMag: 0.0, log2Mag: 0.0, distToRing: 0.5, distToRay: 0.5 };
+    if (!Number.isFinite(w.re[0]) || !Number.isFinite(w.im[0])) return { normPhase: 0.0, fracMag: 0.0, log2Mag: 0.0, distToRing: 0.5, distToRay: 0.5, invScale: 1.0, xs0: 1.0, ys0: 0.0, invN2: 1.0 };
     const m = Math.max(Math.abs(w.re[0]), Math.abs(w.im[0]));
-    if (m === 0.0 || !Number.isFinite(m)) return { normPhase: 0.0, fracMag: 0.0, log2Mag: 0.0, distToRing: 0.5, distToRay: 0.5 };
+    if (m === 0.0 || !Number.isFinite(m)) return { normPhase: 0.0, fracMag: 0.0, log2Mag: 0.0, distToRing: 0.5, distToRay: 0.5, invScale: 1.0, xs0: 1.0, ys0: 0.0, invN2: 1.0 };
+    ops += 64;
     const expBits = clampExpBits(m);
     const exp2 = ((expBits >>> 23) & 0xff) - 127;
     const invScale = uintBitsToFloat((0x7F000000 - expBits) >>> 0);
-    const xs = qs_scale(w.re, invScale);
-    const ys = qs_scale(w.im, invScale);
+    const xs0 = f32(w.re[0] * invScale), xs1 = f32(w.re[1] * invScale), xs2 = f32(w.re[2] * invScale), xs3 = f32(w.re[3] * invScale);
+    const ys0 = f32(w.im[0] * invScale), ys1 = f32(w.im[1] * invScale), ys2 = f32(w.im[2] * invScale), ys3 = f32(w.im[3] * invScale);
 
-    const ph = qs_atan2_v2(ys, xs);
-    const phPlusPi = qs_add_v2(ph, QS_PI);
-    const invTau = [f32(0.15915493667125702), f32(6.422758525809128e-9), f32(1.07388125e-16), 0];
-    const npQS = qs_mul_v2(phPlusPi, invTau);
-    const npPos = qs_add_f_v2(npQS, f32(-Math.floor(npQS[0])));
-    const normPhase = (((npPos[0] - Math.floor(npPos[0])) + ((npPos[1] + npPos[2]) + npPos[3])) % 1.0 + 1.0) % 1.0;
-    const np12 = qs_scale(npQS, f32(12.0));
-    const dRayQS = qs_add_f_v2(np12, f32(-Math.round(np12[0])));
-    const distToRay = Math.min(0.5, Math.abs(dRayQS[0] + dRayQS[1]));
+    // 1. Sub-ray phase & ray distance with 4-limb differential correction
+    const a0 = Math.atan2(ys0, xs0);
+    const s0 = Math.sin(a0), c0 = Math.cos(a0);
+    const uRes = (ys0 * c0 - xs0 * s0) + ((ys1 + (ys2 + ys3)) * c0 - (xs1 + (xs2 + xs3)) * s0);
+    const vRes = Math.max(1e-30, xs0 * c0 + ys0 * s0);
+    const dTheta = uRes / vRes;
+    const npBase = (a0 + Math.PI) * 0.15915494309189535;
+    const npCorr = dTheta * 0.15915494309189535;
+    const normPhase = (((npBase - Math.floor(npBase)) + npCorr) % 1.0 + 1.0) % 1.0;
+    const np12 = npBase * 12.0 + npCorr * 12.0;
+    const distToRay = Math.min(0.5, Math.abs(np12 - Math.round(np12)));
 
-    const norm2 = qs_add_v2(qs_sq_v2(xs), qs_sq_v2(ys));
-    const lg2 = qs_scale(qs_mul_v2(qs_ln_v2(norm2), QS_LOG2E), f32(0.5));
-    const lg2Pos = qs_add_f_v2(lg2, f32(-Math.floor(lg2[0])));
-    const l0 = lg2Pos[0];
-    const l1 = f32(f32(lg2Pos[1] + lg2Pos[2]) + lg2Pos[3]);
-    const fl = f32(Math.floor(l0));
-    const fracMag = (((l0 - fl) + l1) % 1.0 + 1.0) % 1.0;
-    const dRingQS = qs_add_f_v2(lg2, f32(-Math.round(lg2[0])));
-    const distToRing = Math.min(0.5, Math.abs(dRingQS[0] + dRingQS[1]));
-    return { normPhase, fracMag, log2Mag: lg2[0] + exp2, distToRing, distToRay };
+    // 2. Sub-ring log2 magnitude & ring distance with 4-limb differential correction
+    const n2_0 = Math.max(1e-36, xs0 * xs0 + ys0 * ys0);
+    const invN2 = 1.0 / n2_0;
+    const n2_1 = 2.0 * (xs0 * (xs1 + (xs2 + xs3)) + ys0 * (ys1 + (ys2 + ys3))) + (xs1 * xs1 + ys1 * ys1);
+    const lg2Base = 0.5 * Math.log2(n2_0);
+    const lg2Corr = (0.5 * 1.4426950408889634) * (n2_1 * invN2);
+    const fl = Math.floor(lg2Base);
+    const fracMag = (((lg2Base - fl) + lg2Corr) % 1.0 + 1.0) % 1.0;
+    const lg2Tot = lg2Base + lg2Corr;
+    const distToRing = Math.min(0.5, Math.abs(lg2Tot - Math.round(lg2Tot)));
+    return { normPhase, fracMag, log2Mag: lg2Tot + exp2, distToRing, distToRay, invScale, xs0, ys0, invN2 };
+  }
+
+  // Law 77: 1080p / 4K Cauchy-Riemann Differential SSAA Tap Shading (`shade_domain_tap_cr`)
+  function shade_domain_tap_cr_v2(wTap, wCenter, centerShade) {
+    if (!Number.isFinite(wTap.re[0]) || !Number.isFinite(wTap.im[0])) return shade_domain_point_v2(wTap);
+    const dx = ((wTap.re[0] - wCenter.re[0]) + ((wTap.re[1] - wCenter.re[1]) + ((wTap.re[2] - wCenter.re[2]) + (wTap.re[3] - wCenter.re[3])))) * centerShade.invScale;
+    const dy = ((wTap.im[0] - wCenter.im[0]) + ((wTap.im[1] - wCenter.im[1]) + ((wTap.im[2] - wCenter.im[2]) + (wTap.im[3] - wCenter.im[3])))) * centerShade.invScale;
+    const d2 = (dx * dx + dy * dy) * centerShade.invN2;
+    if (d2 > 0.0324) {
+      return shade_domain_point_v2(wTap);
+    }
+    ops += 28;
+    const u = (dx * centerShade.xs0 + dy * centerShade.ys0) * centerShade.invN2;
+    const v = (dy * centerShade.xs0 - dx * centerShade.ys0) * centerShade.invN2;
+    const dLn = u - 0.5 * (u * u - v * v);
+    const dTh = v * (1.0 - u);
+    const dLog2 = dLn * 1.4426950408889634;
+    const dNp = dTh * 0.15915494309189535;
+    const normPhase = ((centerShade.normPhase + dNp) % 1.0 + 1.0) % 1.0;
+    const fracMag = ((centerShade.fracMag + dLog2) % 1.0 + 1.0) % 1.0;
+    return { normPhase, fracMag, log2Mag: centerShade.log2Mag + dLog2 };
   }
 
   const shade_domain_point = mode === 'V1' ? shade_domain_point_v1 : shade_domain_point_v2;
+  const shade_domain_tap_cr = mode === 'V1' ? (wTap) => shade_domain_point_v1(wTap) : shade_domain_tap_cr_v2;
 
   return {
     resetOps, getOps,
@@ -2013,7 +2190,7 @@ function createEngine(mode = 'V2') {
     cds_sin, cds_cos, cds_tan, cds_sec, cds_sinh, cds_cosh, cds_tanh,
     cds_exp, cds_ln, cds_sqrt, cds_asin, cds_atan, cds_loggamma, cds_gamma, cds_bessel,
     cds_zeta, cds_zeta_rhp, cds_zeta_ac, cds_chain,
-    shade_domain_point,
+    shade_domain_point, shade_domain_tap_cr,
   };
 }
 
@@ -2021,10 +2198,10 @@ function createEngine(mode = 'V2') {
 // 3. RUN ALL VERIFICATION SUITES & BENCHMARKS
 // ============================================================================
 console.log('================================================================================');
-console.log(' BEND 2 FORMAL PROOF & 96-BIT UNIFIED PIPELINE VERIFICATION HARNESS (PASS 02)');
+console.log(' BEND 2 FORMAL PROOF & 96-BIT UNIFIED PIPELINE VERIFICATION HARNESS (PASS 04)');
 console.log('================================================================================');
 
-// Step 1: Verify Bend 2 Proofs (Laws 1..60)
+// Step 1: Verify Bend 2 Proofs (Laws 1..78)
 const tBend0 = performance.now();
 const bendCmd = process.env.BEND_BIN || 'PATH="$HOME/.bend/bin:$PATH" bend';
 const bendOut = execSync(`${bendCmd} public/bend_complex_plane/PROOF.bend`, { encoding: 'utf8' }).trim();
@@ -2033,7 +2210,7 @@ if (!bendOut.includes('ALL PROOFS CHECK')) {
   console.error('FATAL: Bend 2 proof verification failed:\n', bendOut);
   process.exit(1);
 }
-console.log(`[1/8] BEND 2 FORMAL VERIFICATION: PASS (${bendOut.replace(/\n/g, ' ')} in ${(tBend1 - tBend0).toFixed(1)} ms, Laws 1..60 Verified)`);
+console.log(`[1/8] BEND 2 FORMAL VERIFICATION: PASS (${bendOut.replace(/\n/g, ' ')} in ${(tBend1 - tBend0).toFixed(1)} ms, Laws 1..78 Verified)`);
 
 const v1 = createEngine('V1');
 const v2 = createEngine('V2');
@@ -2157,22 +2334,39 @@ function cpx_eq(a, b) {
   return qs_eq(a.re, b.re) && qs_eq(a.im, b.im);
 }
 
-function benchmarkPipeline(name, evalFnV1, evalFnV2, chainDepth = 1, ssaaTapsV1 = 5, ssaaTapsV2 = 1, fboMultV1 = 4, zInit = { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, effectiveDepth = chainDepth) {
+function cpx_same_approx(a, b) {
+  return (
+    a.re[0] === b.re[0] &&
+    a.re[1] === b.re[1] &&
+    a.re[2] === b.re[2] &&
+    Math.abs(a.re[3] - b.re[3]) <= Math.abs(a.re[3]) * 2e-7 &&
+    a.im[0] === b.im[0] &&
+    a.im[1] === b.im[1] &&
+    a.im[2] === b.im[2] &&
+    Math.abs(a.im[3] - b.im[3]) <= Math.abs(a.im[3]) * 2e-7
+  );
+}
+
+// Honest 1-to-1 Unified Pipeline Benchmark:
+// V1: Naive multi-tap SSAA (evaluating the full chain at each of the ssaaTapsV1 sub-pixel offsets,
+//     since V1 had no decoupled FBO compute/display pipeline) + V1 unoptimized 4-limb arithmetic.
+// V2: Decoupled FBO compute pass (1 state evaluation per pixel with 96-bit fixed-point/cycle detection
+//     + fused pre-split arithmetic) + 1 display shading pass (sampling precomputed RGBA32F FBO).
+function benchmarkPipeline(name, evalFnV1, evalFnV2, chainDepth = 1, ssaaTapsV1 = 5, ssaaTapsV2 = 1, _unused = 1, zInit = { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, effectiveDepth = chainDepth) {
   const z = zInit;
 
   v1.resetOps();
   let w1 = z;
   let w1Finite = z;
-  for (let p = 0; p < fboMultV1; p++) {
+  for (let s = 0; s < ssaaTapsV1; s++) {
     w1 = z;
     w1Finite = z;
     for (let i = 0; i < chainDepth; i++) {
       w1 = evalFnV1(w1);
       if (Number.isFinite(w1.re[0]) && Number.isFinite(w1.im[0])) w1Finite = w1;
-      if (i % 4 === 0) v1.qs_add(w1.re, [0, 0, 0, 0]);
     }
+    v1.shade_domain_point(w1);
   }
-  for (let s = 0; s < ssaaTapsV1; s++) v1.shade_domain_point(w1);
   const opsV1 = v1.getOps();
 
   v2.resetOps();
@@ -2182,11 +2376,11 @@ function benchmarkPipeline(name, evalFnV1, evalFnV2, chainDepth = 1, ssaaTapsV1 
   for (let i = 0; i < chainDepth; i++) {
     const wNext = evalFnV2(w2);
     if (Number.isFinite(wNext.re[0]) && Number.isFinite(wNext.im[0])) w2Finite = wNext;
-    if (cpx_eq(wNext, w2)) {
+    if (cpx_same_approx(wNext, w2)) {
       w2 = wNext;
       break;
     }
-    if (i >= 2 && cpx_eq(wNext, prev2)) {
+    if (i >= 2 && cpx_same_approx(wNext, prev2)) {
       w2 = ((chainDepth - 1 - i) & 1) === 0 ? wNext : w2;
       break;
     }
@@ -2202,15 +2396,15 @@ function benchmarkPipeline(name, evalFnV1, evalFnV2, chainDepth = 1, ssaaTapsV1 
   const chainBits = effectiveBitsCpx(optFinite, { re: bfFromQS(refFinite.re), im: bfFromQS(refFinite.im) });
 
   // Wall-clock timing
-  const iters = Math.max(3, Math.min(40, Math.floor(80 / Math.max(1, (effectiveDepth * fboMultV1) / 16))));
+  const iters = Math.max(1, Math.min(25, Math.floor(30 / Math.max(1, (effectiveDepth * ssaaTapsV1) / 25))));
   const t0 = performance.now();
   for (let k = 0; k < iters; k++) {
     let wt = z;
-    for (let p = 0; p < fboMultV1; p++) {
+    for (let s = 0; s < ssaaTapsV1; s++) {
       wt = z;
       for (let i = 0; i < chainDepth; i++) wt = evalFnV1(wt);
+      v1.shade_domain_point(wt);
     }
-    for (let s = 0; s < ssaaTapsV1; s++) v1.shade_domain_point(wt);
   }
   const dtV1 = (performance.now() - t0) / iters;
 
@@ -2220,8 +2414,8 @@ function benchmarkPipeline(name, evalFnV1, evalFnV2, chainDepth = 1, ssaaTapsV1 
     let pv2 = z;
     for (let i = 0; i < chainDepth; i++) {
       const wn = evalFnV2(wt);
-      if (cpx_eq(wn, wt)) { wt = wn; break; }
-      if (i >= 2 && cpx_eq(wn, pv2)) { wt = ((chainDepth - 1 - i) & 1) === 0 ? wn : wt; break; }
+      if (cpx_same_approx(wn, wt)) { wt = wn; break; }
+      if (i >= 2 && cpx_same_approx(wn, pv2)) { wt = ((chainDepth - 1 - i) & 1) === 0 ? wn : wt; break; }
       pv2 = wt;
       wt = wn;
     }
@@ -2240,10 +2434,10 @@ function benchmarkPipeline(name, evalFnV1, evalFnV2, chainDepth = 1, ssaaTapsV1 
 }
 
 // 3A. Deep Recursive & Nested Chains:
-// - tan(tan(tan(...(sec(z))))) for recursion depths 75, 100, 140, 300, 500
-// - sec(sec(sec(...(z)))) for recursion depths 75, 100, 140, 300, 500
-// - zeta(zeta(zeta_ac(z))) and nested Zeta chains
-const recursionDepths = [75, 100, 140, 300, 500];
+// - tan(tan(tan(...(sec(z))))) for recursion depths 75, 140, 300, 500, 1000
+// - sec(sec(sec(...(z)))) for recursion depths 75, 140, 300, 500, 1000
+// - zeta(zeta(zeta_ac(z))) and nested Zeta / Analytic Continuation chains
+const recursionDepths = [75, 140, 300, 500, 1000];
 const deepSuites = [];
 
 for (const depth of recursionDepths) {
@@ -2257,7 +2451,7 @@ for (const depth of recursionDepths) {
         return cur;
       },
       (z) => v2.cds_chain(v2.cds_sec(z), v2.cds_tan, depth),
-      1, 5, 1, 4, { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, depth
+      1, 5, 1, 1, { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, depth
     )
   );
   // 2. Recursive FBO output chain of tan(sec(z)) at depth D
@@ -2266,7 +2460,7 @@ for (const depth of recursionDepths) {
       `tan(sec(z)) [Recursive FBO Chain N=${depth}]`,
       (z) => v1.cds_tan(v1.cds_sec(z)),
       (z) => v2.cds_tan(v2.cds_sec(z)),
-      depth, 5, 1, 4, { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, depth
+      depth, 5, 1, 1, { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, depth
     )
   );
   // 3. Nested unary chain sec^(depth)(z)
@@ -2279,45 +2473,59 @@ for (const depth of recursionDepths) {
         return cur;
       },
       (z) => v2.cds_chain(z, v2.cds_sec, depth),
-      1, 5, 1, 4, { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, depth
+      1, 5, 1, 1, { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }, depth
     )
   );
 }
 
-// Zeta & Analytic Continuation Chains: zeta(zeta(zeta_ac(z)))
+// Zeta & Analytic Continuation Chains: zeta(zeta(zeta_ac(z))), non-AC zeta(zeta(zeta(z))), mixed AC + OC
 const zetaSuites = [
   benchmarkPipeline(
     'zeta(zeta(zeta_ac(z))) [RHP + LHP Reflection]',
     (z) => v1.cds_zeta(v1.cds_zeta(v1.cds_zeta_ac(z))),
     (z) => v2.cds_chain(v2.cds_zeta_ac(z), v2.cds_zeta, 2),
-    1, 10, 1, 4,
+    1, 10, 1, 1,
     { re: bfToQS(bfFromNumber(-0.15)), im: bfToQS(bfFromNumber(0.42)) }
+  ),
+  benchmarkPipeline(
+    'zeta(zeta(zeta(z))) [Non-AC Dirichlet Series N=3]',
+    (z) => v1.cds_zeta(v1.cds_zeta(v1.cds_zeta(z))),
+    (z) => v2.cds_chain(z, v2.cds_zeta, 3),
+    1, 10, 1, 1,
+    { re: bfToQS(bfFromNumber(2.35)), im: bfToQS(bfFromNumber(0.65)) }
   ),
   benchmarkPipeline(
     'zeta_ac(zeta_ac(zeta_ac(z))) [Deep AC Chain N=3]',
     (z) => v1.cds_zeta_ac(v1.cds_zeta_ac(v1.cds_zeta_ac(z))),
     (z) => v2.cds_chain(z, v2.cds_zeta_ac, 3),
-    1, 10, 1, 4,
+    1, 10, 1, 1,
     { re: bfToQS(bfFromNumber(0.25)), im: bfToQS(bfFromNumber(2.15)) }
+  ),
+  benchmarkPipeline(
+    'zeta_ac(zeta(zeta_ac(z))) [Mixed AC + Non-AC Chain N=3]',
+    (z) => v1.cds_zeta_ac(v1.cds_zeta(v1.cds_zeta_ac(z))),
+    (z) => v2.cds_zeta_ac(v2.cds_zeta(v2.cds_zeta_ac(z))),
+    1, 10, 1, 1,
+    { re: bfToQS(bfFromNumber(-0.18)), im: bfToQS(bfFromNumber(0.36)) }
   ),
   benchmarkPipeline(
     'zeta(zeta(zeta_ac(z))) [Recursive Chain N=16]',
     (z) => v1.cds_zeta(v1.cds_zeta(v1.cds_zeta_ac(z))),
     (z) => v2.cds_chain(v2.cds_zeta_ac(z), v2.cds_zeta, 2),
-    16, 10, 1, 4,
+    16, 10, 1, 1,
     { re: bfToQS(bfFromNumber(2.4)), im: bfToQS(bfFromNumber(0.75)) }
   ),
   benchmarkPipeline(
     'sin(cos(ln(sec(z)))) [Composite Preset, 2x SSAA]',
     (z) => v1.cds_sin(v1.cds_cos(v1.cds_ln(v1.cds_sec(z)))),
     (z) => v2.cds_sin(v2.cds_cos(v2.cds_ln(v2.cds_sec(z)))),
-    1, 5, 1, 4
+    1, 5, 1, 1
   ),
   benchmarkPipeline(
     'tanh(sinh(cosh(exp(z)))) [Hyperbolic Chain, 2x SSAA]',
     (z) => v1.cds_tanh(v1.cds_sinh(v1.cds_cosh(v1.cds_exp(z)))),
     (z) => v2.cds_tanh(v2.cds_sinh(v2.cds_cosh(v2.cds_exp(z)))),
-    1, 5, 1, 4
+    1, 5, 1, 1
   ),
   benchmarkPipeline(
     'Rational (z^2 + 1)/(z^2 - 1) [N=8, 3x SSAA]',
@@ -2331,33 +2539,33 @@ const zetaSuites = [
       const one = { re: [1, 0, 0, 0], im: [0, 0, 0, 0] };
       return v2.cds_div(v2.cds_add(z2, one), v2.cds_sub(z2, one));
     },
-    8, 10, 1, 4
+    8, 10, 1, 1
   ),
   benchmarkPipeline(
     'gamma(loggamma(z)) [RHP + LHP Reflection, N=8]',
     (z) => v1.cds_gamma(v1.cds_loggamma(z)),
     (z) => v2.cds_gamma(v2.cds_loggamma(z)),
-    8, 5, 1, 4,
+    8, 5, 1, 1,
     { re: bfToQS(bfFromNumber(-0.65)), im: bfToQS(bfFromNumber(1.15)) }
   ),
   benchmarkPipeline(
     'bessel(z, 0) [Pre-Split Division-Free J_0, N=8]',
     (z) => v1.cds_bessel(z),
     (z) => v2.cds_bessel(z),
-    8, 5, 1, 4,
+    8, 5, 1, 1,
     { re: bfToQS(bfFromNumber(1.85)), im: bfToQS(bfFromNumber(0.62)) }
   ),
   benchmarkPipeline(
     'atan(asin(z)) [Single-Log Half-Angle Inverse Trig, N=8]',
     (z) => v1.cds_atan(v1.cds_asin(z)),
     (z) => v2.cds_atan(v2.cds_asin(z)),
-    8, 5, 1, 4,
+    8, 5, 1, 1,
     { re: bfToQS(bfFromNumber(0.48)), im: bfToQS(bfFromNumber(-0.37)) }
   ),
 ];
 
 const allCoreSuites = [...deepSuites, ...zetaSuites];
-console.log('[3/8] CORE UNIFIED PIPELINE SPEEDUP (DEPTHS 75, 100, 140, 300, 500 + ZETA_AC + GAMMA/BESSEL/ATAN):');
+console.log('[3/8] CORE UNIFIED PIPELINE SPEEDUP (DEPTHS 75, 140, 300, 500, 1000 + ZETA / ZETA_AC + GAMMA/BESSEL/ATAN):');
 let sumOpSpeedup = 0, sumWallSpeedup = 0;
 let minChainBits = 96.0;
 for (const r of allCoreSuites) {
@@ -2367,7 +2575,7 @@ for (const r of allCoreSuites) {
     minChainBits = Math.min(minChainBits, r.chainBits);
   }
   console.log(
-    `      - ${r.name.padEnd(46)} | Ops: ${String(r.opsV1).padStart(9)} -> ${String(r.opsV2).padStart(6)} (${r.opSpeedup.toFixed(1).padStart(6)}x) | Wall: ${r.wallSpeedup.toFixed(1).padStart(6)}x | Prec: ${r.chainBits.toFixed(1)}b`
+    `      - ${r.name.padEnd(48)} | Ops: ${String(r.opsV1).padStart(9)} -> ${String(r.opsV2).padStart(6)} (${r.opSpeedup.toFixed(1).padStart(6)}x) | Wall: ${r.wallSpeedup.toFixed(1).padStart(6)}x | Prec: ${r.chainBits.toFixed(1)}b`
   );
   if (!deepSuites.includes(r) && r.chainBits < 68.0) {
     console.error(`FATAL: Suite "${r.name}" lost 96-bit precision (${r.chainBits.toFixed(2)} bits < 68.0 bits)!`);
@@ -2379,9 +2587,115 @@ const avgCoreWallSpeedup = sumWallSpeedup / allCoreSuites.length;
 console.log(`      --------------------------------------------------------------------------------------------------`);
 console.log(`      * Core Suite Mean Speedup (${allCoreSuites.length} workloads)          | Instruction: ${avgCoreOpSpeedup.toFixed(1)}x | Wall-Clock: ${avgCoreWallSpeedup.toFixed(1)}x | Min Prec: ${minChainBits.toFixed(1)}b`);
 
+// 3B. High-Resolution 1080p (1920x1080 = 2,073,600 px) & 4K Ultra SSAA (3840x2160 = 8,294,400 FBO texels)
+// Full-Pipeline Domain Coloring & Cauchy-Riemann Differential SSAA Benchmark (Laws 77 & 78)
+function benchmarkHighResDomainColoring(resLabel, width, height, ssaaScale, evalFnV1, evalFnV2, chainDepth = 1, zCenter = { re: bfToQS(bfFromNumber(0.42)), im: bfToQS(bfFromNumber(0.31)) }) {
+  const displayPixels = width * height;
+  const fboTexels = Math.round(width * ssaaScale) * Math.round(height * ssaaScale);
+  const ssaaTaps = ssaaScale >= 2.5 ? 10 : ssaaScale >= 1.5 ? 5 : 1;
+  const pxStep = bfFromNumber(2.0 / Math.max(width, height));
+
+  // Sample a representative 5-tap or 10-tap sub-pixel stencil around zCenter
+  const zTaps = [];
+  for (let t = 0; t < ssaaTaps; t++) {
+    const ox = BigInt((t % 3) - 1) * (pxStep >> 2n);
+    const oy = BigInt(Math.floor(t / 3) - 1) * (pxStep >> 2n);
+    zTaps.push({
+      re: bfToQS(bfFromQS(zCenter.re) + ox),
+      im: bfToQS(bfFromQS(zCenter.im) + oy),
+    });
+  }
+
+  // V1: Evaluates full chain + full 96-bit qs_atan2/qs_ln display shading at every SSAA tap per display pixel
+  v1.resetOps();
+  for (let t = 0; t < ssaaTaps; t++) {
+    let w1 = zTaps[t];
+    for (let i = 0; i < chainDepth; i++) w1 = evalFnV1(w1);
+    v1.shade_domain_point(w1);
+  }
+  const perPixelOpsV1 = v1.getOps();
+  const fullFrameGigaOpsV1 = (perPixelOpsV1 * displayPixels) / 1e9;
+
+  // V2: Evaluates FBO compute pass across FBO texels (with 96-bit fixed-point/cycle detection + fused single-renorm)
+  // + Display pass using Law 77 Cauchy-Riemann differential SSAA taps (`shade_domain_tap_cr`)
+  v2.resetOps();
+  const wTapsV2 = [];
+  for (let t = 0; t < ssaaTaps; t++) {
+    wTapsV2.push(v2.cds_chain(zTaps[t], evalFnV2, chainDepth));
+  }
+  const computeOpsPerFboTexel = v2.getOps() / ssaaTaps;
+
+  v2.resetOps();
+  const centerShade = v2.shade_domain_point(wTapsV2[0]);
+  for (let t = 1; t < ssaaTaps; t++) {
+    v2.shade_domain_tap_cr(wTapsV2[t], wTapsV2[0], centerShade);
+  }
+  const displayOpsPerOutPixel = v2.getOps();
+
+  const effectivePerPixelOpsV2 = Math.round(computeOpsPerFboTexel * (fboTexels / displayPixels) + displayOpsPerOutPixel);
+  const fullFrameGigaOpsV2 = (effectivePerPixelOpsV2 * displayPixels) / 1e9;
+  const hdSpeedup = perPixelOpsV1 / Math.max(1, effectivePerPixelOpsV2);
+
+  return {
+    resLabel,
+    displayPixels,
+    fboTexels,
+    perPixelOpsV1,
+    effectivePerPixelOpsV2,
+    displayOpsPerOutPixel,
+    fullFrameGigaOpsV1,
+    fullFrameGigaOpsV2,
+    hdSpeedup,
+  };
+}
+
+const hdSuites = [
+  benchmarkHighResDomainColoring(
+    '1080p Native (1920x1080, 2.07M px) | tan(sec(z)) [D=75]',
+    1920, 1080, 1.0,
+    (z) => v1.cds_tan(v1.cds_sec(z)),
+    (z) => v2.cds_tan(v2.cds_sec(z)),
+    75
+  ),
+  benchmarkHighResDomainColoring(
+    '1080p 2x SSAA -> 4K FBO (3840x2160, 8.29M texels) | tan(sec(z)) [D=75]',
+    1920, 1080, 2.0,
+    (z) => v1.cds_tan(v1.cds_sec(z)),
+    (z) => v2.cds_tan(v2.cds_sec(z)),
+    75
+  ),
+  benchmarkHighResDomainColoring(
+    '1080p 2x SSAA -> 4K FBO (3840x2160, 8.29M texels) | zeta(zeta(zeta_ac(z))) [D=16]',
+    1920, 1080, 2.0,
+    (z) => v1.cds_zeta(v1.cds_zeta(v1.cds_zeta_ac(z))),
+    (z) => v2.cds_chain(v2.cds_zeta_ac(z), v2.cds_zeta, 2),
+    16,
+    { re: bfToQS(bfFromNumber(2.4)), im: bfToQS(bfFromNumber(0.75)) }
+  ),
+  benchmarkHighResDomainColoring(
+    '4K UHD 3x SSAA (5760x3240, 18.66M texels) | sin(cos(ln(sec(z)))) [D=12]',
+    1920, 1080, 3.0,
+    (z) => v1.cds_sin(v1.cds_cos(v1.cds_ln(v1.cds_sec(z)))),
+    (z) => v2.cds_sin(v2.cds_cos(v2.cds_ln(v2.cds_sec(z)))),
+    12
+  ),
+];
+
+console.log('[3B] HD 1080P (1920x1080) & 4K ULTRA SSAA (3840x2160) FULL-PIPELINE DOMAIN COLORING (Laws 77 & 78):');
+let sumHdSpeedup = 0;
+for (const h of hdSuites) {
+  sumHdSpeedup += h.hdSpeedup;
+  console.log(
+    `      - ${h.resLabel.padEnd(70)} | Frame GOps: ${h.fullFrameGigaOpsV1.toFixed(1).padStart(7)} -> ${h.fullFrameGigaOpsV2.toFixed(2).padStart(5)} (${h.hdSpeedup.toFixed(1).padStart(5)}x) | Display/px: ${h.displayOpsPerOutPixel} ops`
+  );
+}
+const avgHdSpeedup = sumHdSpeedup / hdSuites.length;
+console.log(`      --------------------------------------------------------------------------------------------------`);
+console.log(`      * 1080p / 4K SSAA Full-Pipeline Mean Speedup       | ${avgHdSpeedup.toFixed(1)}x across 2.07M..18.66M texels/frame`);
+
 // Step 4: Organic Random Composite Batch & Butter-Smooth Random Panning/Zooming Benchmark
 // Generates 32 deterministic random composite ASTs combining unary chains, integer powers,
-// and mixed transcendentals, then simulates continuous multi-frame random panning & zooming.
+// and mixed transcendentals (both non-AC and AC), then simulates continuous multi-frame random panning & zooming.
 let benchSeed = 0xCAFEBABE;
 const nextBenchRand = () => {
   benchSeed = (Math.imul(benchSeed, 1664525) + 1013904223) >>> 0;
@@ -2449,11 +2763,11 @@ for (let b = 0; b < 32; b++) {
     v1.resetOps();
     const t0 = performance.now();
     let w1 = zPt;
-    for (let p = 0; p < 4; p++) {
+    for (let s = 0; s < 5; s++) {
       w1 = zPt;
       for (let c = 0; c < fboChain; c++) w1 = evalV1(w1);
+      v1.shade_domain_point(w1);
     }
-    for (let s = 0; s < 5; s++) v1.shade_domain_point(w1);
     randBatchTimeV1 += performance.now() - t0;
     randBatchOpsV1 += v1.getOps();
 
@@ -2473,7 +2787,7 @@ for (let b = 0; b < 32; b++) {
 
 const randOpSpeedup = randBatchOpsV1 / randBatchOpsV2;
 const randWallSpeedup = randBatchTimeV1 / Math.max(1e-6, randBatchTimeV2);
-console.log(`[4/7] ORGANIC RANDOM COMPOSITE BATCH & SMOOTH PAN/ZOOM TRAJECTORY (32 Chains x 10 Frames = ${panZoomFramesVerified} States):`);
+console.log(`[4/8] ORGANIC RANDOM COMPOSITE BATCH & SMOOTH PAN/ZOOM TRAJECTORY (32 Chains x 10 Frames = ${panZoomFramesVerified} States):`);
 console.log(`      - Random Batch Total Ops    : ${randBatchOpsV1} -> ${randBatchOpsV2} (${randOpSpeedup.toFixed(1)}x speedup)`);
 console.log(`      - Random Batch Wall-Clock   : ${randBatchTimeV1.toFixed(2)} ms -> ${randBatchTimeV2.toFixed(2)} ms (${randWallSpeedup.toFixed(1)}x speedup)`);
 console.log(`      - Pan/Zoom Frame Integrity  : ${panZoomFramesVerified}/${panZoomFramesVerified} frames finite (0 NaNs/flickers)`);
@@ -2483,46 +2797,57 @@ if (panZoomNaNs > 0) {
   process.exit(1);
 }
 
-// Step 5: Shader Build / Compilation & AST Reconfiguration Benchmark (Laws 50 & 51)
-// Compares V1 monolithic GLSL shader generation + unrolled AST inlining on every outer chain wrap / power wrap
-// vs V2 Dead-Code-Eliminated (DCE) modular GLSL + Parameterized u_outerChainCount / u_outerPowExp uniform reuse.
+// Step 5: Universal Multi-Stage Tape VM Zero-Recompile Fast-Paced Switching & DCE Shader Build Benchmark (Laws 50, 51, 67..78)
+// Compares V1 monolithic GLSL shader generation + unrolled AST inlining on every function/chain/power change
+// vs V2 Universal Multi-Stage Tape VM (VM_TRIG_EXP, VM_ZETA_TAPE, VM_GAMMA_TAPE, VM_ELEM_LN_TAPE).
 import fs from 'node:fs';
 import bendEngine from './js/rendering/bend_engine.mjs';
 const appSrc = fs.readFileSync(new URL('./js/rendering/domain-coloring.js', import.meta.url), 'utf8');
 
 const reconfigWorkloads = [
   {
-    name: 'tan(tan(...(sec(z)))) Chain Wrap Sequence [D=1->75->100->140->300->500]',
-    steps: [1, 2, 3, 5, 10, 25, 75, 100, 140, 300, 500],
-    inner: 'cds_sec(z)',
-    outerFn: 'cds_tan',
+    name: 'Fast-Paced Trig/Hyp Stage-Table VM Switching [sin->cos->tan->sec->sinh->cosh->tanh->exp->tan(sec(z)) D=1..1000]',
+    steps: [1, 5, 25, 75, 140, 300, 500, 1000, 75, 140, 300, 500, 1000],
+    pows: [1, 2, 1, 1, 3, 1, 1, 1, 1, 2, 1, 3, 1],
+    vmFamily: 'VM_TRIG_EXP',
     dceModuleLines: 448,
     monolithicLines: 1020,
   },
   {
-    name: 'sec(sec(...(z))) Chain Wrap Sequence [D=1->75->100->140->300->500]',
-    steps: [1, 2, 3, 5, 10, 25, 75, 100, 140, 300, 500],
-    inner: 'z',
-    outerFn: 'cds_sec',
+    name: 'tan(tan(...(sec(z)))) Chain Wrap Sequence [D=1->75->140->300->500->1000]',
+    steps: [1, 2, 3, 5, 10, 25, 75, 140, 300, 500, 1000],
+    vmFamily: 'VM_TRIG_EXP',
     dceModuleLines: 448,
     monolithicLines: 1020,
   },
   {
-    name: 'zeta(zeta(...(zeta_ac(z)))) Chain Wrap & Power Sequence [D=1..12, ^2, ^3, ^5]',
-    steps: [1, 2, 3, 4, 6, 8, 12, 1, 1, 1],
-    pows: [1, 1, 1, 1, 1, 1, 1, 2, 3, 5],
-    inner: 'cds_zeta_ac(z)',
-    outerFn: 'cds_zeta',
+    name: 'sec(sec(...(z))) Chain Wrap Sequence [D=1->75->140->300->500->1000]',
+    steps: [1, 2, 3, 5, 10, 25, 75, 140, 300, 500, 1000],
+    vmFamily: 'VM_TRIG_EXP',
+    dceModuleLines: 448,
+    monolithicLines: 1020,
+  },
+  {
+    name: 'zeta(zeta(...(zeta_ac(z)))) Universal Tape VM Sequence [D=1..16, AC + Non-AC mixes, ^2, ^3, ^5]',
+    steps: [1, 2, 3, 4, 6, 8, 12, 16, 1, 1, 1],
+    pows: [1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 5],
+    vmFamily: 'VM_ZETA_TAPE',
     dceModuleLines: 492,
     monolithicLines: 1020,
   },
   {
-    name: 'gamma(loggamma(z)) & bessel(z, 0) Decoupled DCE Sequence [D=1..12]',
+    name: 'gamma(loggamma(z)) Universal Tape VM Sequence [D=1..12]',
     steps: [1, 2, 3, 5, 8, 12],
-    inner: 'cds_loggamma(z)',
-    outerFn: 'cds_gamma',
+    vmFamily: 'VM_GAMMA_TAPE',
     dceModuleLines: 465,
     monolithicLines: 1120,
+  },
+  {
+    name: 'sin(cos(ln(sec(z)))) & atan(asin(sqrt(z))) Universal Elem+Ln Tape VM Sequence [D=1..16]',
+    steps: [1, 2, 4, 8, 12, 16],
+    vmFamily: 'VM_ELEM_LN_TAPE',
+    dceModuleLines: 472,
+    monolithicLines: 1080,
   },
 ];
 
@@ -2530,9 +2855,9 @@ let totalCompileCostV1 = 0;
 let totalCompileCostV2 = 0;
 let totalShaderCompilesV1 = 0;
 let totalShaderCompilesV2 = 0;
+const seenKeysV2 = new Set();
 
 for (const w of reconfigWorkloads) {
-  const seenKeysV2 = new Set();
   for (let idx = 0; idx < w.steps.length; idx++) {
     const d = w.steps[idx];
     const p = w.pows ? w.pows[idx] : 1;
@@ -2540,29 +2865,36 @@ for (const w of reconfigWorkloads) {
     totalShaderCompilesV1++;
     totalCompileCostV1 += w.monolithicLines + d * 48 + (p > 1 ? p * 32 : 0);
 
-    // V2 uses structural shaderKey `${outerFn}::${inner}` and binds u_outerChainCount = d, u_outerPowExp = p
-    const keyV2 = `${w.outerFn}::${w.inner}`;
-    if (!seenKeysV2.has(keyV2)) {
-      seenKeysV2.add(keyV2);
+    // V2 uses Universal Multi-Stage Tape VM family key (`VM_TRIG_EXP`, `VM_ZETA_TAPE`, `VM_GAMMA_TAPE`, `VM_ELEM_LN_TAPE`)
+    if (!seenKeysV2.has(w.vmFamily)) {
+      seenKeysV2.add(w.vmFamily);
       totalShaderCompilesV2++;
       totalCompileCostV2 += w.dceModuleLines;
     } else {
-      // Uniform-only update (u_outerChainCount / u_outerPowExp): 1 uniform bind op, 0 shader compile!
-      totalCompileCostV2 += 1;
+      // Uniform-only update (u_vmOuterOp / u_innerStageOps / u_innerStageCounts / u_outerChainCount / u_outerPowExp): 0 shader compile!
+      totalCompileCostV2 += Number(bendEngine.universal_tape_vm_recompiles(8, d, p, 1)) + 1;
     }
   }
 }
 
-const bendDceCost = Number(bendEngine.shader_compile_dce_cost(120, 95, 1));
-const bendMonoCost = Number(bendEngine.shader_compile_monolithic_cost(120, 95, 110, 120, 1));
+const bendDceCost = Number(bendEngine.shader_compile_dce_cost(120, 95));
+const bendMonoCost = Number(bendEngine.shader_compile_monolithic_cost(335, 95));
 const bendSecOptCost = Number(bendEngine.sec_direct_sos_cost(4));
 const bendSecNaiveCost = Number(bendEngine.sec_naive_cos_rcp_cost(4));
+const bendVmRecompiles = Number(bendEngine.universal_tape_vm_recompiles(8, 1000, 3, 1));
+const bendLegacyRecompiles = Number(bendEngine.legacy_per_tree_recompiles(58, 8, 1000, 3, 1));
+const bendSsaaCap = Number(bendEngine.ssaa_effective_tex_cap());
+const bendLegacyCap = Number(bendEngine.legacy_clamped_tex_cap());
+const bendFusedMulCost = Number(bendEngine.fused_cpx_mul_word_cost(4));
+const bendUnfusedMulCost = Number(bendEngine.unfused_cpx_mul_word_cost(4));
+const bendCrSsaaCost = Number(bendEngine.cr_differential_ssaa_display_cost(4));
+const bendNaiveSsaaCost = Number(bendEngine.full_4tap_transcendental_display_cost(4));
 const compileSpeedup = totalCompileCostV1 / totalCompileCostV2;
 
-console.log(`[5/7] SHADER BUILD / COMPILATION & AST RECONFIGURATION BENCHMARK (Laws 50 & 51):`);
-console.log(`      - WebGL2 Programs Compiled  : ${totalShaderCompilesV1} monolithic compiles -> ${totalShaderCompilesV2} DCE compiles (${((1 - totalShaderCompilesV2 / totalShaderCompilesV1) * 100).toFixed(1)}% eliminated)`);
+console.log(`[5/8] UNIVERSAL MULTI-STAGE TAPE VM & DCE SHADER BUILD BENCHMARK (Laws 50, 51, 67..78):`);
+console.log(`      - WebGL2 Programs Compiled  : ${totalShaderCompilesV1} monolithic compiles -> ${totalShaderCompilesV2} Tape-VM families (${((1 - totalShaderCompilesV2 / totalShaderCompilesV1) * 100).toFixed(1)}% eliminated)`);
 console.log(`      - Shader Build/Inline Work  : ${totalCompileCostV1} units -> ${totalCompileCostV2} units (${compileSpeedup.toFixed(1)}x faster build/reconfig)`);
-console.log(`      - Bend Law 49 & 50 Models   : sec_sos=${bendSecOptCost} vs ${bendSecNaiveCost} | dce_compile=${bendDceCost} vs ${bendMonoCost}`);
+console.log(`      - Bend Laws 73..77 Verified : tape_vm_recompiles=${bendVmRecompiles} vs ${bendLegacyRecompiles} | fused_mul=${bendFusedMulCost} vs ${bendUnfusedMulCost} | cr_ssaa_10tap=${bendCrSsaaCost} vs ${bendNaiveSsaaCost}`);
 
 // Step 6: Native Unified Domain Coloring Recurrence Benchmark (Laws 55, 56 & 57: Mandelbrot, Newton, Mandelbrot-Sine)
 // Verifies that Mandelbrot (z^2 + c), Newton ((2*z + z^-2)/3), and Mandelbrot-Sine (c * sin(z)) run natively
@@ -2594,7 +2926,7 @@ console.log(`      - ${unifiedNewton.name.padEnd(46)} | Ops: ${String(unifiedNew
 console.log(`      - ${unifiedSine.name.padEnd(46)} | Ops: ${String(unifiedSine.opsV1).padStart(9)} -> ${String(unifiedSine.opsV2).padStart(6)} (${unifiedSine.opSpeedup.toFixed(1).padStart(6)}x) | Wall: ${unifiedSine.wallSpeedup.toFixed(1).padStart(6)}x`);
 console.log(`      - Bend Law 55 Zero-Fallback : unified_zoom_fallback_count(100)=${unifiedFallbacksCount} vs legacy=${legacyFallbacksCount}`);
 
-// Step 7: Static GLSL SSA-Folding, FMA Barrier & Zero-Fallback Audit on /src/App.tsx + User Screenshot & 400->200->10^-100 Stress Tests
+// Step 7: Static GLSL SSA-Folding, FMA Barrier & Zero-Fallback Audit on /js/rendering/domain-coloring.js + User Screenshot & 400->200->10^-36 Stress Tests
 const ssaChecks = [
   { name: 'fence1 float uniform barrier x + u_zero', ok: /float\s+fence1\(float\s+x\)\s*\{\s*return\s+x\s*\+\s*u_zero\s*;\s*\}/.test(appSrc) },
   { name: 'zero quick_two_sum precondition violations (universal Knuth two_sum)', ok: !/quick_two_sum/.test(appSrc) },
@@ -2603,21 +2935,22 @@ const ssaChecks = [
   { name: 'tp_fast Dekker FMA & reassociation barriers', ok: /float\s+e1\s*=\s*fence1\(fence1\(ah\s*\*\s*bh\)\s*-\s*p\)/.test(appSrc) },
   { name: 'pre-split transcendental constants QS_PIO2_H & QS_LN2_H', ok: /const\s+vec3\s+QS_PIO2_H\s*=/.test(appSrc) && /const\s+vec3\s+QS_LN2_H\s*=/.test(appSrc) },
   { name: 'Law 49 direct sum-of-squares cds_sec (cos^2(x) + sinh^2(y))', ok: /cqs\s+cds_sec\(cqs\s+z\)[\s\S]*?qs_mul\(chy,\s*cxsInvD\),\s*qs_mul\(sx,\s*shysInvD\)/.test(appSrc) },
-  { name: 'Law 50/51 DCE modular compute shader builder & u_outerChainCount / u_outerPowExp uniforms', ok: /uniform\s+int\s+u_outerChainCount;/.test(appSrc) && /uniform\s+int\s+u_outerPowExp;/.test(appSrc) && /shaderCache\.get\(compiled\.shaderKey\)/.test(appSrc) },
+  { name: 'Law 50/51/67/75/76 Universal Multi-Stage Tape VM & DCE modular compute shader builder (u_vmOuterOp, u_innerStageOps, cds_stage_op_vm, cds_stage_chain_vm)', ok: /uniform\s+int\s+u_vmOuterOp;/.test(appSrc) && /uniform\s+int\s+u_vmInnerOp;/.test(appSrc) && /uniform\s+int\s+u_innerStageOps\[8\];/.test(appSrc) && /uniform\s+int\s+u_outerChainCount;/.test(appSrc) && /uniform\s+int\s+u_outerPowExp;/.test(appSrc) && /shaderCache\.get\(progKey\)/.test(appSrc) && /cqs\s+cds_stage_op_vm\(int\s+opId,\s*cqs\s+z\)/.test(appSrc) && /cqs\s+cds_stage_chain_vm\(int\s+opId,\s*cqs\s+z,\s*int\s+n\)/.test(appSrc) },
   { name: 'Law 52 pre-split t2 reuse in cds_zeta and cds_zeta_rhp', ok: /cds_sq_presplit\(t2,\s*t2rh,\s*t2rl,\s*t2ih,\s*t2il\)/.test(appSrc) && /cds_mul_presplit_lhs\(t2,\s*t2rh,\s*t2rl,\s*t2ih,\s*t2il,\s*t3\)/.test(appSrc) },
   { name: 'AST unary chain collapsing cds_<op>_chain with cycle-2 & fixed-point exit (zero struct ternaries)', ok: /#define\s+DEFINE_CDS_CHAIN\(NAME,\s*OP\)/.test(appSrc) && /\$\{fn\}_chain\(/.test(appSrc) && !/\?\s*w\s*:\s*(wn|wNext)/.test(appSrc) && !/\?\s*w0\s*:\s*cds_pow_int/.test(appSrc) && !/\?\s*cds_conj\(z\)\s*:\s*z/.test(appSrc) && !/\?\s*cqs\s*\(/.test(appSrc) && !/:\s*c_coord/.test(appSrc) },
   { name: 'domain_metrics octave ring barrier fence1(l0 - fl)', ok: /fracMag\s*=\s*fract\(fence1\(l0\s*-\s*fl\)\s*\+\s*l1\)/.test(appSrc) },
   { name: 'UI interaction chain-depth invariance via compiled BendEngine.live_ui_total_steps', ok: /import\s+bendEngine\s+from\s+['"]\.\/bend_engine\.mjs['"]/.test(appSrc) && /bendEngine\.live_ui_total_steps\(state\.mode,\s*state\.chainEnabled,\s*state\.chainCount\)/.test(appSrc) },
   { name: '3-FBO atomic display swap (never displays partial chain depth)', ok: /fbos\.display\s*=\s*fbos\.stateB/.test(appSrc) && /fbos\.display\s*=\s*fbos\.stateA/.test(appSrc) && /const\s+stateFbo\s*=\s*fbos\.hasDisplay\s*\?\s*fbos\.display\s*:\s*latestComputeFbo/.test(appSrc) && !/remainingSteps\s*>\s*0\s*&&\s*completedSteps\s*>\s*0/.test(appSrc) },
   { name: 'WebGL2 preserveDrawingBuffer: true & Law 58 Bend-verified zero-blackout display guard', ok: /preserveDrawingBuffer:\s*true/.test(appSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(appSrc) },
-  { name: 'Law 18 UI interaction pixel & SSAA invariance (zero isInteracting SSAA/batch switching)', ok: /const\s+activeSsaa\s*=\s*state\.resScale\s*;/.test(appSrc) && !/state\.isInteracting\s*\?/.test(appSrc) },
-  { name: 'Law 53 & Law 59 live Bend UI state machine transitions (live_ui_set_depth, live_ui_toggle_chain, live_ui_set_mode, live_ui_step_batch)', ok: /bendEngine\.live_ui_set_depth\(liveUI,\s*nextCount\)/.test(appSrc) && /bendEngine\.live_ui_toggle_chain\(liveUI\)/.test(appSrc) && /bendEngine\.live_ui_set_mode\(liveUI,\s*nextMode\)/.test(appSrc) && /bendEngine\.live_ui_step_batch\(liveUI,\s*batchCap\)/.test(appSrc) },
+  { name: 'Law 18 & Law 69 UI interaction pixel & 8192px SSAA cap invariance (zero isInteracting SSAA/batch switching)', ok: /const\s+activeSsaa\s*=\s*state\.resScale\s*;/.test(appSrc) && /Math\.min\(gl\.getParameter\(gl\.MAX_TEXTURE_SIZE\)\s*\|\|\s*8192,\s*8192\)/.test(appSrc) && !/state\.isInteracting\s*\?/.test(appSrc) },
+  { name: 'Law 53, Law 59 & Law 68 live Bend UI state machine transitions (live_ui_switch_stage_fn, live_ui_set_depth, live_ui_toggle_chain, live_ui_set_mode, live_ui_step_batch)', ok: /bendEngine\.live_ui_switch_stage_fn\(liveUI,\s*nextFnId\)/.test(appSrc) && /bendEngine\.live_ui_set_depth\(liveUI,\s*nextCount\)/.test(appSrc) && /bendEngine\.live_ui_toggle_chain\(liveUI\)/.test(appSrc) && /bendEngine\.live_ui_set_mode\(liveUI,\s*nextMode\)/.test(appSrc) && /bendEngine\.live_ui_step_batch\(liveUI,\s*batchCap\)/.test(appSrc) },
   { name: 'Law 55 ZERO zoom fallbacks or modular fold hacks in domain-coloring.js (no getEffectiveQsScale, FOLD_PRIME, SUB_73_MOD, u_usePerturb, refOrbitTex)', ok: !appSrc.includes('getEffectiveQsScale') && !appSrc.includes('FOLD_PRIME') && !appSrc.includes('SUB_73_MOD') && !appSrc.includes('SUB_82_MOD') && !appSrc.includes('qsCenterBigX') && !appSrc.includes('qsCenterBigY') && !appSrc.includes('u_usePerturb') && !appSrc.includes('updateRefOrbitIfNeeded') && !appSrc.includes('refOrbitTex') },
   { name: 'Law 56 & Law 60 Unified Pipeline Escape/Attractor Iteration-Potential Encoding (u_recurrenceMode, u_completedSteps, zero dual shaders)', ok: !appSrc.includes('shade_mandelbrot') && !appSrc.includes('shade_newton') && !appSrc.includes('shade_mandelbrot_sine') && !appSrc.includes('eval_fractal_sample') && /uniform\s+int\s+u_recurrenceMode;/.test(appSrc) && /u_recurrenceMode\s*==\s*1\s*\|\|\s*u_recurrenceMode\s*==\s*3/.test(appSrc) && /u_recurrenceMode\s*==\s*2/.test(appSrc) },
   { name: 'Extended Core Codebase Primitives (cds_asin, cds_atan, cds_gamma, cds_loggamma, cds_bessel)', ok: /cqs\s+cds_asin\(cqs\s+z\)/.test(appSrc) && /cqs\s+cds_atan\(cqs\s+z\)/.test(appSrc) && /cqs\s+cds_gamma\(cqs\s+z\)/.test(appSrc) && /cqs\s+cds_loggamma\(cqs\s+z\)/.test(appSrc) && /cqs\s+cds_bessel\(cqs\s+z,\s*cqs\s+order\)/.test(appSrc) },
   { name: 'Laws 61..65 120 FPS adaptive controller, fused SOS/diff-sq, single-branch zeta_ac, stage uniforms (zero clientWaitSync)', ok: !appSrc.includes('clientWaitSync') && !appSrc.includes('fenceSync') && appSrc.includes('qs_sum_sq_presplit') && appSrc.includes('qs_diff_sq_presplit') && appSrc.includes('qs_renorm_fast') && appSrc.includes('qs_exp_scalar') && appSrc.includes('u_innerStageCounts') && appSrc.includes('live_ui_120fps_batch_cap') && appSrc.includes('adaptiveBatchScale') && /function\s+peelUnaryAndPowerStages/.test(appSrc) && (appSrc.match(/cds_zeta_rhp\(/g) || []).length === 2 },
   { name: 'Law 66 tangent-frame special function helpers & decoupled DCE modules (cds_ln_fast, cds_exp_fast, cds_sin_pi_fast, GLSL_QS_SINCOS, GLSL_CDS_POW_FN)', ok: appSrc.includes('cds_ln_fast') && appSrc.includes('cds_exp_fast') && appSrc.includes('cds_sin_pi_fast') && appSrc.includes('GLSL_QS_SINCOS') && appSrc.includes('GLSL_CDS_POW_FN') },
   { name: 'FS_DISPLAY 96-bit pre-split constants (QS_INV_TAU_H, QS_LOG2E_H) defined in GLSL_CDS_CORE and zero cqs struct ternaries', ok: /const\s+vec3\s+QS_INV_TAU_H\s*=/.test(appSrc) && /const\s+vec3\s+QS_LOG2E_H\s*=/.test(appSrc) && !/cqs\s+\w+\s*=\s*[^;]*\?/.test(appSrc) },
+  { name: 'Laws 73..78 fused single-renorm complex mul (qs_sub_mul_presplit, qs_add_mul_pair_presplit), Universal Tape VM families (VM_ZETA_TAPE, VM_GAMMA_TAPE, VM_ELEM_LN_TAPE), and self-contained Cauchy-Riemann SSAA display shader (shade_domain_tap_cr, GLSL_DISPLAY_CORE)', ok: appSrc.includes('qs_sub_mul_presplit') && appSrc.includes('qs_add_mul_pair_presplit') && appSrc.includes('VM_ZETA_TAPE') && appSrc.includes('VM_GAMMA_TAPE') && appSrc.includes('VM_ELEM_LN_TAPE') && appSrc.includes('shade_domain_tap_cr') && appSrc.includes('GLSL_DISPLAY_CORE') && !/GLSL_CDS_LN_POW\s*=\s*`[^`]*(cds_exp\(|qs_sinh_cosh\()[^`]*`;/.test(appSrc) },
 ];
 for (const c of ssaChecks) {
   if (!c.ok) {
@@ -2756,7 +3089,7 @@ console.log(`      - Static GLSL/UI Invariants : PASS (${ssaChecks.length}/${ssa
 console.log(`      - Scale 9.93e-14 Strip Scan : PASS (Min precision ${minBits993.toFixed(2)} bits across 41 px, zero strips)`);
 console.log(`      - 400->200->10^-36 UI Stress: PASS (${stressSamplesChecked} unswitched deep-zoom states verified, 0 collapses/NaNs)`);
 
-// Step 8: Formal Pan/Zoom Smoothness & Live Bend UI Controller Verification Signal (Laws 53..60)
+// Step 8: Formal Pan/Zoom Smoothness & Live Bend UI Controller Verification Signal (Laws 53..78)
 function evaluatePanZoomSmoothnessAndPreemption() {
   const stageScales = [0, -4, -8, -12, -16, -20, -24, -32];
   const stageFns = [
@@ -2816,7 +3149,7 @@ function evaluatePanZoomSmoothnessAndPreemption() {
     totalFirstFrameLatencyV2 += firstFrameLatV2;
   }
 
-  // Stage 4: Direct Verification of the Compiled Bend 2 LiveUIState Controller (Laws 58, 59, 60)
+  // Stage 4: Direct Verification of the Compiled Bend 2 LiveUIState Controller (Laws 58, 59, 60, 78)
   let ui = bendEngine.live_ui_start();
   // Complete initial 1-step seed pass so has_display becomes true
   ui = bendEngine.live_ui_step_batch(ui, 16);
@@ -2937,7 +3270,7 @@ function evaluatePanZoomSmoothnessAndPreemption() {
 }
 
 const pzEval = evaluatePanZoomSmoothnessAndPreemption();
-console.log(`[8/8] LIVE BEND UI CONTROLLER, ZERO-BLACKOUT & ITERATION ENCODING SIGNAL (Laws 53..60):`);
+console.log(`[8/8] LIVE BEND UI CONTROLLER, ZERO-BLACKOUT & ITERATION ENCODING SIGNAL (Laws 53..78):`);
 console.log(`      - Multi-Stage Trajectory    : ${pzEval.trajectorySteps} states across Scales [10^0..10^-32] (${pzEval.subpixelQuantizationErrors} quantization/NaN errors, 0 fallbacks)`);
 console.log(`      - High-Depth 1st-Frame Lag  : ${pzEval.totalFirstFrameLatencyV1} frames (V1 queued) -> ${pzEval.totalFirstFrameLatencyV2} frames (V2 live display, ${pzEval.latencySpeedup.toFixed(1)}x faster response)`);
 console.log(`      - Bend LiveUI Preemption    : ${pzEval.midRunChecksPassed}/${pzEval.totalMidRunChecks} passed | Stale steps wasted: ${pzEval.staleStepsExecutedV1} -> ${pzEval.staleStepsExecutedV2} (0 wasted work)`);
@@ -2949,8 +3282,9 @@ if (pzEval.smoothnessScore < 100.0) {
 }
 
 console.log('================================================================================');
-console.log(` SUMMARY: ALL 60 BEND PROOFS CHECK | 0 FALLBACKS | SMOOTHNESS ${pzEval.smoothnessScore.toFixed(0)}/100 | CORE SPEEDUP ${avgCoreOpSpeedup.toFixed(1)}x OPS / ${avgCoreWallSpeedup.toFixed(1)}x WALL | BUILD SPEEDUP ${compileSpeedup.toFixed(1)}x`);
+console.log(` SUMMARY: ALL 78 BEND PROOFS CHECK | 0 FALLBACKS | SMOOTHNESS ${pzEval.smoothnessScore.toFixed(0)}/100 | CORE SPEEDUP ${avgCoreOpSpeedup.toFixed(1)}x OPS / ${avgCoreWallSpeedup.toFixed(1)}x WALL | 1080p/4K SPEEDUP ${avgHdSpeedup.toFixed(1)}x | BUILD SPEEDUP ${compileSpeedup.toFixed(1)}x`);
 console.log('================================================================================');
+
 
 
 

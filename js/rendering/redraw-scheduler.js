@@ -11,6 +11,9 @@ export function configureRedrawScheduler(callback) {
 }
 
 export function requestRedrawAll() {
+    if (typeof requestAnimationFrame !== 'function') {
+        return;
+    }
     if (context.redrawRequest) {
         context.redrawQueued = true;
         return;

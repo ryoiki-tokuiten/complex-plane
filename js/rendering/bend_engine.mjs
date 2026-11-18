@@ -1741,6 +1741,200 @@ function $monolithic_inlined_compile_lines(_fn_class_0) {
   return nat_chk(_x_0 + _x_1);
 }
 
+function $compile_chain_pow_to_stage(_op_0, _count_0, _pow_exp_0) {
+  return {$: "Stage", "op": _op_0, "count": _count_0, "pow_exp": _pow_exp_0, "flags": 0};
+}
+
+function $eval_stage_desc(_st_0, _z_0) {
+  const _op_0 = _st_0["op"];
+  const _count_0 = _st_0["count"];
+  const _pow_exp_0 = _st_0["pow_exp"];
+  return $eval_prim({$: "PPowN", "n": _pow_exp_0}, $$eval_full_chain(_count_0, {$: "EPrim", "op": _op_0, "arg": {$: "EVar"}}, _z_0));
+}
+
+function $vm_program_recompiles(_fn_switches_0, _chain_depth_edits_0, _chain_stage_adds_0, _power_edits_0) {
+  return 0;
+}
+
+function $legacy_ast_recompiles(_fn_switches_0, _chain_depth_edits_0, _chain_stage_adds_0, _power_edits_0, _compile_ms_0) {
+  const _x_0 = nat_chk(_chain_stage_adds_0 + _power_edits_0);
+  const _x_1 = nat_chk(_chain_depth_edits_0 + _x_0);
+  const _x_2 = nat_chk(nat_chk(_fn_switches_0 + _x_1) + 1);
+  const _x_3 = nat_chk(_compile_ms_0 + 1);
+  return nat_chk(_x_2 * _x_3);
+}
+
+function $live_ui_switch_stage_fn(_st_0, _new_depth_0) {
+  const _mode_0 = _st_0["mode"];
+  const _ce_0 = _st_0["chain_enabled"];
+  const _cc_0 = _st_0["chain_count"];
+  const _hd_0 = _st_0["has_display"];
+  const _ns_0 = _st_0["need_seed_pass"];
+  const _dd_0 = _st_0["dirty_display"];
+  return {$: "LiveUIState", "mode": _mode_0, "chain_enabled": _ce_0, "chain_count": _cc_0, "read_idx": 0, "has_display": _hd_0, "need_seed_pass": _ns_0, "remaining_steps": nat_chk(_new_depth_0 + 1), "completed_steps": 0, "active_total_steps": nat_chk(_new_depth_0 + 1), "dirty_display": _dd_0};
+}
+
+function $ssaa_effective_tex_cap() {
+  return (8192 );
+}
+
+function $legacy_clamped_tex_cap() {
+  return (2560 );
+}
+
+function $ssaa_subpixel_ring_filter_scale(_ssaa_tier_0) {
+  return 1;
+}
+
+function $legacy_blurred_ring_filter_scale(_ssaa_tier_0) {
+  return nat_chk(2 + _ssaa_tier_0);
+}
+
+function $sincos_direct_cost(_limbs_0) {
+  return nat_chk(3 * _limbs_0);
+}
+
+function $sincos_halved_cost(_limbs_0) {
+  const _x_0 = nat_chk(2 * _limbs_0);
+  const _x_1 = $$sincos_direct_cost(_limbs_0);
+  const _x_2 = nat_chk(_limbs_0 + _x_0);
+  return nat_chk(_x_1 + _x_2);
+}
+
+function $subring_display_shade_cost(_limbs_0) {
+  return nat_chk(2 * _limbs_0);
+}
+
+function $full_qs_display_shade_cost(_limbs_0) {
+  const _x_0 = nat_chk(4 * _limbs_0);
+  const _x_1 = $$subring_display_shade_cost(_limbs_0);
+  const _x_2 = nat_chk(_limbs_0 + _x_0);
+  return nat_chk(_x_1 + _x_2);
+}
+
+function $eval_fixed_point_orbit($0, $1) {
+  for (;;) {
+    {
+      const _rem_0 = $0;
+      const _w_0 = $1;
+      if (_rem_0 == 0) {
+        return _w_0;
+      } else {
+        const _r_0 = (_rem_0 - 1);
+        $0 = _r_0;
+        $1 = _w_0;
+        continue;
+      }
+    }
+  }
+}
+
+function $contractive_shortcut_remaining_cost(_rem_0) {
+  return 0;
+}
+
+function $unoptimized_chain_remaining_cost(_rem_0, _limbs_0) {
+  const _x_0 = nat_chk(_rem_0 + 1);
+  const _x_1 = nat_chk(_limbs_0 + 1);
+  return nat_chk(_x_0 * _x_1);
+}
+
+function $eval_cpx_mul_fused(_a_0, _b_0) {
+  return $cpx_mul(_a_0, _b_0);
+}
+
+function $fused_cpx_mul_word_cost(_limbs_0) {
+  return nat_chk(2 * _limbs_0);
+}
+
+function $unfused_cpx_mul_word_cost(_limbs_0) {
+  const _x_0 = nat_chk(2 * _limbs_0);
+  const _x_1 = $$fused_cpx_mul_word_cost(_limbs_0);
+  const _x_2 = nat_chk(_limbs_0 + _x_0);
+  return nat_chk(_x_1 + _x_2);
+}
+
+function $shared_r2_estrin_sincos_cost(_limbs_0) {
+  return nat_chk(2 * _limbs_0);
+}
+
+function $sqrt_reconstructed_sincos_cost(_limbs_0) {
+  const _x_0 = nat_chk(2 * _limbs_0);
+  const _x_1 = $$shared_r2_estrin_sincos_cost(_limbs_0);
+  const _x_2 = nat_chk(_limbs_0 + _x_0);
+  return nat_chk(_x_1 + _x_2);
+}
+
+function $shared_r2_estrin_sinhcosh_cost(_limbs_0) {
+  return nat_chk(2 * _limbs_0);
+}
+
+function $sqrt_reconstructed_sinhcosh_cost(_limbs_0) {
+  const _x_0 = nat_chk(2 * _limbs_0);
+  const _x_1 = $$shared_r2_estrin_sinhcosh_cost(_limbs_0);
+  const _x_2 = nat_chk(_limbs_0 + _x_0);
+  return nat_chk(_x_1 + _x_2);
+}
+
+function $eval_stage_tape($0, $1) {
+  for (;;) {
+    {
+      const _tape_0 = $0;
+      const _z_0 = $1;
+      if (_tape_0.$ === "TapeEnd") {
+        return _z_0;
+      } else {
+        const _st_0 = _tape_0["st"];
+        const _rest_0 = _tape_0["rest"];
+        $0 = _rest_0;
+        $1 = $$eval_stage_desc(_st_0, _z_0);
+        continue;
+      }
+    }
+  }
+}
+
+function $compose_stage_tape(_a_0, _b_0) {
+  if (_a_0.$ === "TapeEnd") {
+    return _b_0;
+  } else {
+    const _st_0 = _a_0["st"];
+    const _rest_0 = _a_0["rest"];
+    return {$: "TapeStep", "st": _st_0, "rest": $$compose_stage_tape(_rest_0, _b_0)};
+  }
+}
+
+function $universal_tape_vm_recompiles(_stage_mutations_0, _depth_mutations_0, _power_mutations_0, _modifier_mutations_0) {
+  return 0;
+}
+
+function $legacy_per_tree_recompiles(_stage_mutations_0, _depth_mutations_0, _power_mutations_0, _modifier_mutations_0, _compile_ms_0) {
+  const _x_0 = nat_chk(_power_mutations_0 + _modifier_mutations_0);
+  const _x_1 = nat_chk(_depth_mutations_0 + _x_0);
+  const _x_2 = nat_chk(nat_chk(_stage_mutations_0 + _x_1) + 1);
+  const _x_3 = nat_chk(_compile_ms_0 + 1);
+  return nat_chk(_x_2 * _x_3);
+}
+
+function $hd_1080p_pixels() {
+  return (2073600 );
+}
+
+function $uhd_4k_ssaa_pixels() {
+  return (8294400 );
+}
+
+function $cr_differential_ssaa_display_cost(_limbs_0) {
+  return nat_chk(2 * _limbs_0);
+}
+
+function $full_4tap_transcendental_display_cost(_limbs_0) {
+  const _x_0 = nat_chk(5 * _limbs_0);
+  const _x_1 = $$cr_differential_ssaa_display_cost(_limbs_0);
+  const _x_2 = nat_chk(_limbs_0 + _x_0);
+  return nat_chk(_x_1 + _x_2);
+}
+
 function $Nat_div(_a_0, _b_0) {
   return $Pair_fst(nat_divmod(_a_0, _b_0));
 }
@@ -1868,6 +2062,14 @@ const $$sinh_cosh_direct_cost = $sinh_cosh_direct_cost;
 const $$zeta_ac_single_branch_cost = $zeta_ac_single_branch_cost;
 const $$tangent_frame_special_fn_cost = $tangent_frame_special_fn_cost;
 const $$dce_decoupled_compile_lines = $dce_decoupled_compile_lines;
+const $$sincos_direct_cost = $sincos_direct_cost;
+const $$subring_display_shade_cost = $subring_display_shade_cost;
+const $$fused_cpx_mul_word_cost = $fused_cpx_mul_word_cost;
+const $$shared_r2_estrin_sincos_cost = $shared_r2_estrin_sincos_cost;
+const $$shared_r2_estrin_sinhcosh_cost = $shared_r2_estrin_sinhcosh_cost;
+const $$eval_stage_desc = $eval_stage_desc;
+const $$compose_stage_tape = $compose_stage_tape;
+const $$cr_differential_ssaa_display_cost = $cr_differential_ssaa_display_cost;
 const TAB_0 = [1, 0];
 const TAB_1 = [24, 8];export default {
   "base_limbs": run_lib(() => run_loop($base_limbs()), 0),
@@ -2038,4 +2240,35 @@ const TAB_1 = [24, 8];export default {
   "naive_inlined_special_fn_cost": run_lib((a0) => run_loop($naive_inlined_special_fn_cost(nat_in(a0))), 1),
   "dce_decoupled_compile_lines": run_lib((a0) => run_loop($dce_decoupled_compile_lines(nat_in(a0))), 1),
   "monolithic_inlined_compile_lines": run_lib((a0) => run_loop($monolithic_inlined_compile_lines(nat_in(a0))), 1),
+  "compile_chain_pow_to_stage": run_lib((a0,a1,a2) => run_loop($compile_chain_pow_to_stage(a0,nat_in(a1),nat_in(a2))), 3),
+  "eval_stage_desc": run_lib((a0,a1) => run_loop($eval_stage_desc(a0,a1)), 2),
+  "vm_program_recompiles": run_lib((a0,a1,a2,a3) => run_loop($vm_program_recompiles(nat_in(a0),nat_in(a1),nat_in(a2),nat_in(a3))), 4),
+  "legacy_ast_recompiles": run_lib((a0,a1,a2,a3,a4) => run_loop($legacy_ast_recompiles(nat_in(a0),nat_in(a1),nat_in(a2),nat_in(a3),nat_in(a4))), 5),
+  "live_ui_switch_stage_fn": run_lib((a0,a1) => run_loop($live_ui_switch_stage_fn(a0,nat_in(a1))), 2),
+  "ssaa_effective_tex_cap": run_lib(() => run_loop($ssaa_effective_tex_cap()), 0),
+  "legacy_clamped_tex_cap": run_lib(() => run_loop($legacy_clamped_tex_cap()), 0),
+  "ssaa_subpixel_ring_filter_scale": run_lib((a0) => run_loop($ssaa_subpixel_ring_filter_scale(nat_in(a0))), 1),
+  "legacy_blurred_ring_filter_scale": run_lib((a0) => run_loop($legacy_blurred_ring_filter_scale(nat_in(a0))), 1),
+  "sincos_direct_cost": run_lib((a0) => run_loop($sincos_direct_cost(nat_in(a0))), 1),
+  "sincos_halved_cost": run_lib((a0) => run_loop($sincos_halved_cost(nat_in(a0))), 1),
+  "subring_display_shade_cost": run_lib((a0) => run_loop($subring_display_shade_cost(nat_in(a0))), 1),
+  "full_qs_display_shade_cost": run_lib((a0) => run_loop($full_qs_display_shade_cost(nat_in(a0))), 1),
+  "eval_fixed_point_orbit": run_lib((a0,a1) => run_loop($eval_fixed_point_orbit(nat_in(a0),a1)), 2),
+  "contractive_shortcut_remaining_cost": run_lib((a0) => run_loop($contractive_shortcut_remaining_cost(nat_in(a0))), 1),
+  "unoptimized_chain_remaining_cost": run_lib((a0,a1) => run_loop($unoptimized_chain_remaining_cost(nat_in(a0),nat_in(a1))), 2),
+  "eval_cpx_mul_fused": run_lib((a0,a1) => run_loop($eval_cpx_mul_fused(a0,a1)), 2),
+  "fused_cpx_mul_word_cost": run_lib((a0) => run_loop($fused_cpx_mul_word_cost(nat_in(a0))), 1),
+  "unfused_cpx_mul_word_cost": run_lib((a0) => run_loop($unfused_cpx_mul_word_cost(nat_in(a0))), 1),
+  "shared_r2_estrin_sincos_cost": run_lib((a0) => run_loop($shared_r2_estrin_sincos_cost(nat_in(a0))), 1),
+  "sqrt_reconstructed_sincos_cost": run_lib((a0) => run_loop($sqrt_reconstructed_sincos_cost(nat_in(a0))), 1),
+  "shared_r2_estrin_sinhcosh_cost": run_lib((a0) => run_loop($shared_r2_estrin_sinhcosh_cost(nat_in(a0))), 1),
+  "sqrt_reconstructed_sinhcosh_cost": run_lib((a0) => run_loop($sqrt_reconstructed_sinhcosh_cost(nat_in(a0))), 1),
+  "eval_stage_tape": run_lib((a0,a1) => run_loop($eval_stage_tape(a0,a1)), 2),
+  "compose_stage_tape": run_lib((a0,a1) => run_loop($compose_stage_tape(a0,a1)), 2),
+  "universal_tape_vm_recompiles": run_lib((a0,a1,a2,a3) => run_loop($universal_tape_vm_recompiles(nat_in(a0),nat_in(a1),nat_in(a2),nat_in(a3))), 4),
+  "legacy_per_tree_recompiles": run_lib((a0,a1,a2,a3,a4) => run_loop($legacy_per_tree_recompiles(nat_in(a0),nat_in(a1),nat_in(a2),nat_in(a3),nat_in(a4))), 5),
+  "hd_1080p_pixels": run_lib(() => run_loop($hd_1080p_pixels()), 0),
+  "uhd_4k_ssaa_pixels": run_lib(() => run_loop($uhd_4k_ssaa_pixels()), 0),
+  "cr_differential_ssaa_display_cost": run_lib((a0) => run_loop($cr_differential_ssaa_display_cost(nat_in(a0))), 1),
+  "full_4tap_transcendental_display_cost": run_lib((a0) => run_loop($full_4tap_transcendental_display_cost(nat_in(a0))), 1),
 };

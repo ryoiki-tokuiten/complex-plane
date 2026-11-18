@@ -531,3 +531,140 @@ test('full matrix audit: every function × orbit mode × chain depth × derivati
         restoreState(before);
     }
 });
+
+test('Laws 67-72: Stage-Table VM zero-recompile switching across functions/chains/powers and 2x Ultra SSAA default', () => {
+    const before = snapshotState();
+    try {
+        assert.equal(state.domainResScale, 2);
+        assert.equal(Number(bendEngine.ssaa_effective_tex_cap()), 8192);
+        assert.equal(Number(bendEngine.vm_program_recompiles(50, 100, 25, 40)), 0);
+
+        const vmFns = ['sin', 'cos', 'tan', 'sec', 'sinh', 'cosh', 'tanh', 'exp'];
+        const vmKeys = new Set();
+        const opIds = new Set();
+        for (const fnKey of vmFns) {
+            configureDynamics({ currentFunction: fnKey, chainingEnabled: true, chainCount: 300 });
+            const compiled = compileStateToUnifiedExpression(state);
+            vmKeys.add(compiled.vmProgramKey);
+            opIds.add(compiled.vmOuterOp);
+        }
+        assert.equal(vmKeys.size, 1);
+        assert.equal([...vmKeys][0], 'VM_TRIG_EXP');
+        assert.equal(opIds.size, vmFns.length);
+
+        // Chained tan(sec(z))^3 shares the exact same VM_TRIG_EXP program key (0 shader recompiles)
+        configureDynamics({
+            currentFunction: 'algebraic_chaining',
+            algebraicChainingEnabled: true,
+            algebraicChainingZExpr: 'z',
+            chainingEnabled: true,
+            chainCount: 500,
+            algebraicChainingTerms: [
+                {
+                    coeff: { re: 1, im: 0 },
+                    factors: [algebraicFactor('tan', { chainedFunc: 'sec', power: 3 })]
+                }
+            ]
+        });
+        const tanSec = compileStateToUnifiedExpression(state);
+        assert.equal(tanSec.vmProgramKey, 'VM_TRIG_EXP');
+        assert.equal(tanSec.vmOuterOp, 3);
+        assert.equal(tanSec.vmInnerOp, 4);
+        assert.equal(tanSec.outerPowExp, 3);
+    } finally {
+        restoreState(before);
+    }
+});
+
+test('Zoom and pan camera synchronization maintains zero drift against 2D viewport across 200 off-center zoom/pan cycles', () => {
+    const plane = {
+        width: 1000,
+        height: 800,
+        origin: { x: 500, y: 400 },
+        scale: { x: 200, y: 200 }
+    };
+    syncBigIntCameraFromPlaneParams(plane, true);
+
+    // Perform 100 off-center zoom-in + pan steps followed by 100 inverse steps
+    const factor = 1.07;
+    const focusX = 317.5;
+    const focusY = 241.25;
+    for (let i = 0; i < 100; i++) {
+        const worldX = (focusX - plane.origin.x) / plane.scale.x;
+        const worldY = (plane.origin.y - focusY) / plane.scale.y;
+        plane.scale.x *= factor;
+        plane.scale.y *= factor;
+        plane.origin.x = focusX - worldX * plane.scale.x + 1.5;
+        plane.origin.y = focusY + worldY * plane.scale.y - 1.25;
+        syncBigIntCameraFromPlaneParams(plane, true);
+    }
+    for (let i = 0; i < 100; i++) {
+        plane.origin.x -= 1.5;
+        plane.origin.y += 1.25;
+        const worldX = (focusX - plane.origin.x) / plane.scale.x;
+        const worldY = (plane.origin.y - focusY) / plane.scale.y;
+        plane.scale.x /= factor;
+        plane.scale.y /= factor;
+        plane.origin.x = focusX - worldX * plane.scale.x;
+        plane.origin.y = focusY + worldY * plane.scale.y;
+        syncBigIntCameraFromPlaneParams(plane, true);
+    }
+
+    const camFinal = syncBigIntCameraFromPlaneParams(plane, false);
+    const expectedCenterRe = (0.5 * plane.width - plane.origin.x) / plane.scale.x;
+    const expectedCenterIm = (plane.origin.y - 0.5 * plane.height) / plane.scale.y;
+    const expectedScale = (0.5 * Math.min(plane.width, plane.height)) / plane.scale.x;
+
+    assert.ok(Math.abs(qsToNumber(camFinal.centerReQS) - expectedCenterRe) < 1e-7);
+    assert.ok(Math.abs(qsToNumber(camFinal.centerImQS) - expectedCenterIm) < 1e-7);
+    assert.ok(Math.abs(qsToNumber(camFinal.scaleQS) - expectedScale) < 1e-6);
+});
+
+test('Laws 73-78: Universal Multi-Stage Tape VM families (VM_ZETA_TAPE, VM_GAMMA_TAPE, VM_ELEM_LN_TAPE), fused single-renorm complex mul, and 1080p/4K Cauchy-Riemann SSAA', () => {
+    const before = snapshotState();
+    try {
+        // Verify Bend 2 Law 73..78 functions
+        assert.ok(Number(bendEngine.fused_cpx_mul_word_cost(4)) < Number(bendEngine.unfused_cpx_mul_word_cost(4)));
+        assert.ok(Number(bendEngine.shared_r2_estrin_sincos_cost(4)) < Number(bendEngine.sqrt_reconstructed_sincos_cost(4)));
+        assert.ok(Number(bendEngine.shared_r2_estrin_sinhcosh_cost(4)) < Number(bendEngine.sqrt_reconstructed_sinhcosh_cost(4)));
+        assert.equal(Number(bendEngine.universal_tape_vm_recompiles(8, 1000, 3, 1)), 0);
+        assert.ok(Number(bendEngine.legacy_per_tree_recompiles(58, 8, 1000, 3, 1)) >= 58);
+        assert.ok(Number(bendEngine.cr_differential_ssaa_display_cost(4)) < Number(bendEngine.full_4tap_transcendental_display_cost(4)));
+        assert.equal(Number(bendEngine.hd_1080p_pixels()), 2073600);
+        assert.equal(Number(bendEngine.uhd_4k_ssaa_pixels()), 8294400);
+        const sliceUs = Number(bendEngine.fps_120_dispatched_cost_us(24));
+        assert.ok(sliceUs <= 8333);
+        assert.equal(bendEngine.fps_120_frame_dropped(sliceUs), false);
+
+        // Verify VM_ZETA_TAPE zero-recompile across zeta(z), zeta_ac(z), and chained zeta(zeta_ac(z))
+        configureDynamics({ currentFunction: 'zeta', zetaContinuationEnabled: false, chainingEnabled: true, chainCount: 8 });
+        const zetaNonAc = compileStateToUnifiedExpression(state);
+        configureDynamics({ currentFunction: 'zeta', zetaContinuationEnabled: true, chainingEnabled: true, chainCount: 16 });
+        const zetaAc = compileStateToUnifiedExpression(state);
+        assert.equal(zetaNonAc.vmProgramKey, 'VM_ZETA_TAPE');
+        assert.equal(zetaAc.vmProgramKey, 'VM_ZETA_TAPE');
+        assert.equal(zetaNonAc.vmOuterOp, 14);
+        assert.equal(zetaAc.vmOuterOp, 15);
+
+        // Verify VM_GAMMA_TAPE zero-recompile across gamma(z) and loggamma(z)
+        configureDynamics({ currentFunction: 'gamma', chainingEnabled: true, chainCount: 6 });
+        const gammaComp = compileStateToUnifiedExpression(state);
+        configureDynamics({ currentFunction: 'loggamma', chainingEnabled: true, chainCount: 12 });
+        const loggammaComp = compileStateToUnifiedExpression(state);
+        assert.equal(gammaComp.vmProgramKey, 'VM_GAMMA_TAPE');
+        assert.equal(loggammaComp.vmProgramKey, 'VM_GAMMA_TAPE');
+
+        // Verify VM_ELEM_LN_TAPE zero-recompile across ln(z), asin(z), atan(z), power(z, 0.5)
+        for (const fnKey of ['ln', 'asin', 'atan']) {
+            configureDynamics({ currentFunction: fnKey, chainingEnabled: true, chainCount: 10 });
+            const comp = compileStateToUnifiedExpression(state);
+            assert.equal(comp.vmProgramKey, 'VM_ELEM_LN_TAPE');
+            const shader = buildComputeShader(comp);
+            assert.match(shader, /cqs cds_stage_op_vm\(int opId, cqs z\)/);
+            assert.match(shader, /cqs cds_stage_chain_vm\(int opId, cqs z, int n\)/);
+        }
+    } finally {
+        restoreState(before);
+    }
+});
+

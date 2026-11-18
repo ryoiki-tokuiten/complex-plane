@@ -1090,7 +1090,7 @@ function syncDomainColoringControls() {
 
     const normalized = normalizeOrbitColoringMode(state.orbitColoringMode);
     setValue('orbitColoringModeSelect', normalized);
-    setValue('domainResScaleSelect', String(state.domainResScale || 1.5));
+    setValue('domainResScaleSelect', String(state.domainResScale || 2));
     setChecked('domainShowModulusCb', state.domainShowModulus !== false);
     setChecked('domainShowPhaseCb', Boolean(state.domainShowPhase));
 

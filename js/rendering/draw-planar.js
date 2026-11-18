@@ -299,12 +299,13 @@ function buildComplexPath2D(ctx, planeParams, points) {
 
 function getAdaptiveTransformRenderTuning() {
     const interacting = isViewportManipulationActive();
+    const heavyChain = appState.chainingEnabled && appState.chainCount > 8;
     return {
         toleranceSq: interacting ? INTERACTION_CURVE_TOLERANCE_PX_SQ : STATIC_CURVE_TOLERANCE_PX_SQ,
         maxSegmentSq: interacting ? INTERACTION_MAX_SEGMENT_PX_SQ : STATIC_MAX_SEGMENT_PX_SQ,
-        maxDepth: appState.chainingEnabled && appState.chainCount > 25
+        maxDepth: (interacting && heavyChain) || (appState.chainingEnabled && appState.chainCount > 25)
             ? 0
-            : MAX_TRANSFORM_SUBDIVISION_DEPTH
+            : (interacting ? 4 : MAX_TRANSFORM_SUBDIVISION_DEPTH)
     };
 }
 
@@ -472,9 +473,12 @@ function isCanvasPointNearViewport(point, planeParams) {
 
 function getTransformGridTuning() {
     const interacting = isViewportManipulationActive();
+    const heavyChain = appState.chainingEnabled && appState.chainCount > 8;
     return {
         toleranceSq: interacting ? TRANSFORM_GRID_INTERACTION_TOLERANCE_SQ : TRANSFORM_GRID_STATIC_TOLERANCE_SQ,
-        outputSamples: interacting ? TRANSFORM_GRID_INTERACTION_OUTPUT_SAMPLES : TRANSFORM_GRID_OUTPUT_SAMPLES
+        outputSamples: interacting
+            ? (heavyChain ? 64 : TRANSFORM_GRID_INTERACTION_OUTPUT_SAMPLES)
+            : TRANSFORM_GRID_OUTPUT_SAMPLES
     };
 }
 
@@ -827,10 +831,15 @@ function drawProbeSegment(ctx, planeParams, startWorld, endWorld, color) {
     ctx.stroke();
 }
 
+function isWheelZoomActive() {
+    return runtime.interaction.wheelUntil > 0 && nowMs() < runtime.interaction.wheelUntil;
+}
+
 function isInteractionActive() {
     return !!(
         runtime.interaction.panZ.isPanning ||
         runtime.interaction.panW.isPanning ||
+        isWheelZoomActive() ||
         appState.particleAnimationEnabled
     );
 }
@@ -838,7 +847,8 @@ function isInteractionActive() {
 function isViewportManipulationActive() {
     return !!(
         runtime.interaction.panZ.isPanning ||
-        runtime.interaction.panW.isPanning
+        runtime.interaction.panW.isPanning ||
+        isWheelZoomActive()
     );
 }
 

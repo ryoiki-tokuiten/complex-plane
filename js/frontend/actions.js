@@ -1099,8 +1099,10 @@ function updatePointerSnapshot(snapshot, event) {
 
 function canvasPosition(ctx, pointer) {
     const rect = canvasRect(ctx);
-    ctx.pos.x = pointer.clientX - rect.left;
-    ctx.pos.y = pointer.clientY - rect.top;
+    const scaleX = rect.width > 0 && ctx.params?.width ? ctx.params.width / rect.width : 1;
+    const scaleY = rect.height > 0 && ctx.params?.height ? ctx.params.height / rect.height : 1;
+    ctx.pos.x = (pointer.clientX - rect.left) * scaleX;
+    ctx.pos.y = (pointer.clientY - rect.top) * scaleY;
     return ctx.pos;
 }
 
@@ -1159,7 +1161,13 @@ function panPlane(ctx, pos) {
     ctx.params.origin.x = ctx.pan.panStartOrigin.x + deltaX;
     ctx.params.origin.y = ctx.pan.panStartOrigin.y + deltaY;
     updatePlaneViewportRanges(ctx.params);
+    const isDeepZoom =
+        (Number.isFinite(ctx.params.scaleExp10) && ctx.params.scaleExp10 <= -7) ||
+        (Number(ctx.params.scale?.x) || 0) >= 1e9 ||
+        Math.abs(ctx.params.origin.x) >= 1e12 ||
+        Math.abs(ctx.params.origin.y) >= 1e12;
     if (
+        isDeepZoom &&
         typeof ctx.pan.panStartCenterBigX === 'bigint' &&
         typeof ctx.pan.panStartCenterBigY === 'bigint' &&
         Number.isFinite(ctx.params.scaleMant) &&
@@ -1175,6 +1183,8 @@ function panPlane(ctx, pos) {
         ctx.params._lastSyncedScaleX = ctx.params.scale.x;
         ctx.params._lastSyncedWidth = ctx.params.width;
         ctx.params._lastSyncedHeight = ctx.params.height;
+    } else {
+        syncBigIntCameraFromPlaneParams(ctx.params, true);
     }
     requestDomainRedraw(true);
 }
@@ -1450,7 +1460,13 @@ function zoomPlaneAt(ctx, pos, factor) {
     updatePlaneViewportRanges(ctx.params);
 
     const zoomFactor = 1 / applied;
+    const isDeepZoom =
+        (Number.isFinite(ctx.params.scaleExp10) && ctx.params.scaleExp10 <= -7) ||
+        (Number(ctx.params.scale?.x) || 0) >= 1e9 ||
+        Math.abs(ctx.params.origin.x) >= 1e12 ||
+        Math.abs(ctx.params.origin.y) >= 1e12;
     if (
+        isDeepZoom &&
         typeof ctx.params.centerBigX === 'bigint' &&
         typeof ctx.params.centerBigY === 'bigint' &&
         Number.isFinite(ctx.params.scaleMant) &&
@@ -1476,6 +1492,8 @@ function zoomPlaneAt(ctx, pos, factor) {
         ctx.params._lastSyncedScaleX = ctx.params.scale.x;
         ctx.params._lastSyncedWidth = ctx.params.width;
         ctx.params._lastSyncedHeight = ctx.params.height;
+    } else {
+        syncBigIntCameraFromPlaneParams(ctx.params, true);
     }
 
     requestDomainRedraw(true);
@@ -1490,9 +1508,25 @@ function flushCanvasWheel(ctx) {
     zoomPlaneAt(ctx, pos, factor);
 }
 
+let wheelSettleTimer = null;
+
 function handleCanvasWheel(ctx, event) {
     event.preventDefault();
     canvasRect(ctx);
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    runtime.interaction.wheelUntil = now + 140;
+    if (wheelSettleTimer !== null && typeof clearTimeout === 'function') {
+        clearTimeout(wheelSettleTimer);
+    }
+    if (typeof setTimeout === 'function') {
+        wheelSettleTimer = setTimeout(() => {
+            wheelSettleTimer = null;
+            runtime.interaction.wheelUntil = 0;
+            requestUiRedraw();
+        }, 150);
+    }
     updatePointerSnapshot(ctx.pendingWheel, event);
     flushCanvasWheel(ctx);
 }

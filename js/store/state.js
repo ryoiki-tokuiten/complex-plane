@@ -157,7 +157,7 @@ const rawState = {
     domainContrast: 1.0,
     domainSaturation: 1.0,
     domainLightnessCycles: 1.0,
-    domainResScale: 1.5,
+    domainResScale: 2,
     domainShowModulus: true,
     domainShowPhase: false,
     domainPalette: 'arctic-fox',

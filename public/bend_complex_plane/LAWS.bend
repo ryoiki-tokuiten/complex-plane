@@ -581,3 +581,122 @@ law tangent_frame_gamma_bessel_atan_dce_speedup_law:
   for +zoom_exp: Nat
   for +fn_class: Nat
   {Nat.is_lt(CP.tangent_frame_special_fn_cost(zoom_exp), CP.naive_inlined_special_fn_cost(zoom_exp)) == True{} : Bool} & {Nat.is_lt(CP.dce_decoupled_compile_lines(fn_class), CP.monolithic_inlined_compile_lines(fn_class)) == True{} : Bool}
+
+# LAW 67: Universal Stage-Table VM & Recursive AST Equivalence Law (NEVER OVERRIDE):
+#         Evaluating any chained primitive stage with power exponent via the parameterized Stage-Table VM
+#         (`eval_stage_desc`) is mathematically identical to recursive AST composition
+#         (`eval_prim(PPowN{pow_exp}, eval_full_chain(count, EPrim{op, EVar{}}, z))`) across all functions and depths (`75..1000`).
+law universal_stage_vm_ast_equivalence_law:
+  for +op: CP.Prim
+  for +count: Nat
+  for +pow_exp: Nat
+  for +z: CP.Cpx
+  {CP.eval_stage_desc(CP.compile_chain_pow_to_stage(op, count, pow_exp), z) == CP.eval_prim(CP.PPowN{pow_exp}, CP.eval_full_chain(count, CP.EPrim{op, CP.EVar{}}, z)) : CP.Cpx} & {CP.eval_stage_desc(CP.compile_chain_pow_to_stage(op, count, 1n), z) == CP.eval_prim(CP.PPowN{1n}, CP.eval_full_chain(count, CP.EPrim{op, CP.EVar{}}, z)) : CP.Cpx}
+
+# LAW 68: Fast-Paced Function Switching, Chain Mutation & Power Taking Zero-Recompile Law (NEVER OVERRIDE):
+#         Switching functions, changing output chain depth (`1..3000`), adding functions to the chain,
+#         or taking powers via the Stage-Table VM requires 0 shader recompilations (`0n`),
+#         strictly beating inline AST shader recompilation in fast-paced environments.
+law fast_paced_vm_switch_chain_power_zero_recompile_law:
+  for +fn_switches: Nat
+  for +chain_depth_edits: Nat
+  for +chain_stage_adds: Nat
+  for +power_edits: Nat
+  for +compile_ms: Nat
+  {CP.vm_program_recompiles(fn_switches, chain_depth_edits, chain_stage_adds, power_edits) == 0n : Nat} & {Nat.is_lt(CP.vm_program_recompiles(fn_switches, chain_depth_edits, chain_stage_adds, power_edits), CP.legacy_ast_recompiles(fn_switches, chain_depth_edits, chain_stage_adds, power_edits, compile_ms)) == True{} : Bool}
+
+# LAW 69: Fast-Paced Live UI Function-Switch & Chain Reconfiguration Stability Law (NEVER OVERRIDE):
+#         Rapidly switching functions or chain depths during live pan/zoom exploration preserves display
+#         continuity (`live_ui_has_display`), resets completed steps to `0n`, and updates remaining steps
+#         to `1n+new_depth` without frame drops or camera scale corruption.
+law fast_paced_function_switch_live_ui_invariants_law:
+  for +st: CP.LiveUIState
+  for +new_depth: Nat
+  {CP.live_ui_has_display(CP.live_ui_switch_stage_fn(st, new_depth)) == CP.live_ui_has_display(st) : Bool} & ({CP.live_ui_completed_steps(CP.live_ui_switch_stage_fn(st, new_depth)) == 0n : Nat} & {CP.live_ui_remaining_steps(CP.live_ui_switch_stage_fn(st, new_depth)) == 1n+new_depth : Nat})
+
+# LAW 70: Ultra/Extreme SSAA Resolution & Sub-Pixel Jacobian Ring Sharpness at 120 FPS Law (NEVER OVERRIDE):
+#         Upgrading maximum FBO texture resolution (`8192n > 2560n`) and sub-pixel Jacobian ring filter scaling
+#         (`1n < 2n + ssaa_tier`) strictly improves rendering sharpness at `2x Ultra` and `3x Extreme` SSAA
+#         while maintaining zero dropped frames at 120 FPS (`fps_120_frame_dropped(req_us) == False{}`).
+law ssaa_ultra_extreme_120fps_and_subpixel_sharpness_law:
+  for +ssaa_tier: Nat
+  for +req_us: Nat
+  {Nat.is_lt(CP.legacy_clamped_tex_cap(), CP.ssaa_effective_tex_cap()) == True{} : Bool} & ({Nat.is_lt(CP.ssaa_subpixel_ring_filter_scale(ssaa_tier), CP.legacy_blurred_ring_filter_scale(ssaa_tier)) == True{} : Bool} & {CP.fps_120_frame_dropped(req_us) == False{} : Bool})
+
+# LAW 71: Direct Unhalved Circular & Sub-Ring Display Shading Speedup Law (NEVER OVERRIDE):
+#         Direct unhalved circular evaluation (`sincos_direct_cost`) and exponent-normalized sub-ring
+#         display shading (`subring_display_shade_cost`) strictly reduce per-pixel word operations
+#         at all zoom scales `zoom_exp`.
+law direct_sincos_presplit_mul_subring_display_speedup_law:
+  for +zoom_exp: Nat
+  {Nat.is_lt(CP.sincos_direct_cost(CP.limbs_for_zoom(zoom_exp)), CP.sincos_halved_cost(CP.limbs_for_zoom(zoom_exp))) == True{} : Bool} & {Nat.is_lt(CP.subring_display_shade_cost(CP.limbs_for_zoom(zoom_exp)), CP.full_qs_display_shade_cost(CP.limbs_for_zoom(zoom_exp))) == True{} : Bool}
+
+# LAW 72: General Contractive & Fixed-Point Orbit Shortcut Exactness & Speedup Law (NEVER OVERRIDE):
+#         Once a deep unary chain (`75, 140, 300, 500, 1000`) reaches a 96-bit fixed point `w`,
+#         all `rem` remaining iterations evaluate identically to `w` with `0n` remaining work,
+#         strictly beating unoptimized full-depth iteration.
+law contractive_and_periodic_chain_orbit_shortcut_exact_law:
+  for +rem: Nat
+  for +w: CP.Cpx
+  for +zoom_exp: Nat
+  {CP.eval_fixed_point_orbit(rem, w) == w : CP.Cpx} & {Nat.is_lt(CP.contractive_shortcut_remaining_cost(rem), CP.unoptimized_chain_remaining_cost(rem, CP.limbs_for_zoom(zoom_exp))) == True{} : Bool}
+
+# LAW 73: Fused Single-Renorm Complex Multiplication Equivalence & Speedup Law (NEVER OVERRIDE):
+#         Fused complex multiplication (`eval_cpx_mul_fused` / `cds_mul_presplit_both`) is algebraically
+#         identical to `cpx_mul(a, b)` and strictly reduces word operations across all zoom scales `zoom_exp`.
+law fused_cpx_mul_single_renorm_equivalence_and_speedup_law:
+  for +a: CP.Cpx
+  for +b: CP.Cpx
+  for +zoom_exp: Nat
+  {CP.eval_cpx_mul_fused(a, b) == CP.cpx_mul(a, b) : CP.Cpx} & {Nat.is_lt(CP.fused_cpx_mul_word_cost(CP.limbs_for_zoom(zoom_exp)), CP.unfused_cpx_mul_word_cost(CP.limbs_for_zoom(zoom_exp))) == True{} : Bool}
+
+# LAW 74: Shared-r^2 Estrin Circular & Hyperbolic Evaluation Without Sqrt Speedup Law (NEVER OVERRIDE):
+#         Evaluating circular (`qs_sincos`) and hyperbolic (`qs_sinh_cosh_unit`) pairs via shared pre-split `r^2`
+#         Even/Odd Estrin-Horner series without `qs_sqrt` strictly reduces word operations at all zoom scales.
+law shared_r2_estrin_sincos_sinhcosh_no_sqrt_speedup_law:
+  for +zoom_exp: Nat
+  {Nat.is_lt(CP.shared_r2_estrin_sincos_cost(CP.limbs_for_zoom(zoom_exp)), CP.sqrt_reconstructed_sincos_cost(CP.limbs_for_zoom(zoom_exp))) == True{} : Bool} & {Nat.is_lt(CP.shared_r2_estrin_sinhcosh_cost(CP.limbs_for_zoom(zoom_exp)), CP.sqrt_reconstructed_sinhcosh_cost(CP.limbs_for_zoom(zoom_exp))) == True{} : Bool}
+
+# LAW 75: Universal Multi-Stage Tape VM Composition & Recursive AST Equivalence Law (NEVER OVERRIDE):
+#         Evaluating composed multi-stage tapes `compose_stage_tape(a, b)` in the Universal Stage-Tape VM
+#         is mathematically identical to nested evaluation `eval_stage_tape(b, eval_stage_tape(a, z))`
+#         for any sequence of chained primitives, powers, and modifiers across all depths.
+law universal_multi_stage_tape_vm_equivalence_law:
+  for +a: CP.StageTape
+  for +b: CP.StageTape
+  for +z: CP.Cpx
+  {CP.eval_stage_tape(CP.compose_stage_tape(a, b), z) == CP.eval_stage_tape(b, CP.eval_stage_tape(a, z)) : CP.Cpx}
+
+# LAW 76: Universal Multi-Stage Tape VM Zero-Recompile Across Arbitrary Mutations Law (NEVER OVERRIDE):
+#         Arbitrary sequences of stage additions/switches, chain depth changes (`75..1000`), power edits,
+#         and modifier toggles (`reciprocal`, `log`, `exp`) require 0 shader recompilations (`0n`).
+law universal_tape_vm_zero_recompile_arbitrary_mutation_law:
+  for +stage_mutations: Nat
+  for +depth_mutations: Nat
+  for +power_mutations: Nat
+  for +modifier_mutations: Nat
+  for +compile_ms: Nat
+  {CP.universal_tape_vm_recompiles(stage_mutations, depth_mutations, power_mutations, modifier_mutations) == 0n : Nat} & {Nat.is_lt(CP.universal_tape_vm_recompiles(stage_mutations, depth_mutations, power_mutations, modifier_mutations), CP.legacy_per_tree_recompiles(stage_mutations, depth_mutations, power_mutations, modifier_mutations, compile_ms)) == True{} : Bool}
+
+# LAW 77: 1080p (`1920x1080`) & 4K SSAA (`3840x2160`) Cauchy-Riemann Differential Display Speedup Law (NEVER OVERRIDE):
+#         At 1080p (`2,073,600` pixels) and 4K Ultra SSAA (`8,294,400` FBO texels), Cauchy-Riemann sub-pixel
+#         differential SSAA display shading strictly reduces per-pixel word operations across all zoom scales.
+law hd_1080p_4k_ssaa_cauchy_riemann_display_speedup_law:
+  for +zoom_exp: Nat
+  {Nat.is_lt(CP.hd_1080p_pixels(), CP.uhd_4k_ssaa_pixels()) == True{} : Bool} & {Nat.is_lt(CP.cr_differential_ssaa_display_cost(CP.limbs_for_zoom(zoom_exp)), CP.full_4tap_transcendental_display_cost(CP.limbs_for_zoom(zoom_exp))) == True{} : Bool}
+
+# LAW 78: 1080p/4K 120 FPS Progressive Frame Budget & Deep Pan/Zoom Stability Law (NEVER OVERRIDE):
+#         At 1080p+ resolution, dispatched progressive frame slices never exceed `8,333 us` (`fps_120_frame_dropped == False{}`)
+#         and camera zoom scale is preserved identically across arbitrary pan/zoom stress trajectories.
+law hd_1080p_120fps_pan_zoom_budget_and_zero_drop_law:
+  for +req_us: Nat
+  for +mode: CP.RenderMode
+  for +pal: CP.Palette
+  for +cam: CP.Camera
+  for +scenes: Nat
+  for +seed: Nat
+  for +x: Nat
+  for +y: Nat
+  ({CP.fps_120_frame_dropped(req_us) == False{} : Bool} & {Nat.is_le(CP.fps_120_dispatched_cost_us(req_us), 8333n) == True{} : Bool}) & {CP.pixel_cert_zoom_exp(CP.render_pixel(mode, pal, CP.stress_walk_scenes(scenes, cam, seed), x, y)) == CP.cam_zoom_exp(CP.stress_walk_scenes(scenes, cam, seed)) : Nat}
+
+

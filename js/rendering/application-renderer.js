@@ -1,4 +1,5 @@
 import { state, context, laplaceComPlaneParams, laplaceSpectrumPlaneParams } from '../store/state.js';
+import { runtime } from '../store/runtime.js';
 import { findZerosAndPoles, findCriticalPoints } from '../analysis/feature-detection.js';
 import { updateTaylorSeriesCenterAndRadius } from '../native/map-runtime.js';
 import { performCauchyAnalysis } from '../analysis/cauchy.js';
@@ -102,14 +103,22 @@ export function renderApplicationFrame(timestamp) {
     const graphActive = state.graphViewEnabled
         && !state.laplaceModeEnabled;
     const zIsPlanar = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled);
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    const isActivelyManipulating = Boolean(
+        runtime.interaction.panZ.isPanning ||
+        runtime.interaction.panW.isPanning ||
+        (runtime.interaction.wheelUntil > 0 && now < runtime.interaction.wheelUntil)
+    );
     if (state.showZerosPoles && !state.navigationModeEnabled && zIsPlanar) {
-        findZerosAndPoles();
+        if (!isActivelyManipulating) findZerosAndPoles();
     } else {
         state.zeros = [];
         state.poles = [];
     }
     if (state.showCriticalPoints && !state.navigationModeEnabled && zIsPlanar) {
-        findCriticalPoints();
+        if (!isActivelyManipulating) findCriticalPoints();
     } else {
         state.criticalPoints = [];
         state.criticalValues = [];

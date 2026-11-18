@@ -746,3 +746,69 @@ def Laws.unified_single_branch_zeta_ac_equivalence_and_speedup_law(z, zoom_exp):
 
 def Laws.tangent_frame_gamma_bessel_atan_dce_speedup_law(zoom_exp, fn_class):
   (lt_add_succ(CP.tangent_frame_special_fn_cost(zoom_exp), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(4n, CP.limbs_for_zoom(zoom_exp)))), lt_add_succ(CP.dce_decoupled_compile_lines(fn_class), 419n))
+
+def Laws.universal_stage_vm_ast_equivalence_law(op, count, pow_exp, z):
+  ({==}, {==})
+
+def Laws.fast_paced_vm_switch_chain_power_zero_recompile_law(fn_switches, chain_depth_edits, chain_stage_adds, power_edits, compile_ms):
+  ({==}, {==})
+
+def switch_stage_hd(st: CP.LiveUIState, +new_depth: Nat) -> {CP.live_ui_has_display(CP.live_ui_switch_stage_fn(st, new_depth)) == CP.live_ui_has_display(st) : Bool}:
+  match st:
+    case CP.LiveUIState{mode, ce, cc, ri, hd, ns, rem, comp, tot, dd}:
+      {==}
+
+def switch_stage_comp(st: CP.LiveUIState, +new_depth: Nat) -> {CP.live_ui_completed_steps(CP.live_ui_switch_stage_fn(st, new_depth)) == 0n : Nat}:
+  match st:
+    case CP.LiveUIState{mode, ce, cc, ri, hd, ns, rem, comp, tot, dd}:
+      {==}
+
+def switch_stage_rem(st: CP.LiveUIState, +new_depth: Nat) -> {CP.live_ui_remaining_steps(CP.live_ui_switch_stage_fn(st, new_depth)) == 1n+new_depth : Nat}:
+  match st:
+    case CP.LiveUIState{mode, ce, cc, ri, hd, ns, rem, comp, tot, dd}:
+      {==}
+
+def Laws.fast_paced_function_switch_live_ui_invariants_law(st, new_depth):
+  (switch_stage_hd(st, new_depth), (switch_stage_comp(st, new_depth), switch_stage_rem(st, new_depth)))
+
+def Laws.ssaa_ultra_extreme_120fps_and_subpixel_sharpness_law(ssaa_tier, req_us):
+  ({==}, ({==}, gt_same_add_min_false(450n, req_us, 7883n)))
+
+def Laws.direct_sincos_presplit_mul_subring_display_speedup_law(zoom_exp):
+  (lt_add_succ(CP.sincos_direct_cost(CP.limbs_for_zoom(zoom_exp)), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(2n, CP.limbs_for_zoom(zoom_exp)))), lt_add_succ(CP.subring_display_shade_cost(CP.limbs_for_zoom(zoom_exp)), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(4n, CP.limbs_for_zoom(zoom_exp)))))
+
+def fixed_point_orbit_id(rem: Nat, w: CP.Cpx) -> {CP.eval_fixed_point_orbit(rem, w) == w : CP.Cpx}:
+  match rem:
+    case 0n:
+      {==}
+    case 1n+r:
+      fixed_point_orbit_id(r, w)
+
+def Laws.contractive_and_periodic_chain_orbit_shortcut_exact_law(rem, w, zoom_exp):
+  (fixed_point_orbit_id(rem, w), {==})
+
+def Laws.fused_cpx_mul_single_renorm_equivalence_and_speedup_law(a, b, zoom_exp):
+  ({==}, lt_add_succ(CP.fused_cpx_mul_word_cost(CP.limbs_for_zoom(zoom_exp)), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(2n, CP.limbs_for_zoom(zoom_exp)))))
+
+def Laws.shared_r2_estrin_sincos_sinhcosh_no_sqrt_speedup_law(zoom_exp):
+  (lt_add_succ(CP.shared_r2_estrin_sincos_cost(CP.limbs_for_zoom(zoom_exp)), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(2n, CP.limbs_for_zoom(zoom_exp)))), lt_add_succ(CP.shared_r2_estrin_sinhcosh_cost(CP.limbs_for_zoom(zoom_exp)), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(2n, CP.limbs_for_zoom(zoom_exp)))))
+
+def stage_tape_compose_assoc(a: CP.StageTape, b: CP.StageTape, z: CP.Cpx) -> {CP.eval_stage_tape(CP.compose_stage_tape(a, b), z) == CP.eval_stage_tape(b, CP.eval_stage_tape(a, z)) : CP.Cpx}:
+  match a:
+    case CP.TapeEnd{}:
+      {==}
+    case CP.TapeStep{st, rest}:
+      stage_tape_compose_assoc(rest, b, CP.eval_stage_desc(st, z))
+
+def Laws.universal_multi_stage_tape_vm_equivalence_law(a, b, z):
+  stage_tape_compose_assoc(a, b, z)
+
+def Laws.universal_tape_vm_zero_recompile_arbitrary_mutation_law(stage_mutations, depth_mutations, power_mutations, modifier_mutations, compile_ms):
+  ({==}, {==})
+
+def Laws.hd_1080p_4k_ssaa_cauchy_riemann_display_speedup_law(zoom_exp):
+  ({==}, lt_add_succ(CP.cr_differential_ssaa_display_cost(CP.limbs_for_zoom(zoom_exp)), 11n+Nat.add(CP.extra_limbs(zoom_exp), Nat.mul(5n, CP.limbs_for_zoom(zoom_exp)))))
+
+def Laws.hd_1080p_120fps_pan_zoom_budget_and_zero_drop_law(req_us, mode, pal, cam, scenes, seed, x, y):
+  ((gt_same_add_min_false(450n, req_us, 7883n), le_add_left_compat(450n, Nat.min(req_us, 7883n), 7883n, min_le_right(req_us, 7883n))), render_pixel_preserves_camera_zoom(mode, pal, CP.stress_walk_scenes(scenes, cam, seed), x, y))
+

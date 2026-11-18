@@ -337,13 +337,14 @@ export const GLSL_CDS_CORE = `
     return qs_renorm_fast(s0, s1, s2, s3);
   }
 
-  vec4 qs_mul_presplit_both(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl) {
-    float p00, e00, p01, e01, p10, e10;
+  // Law 73: Unrenormalized 4-Limb Product & Single-Renorm Fused Sum/Diff of Products
+  void qs_mul_raw4(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl, out float p00, out float t1, out float t2, out float t3) {
+    float e00, p01, e01, p10, e10;
     tp_fast(a.x, ah.x, al.x, b.x, bh.x, bl.x, p00, e00);
     tp_fast(a.x, ah.x, al.x, b.y, bh.y, bl.y, p01, e01);
     tp_fast(a.y, ah.y, al.y, b.x, bh.x, bl.x, p10, e10);
 
-    float t1a, c1a, t1, c1b;
+    float t1a, c1a, c1b;
     two_sum(p01, p10, t1a, c1a);
     two_sum(t1a, e00, t1, c1b);
 
@@ -352,7 +353,7 @@ export const GLSL_CDS_CORE = `
     tp_fast(a.y, ah.y, al.y, b.y, bh.y, bl.y, p11, e11);
     tp_fast(a.z, ah.z, al.z, b.x, bh.x, bl.x, p20, e20);
 
-    float t2a, c2a, t2b, c2b, ec0, err_e1, ec1, err_c1, e1s, c2d, t2, c2c;
+    float t2a, c2a, t2b, c2b, ec0, err_e1, ec1, err_c1, e1s, c2d, c2c;
     two_sum(p02, p11, t2a, c2a);
     two_sum(t2a, p20, t2b, c2b);
     two_sum(e01, e10, ec0, err_e1);
@@ -360,7 +361,39 @@ export const GLSL_CDS_CORE = `
     two_sum(ec0, ec1, e1s, c2d);
     two_sum(t2b, e1s, t2, c2c);
 
-    float t3 = a.x * b.w + a.y * b.z + a.z * b.y + a.w * b.x + e02 + e11 + e20 + c2a + c2b + c2c + c2d + err_e1 + err_c1;
+    t3 = a.x * b.w + a.y * b.z + a.z * b.y + a.w * b.x + e02 + e11 + e20 + c2a + c2b + c2c + c2d + err_e1 + err_c1;
+  }
+
+  vec4 qs_combine_raw4(float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3) {
+    float s0, e0, s1, e1, s2, e2;
+    two_sum(a0, b0, s0, e0);
+    two_sum(a1, b1, s1, e1);
+    two_sum(a2, b2, s2, e2);
+    float t1, c1, ce1, ce1_err, t2, c2;
+    two_sum(s1, e0, t1, c1);
+    two_sum(c1, e1, ce1, ce1_err);
+    two_sum(s2, ce1, t2, c2);
+    float t3 = a3 + b3 + e2 + c2 + ce1_err;
+    return qs_renorm_fast(s0, t1, t2, t3);
+  }
+
+  vec4 qs_sub_mul_presplit(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl, vec4 c, vec3 ch, vec3 cl, vec4 d, vec3 dh, vec3 dl) {
+    float a0, a1, a2, a3, b0, b1, b2, b3;
+    qs_mul_raw4(a, ah, al, b, bh, bl, a0, a1, a2, a3);
+    qs_mul_raw4(c, ch, cl, d, dh, dl, b0, b1, b2, b3);
+    return qs_combine_raw4(a0, a1, a2, a3, -b0, -b1, -b2, -b3);
+  }
+
+  vec4 qs_add_mul_pair_presplit(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl, vec4 c, vec3 ch, vec3 cl, vec4 d, vec3 dh, vec3 dl) {
+    float a0, a1, a2, a3, b0, b1, b2, b3;
+    qs_mul_raw4(a, ah, al, b, bh, bl, a0, a1, a2, a3);
+    qs_mul_raw4(c, ch, cl, d, dh, dl, b0, b1, b2, b3);
+    return qs_combine_raw4(a0, a1, a2, a3, b0, b1, b2, b3);
+  }
+
+  vec4 qs_mul_presplit_both(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl) {
+    float p00, t1, t2, t3;
+    qs_mul_raw4(a, ah, al, b, bh, bl, p00, t1, t2, t3);
     return qs_renorm_fast(p00, t1, t2, t3);
   }
 
@@ -416,39 +449,9 @@ export const GLSL_CDS_CORE = `
     vec3 ph, pl;
     split3(p.xyz, ph, pl);
 
-    float p00, e00, p01, e01, p10, e10;
-    tp_fast(u.x, uh.x, ul.x, p.x, ph.x, pl.x, p00, e00);
-    tp_fast(u.x, uh.x, ul.x, p.y, ph.y, pl.y, p01, e01);
-    tp_fast(u.y, uh.y, ul.y, p.x, ph.x, pl.x, p10, e10);
-
-    float t1a, c1a, t1, c1b;
-    two_sum(p01, p10, t1a, c1a);
-    two_sum(t1a, e00, t1, c1b);
-
-    float p02, e02, p11, e11, p20, e20;
-    tp_fast(u.x, uh.x, ul.x, p.z, ph.z, pl.z, p02, e02);
-    tp_fast(u.y, uh.y, ul.y, p.y, ph.y, pl.y, p11, e11);
-    tp_fast(u.z, uh.z, ul.z, p.x, ph.x, pl.x, p20, e20);
-
-    float t2a, c2a, t2b, c2b, ec0, err_e1, ec1, err_c1, e1s, c2d, t2, c2c;
-    two_sum(p02, p11, t2a, c2a);
-    two_sum(t2a, p20, t2b, c2b);
-    two_sum(e01, e10, ec0, err_e1);
-    two_sum(c1a, c1b, ec1, err_c1);
-    two_sum(ec0, ec1, e1s, c2d);
-    two_sum(t2b, e1s, t2, c2c);
-
-    float t3 = u.x * p.w + u.y * p.z + u.z * p.y + u.w * p.x + e02 + e11 + e20 + c2a + c2b + c2c + c2d + err_e1 + err_c1;
-
-    float s0, ce0, s1, ce1, s2, ce2, m1, mc1, mce, mce_err, m2, mc2;
-    two_sum(c.x, p00, s0, ce0);
-    two_sum(c.y, t1, s1, ce1);
-    two_sum(c.z, t2, s2, ce2);
-    two_sum(s1, ce0, m1, mc1);
-    two_sum(mc1, ce1, mce, mce_err);
-    two_sum(s2, mce, m2, mc2);
-    float m3 = c.w + t3 + ce2 + mc2 + mce_err;
-    return qs_renorm_fast(s0, m1, m2, m3);
+    float p00, t1, t2, t3;
+    qs_mul_raw4(u, uh, ul, p, ph, pl, p00, t1, t2, t3);
+    return qs_combine_raw4(c.x, c.y, c.z, c.w, p00, t1, t2, t3);
   }
 
   vec4 qs_sq_presplit(vec4 a, vec3 ah, vec3 al) {
@@ -669,18 +672,18 @@ export const GLSL_CDS_CORE = `
     return qs_renorm_fast(q0, q1, q2, q3);
   }
 
-  // Law 46: V2 Incremental Limb-by-Limb Remainder qs_sqrt (single qs_renorm)
+  // Law 46: V2 Sterbenz-Exact Incremental Limb-by-Limb Remainder qs_sqrt (single qs_renorm)
   vec4 qs_sqrt(vec4 a) {
     if (a.x <= 0.0) return vec4(0.0);
     float q0 = sqrt(a.x);
     float inv2q0 = 0.5 / q0;
-    float q0h, q0l, p0, e0, d0, d0e;
+    float q0h, q0l, p0, e0;
     split1(q0, q0h, q0l);
     tp_fast(q0, q0h, q0l, q0, q0h, q0l, p0, e0);
-    two_sum(a.x, -p0, d0, d0e);
+    float d0 = fence1(a.x - p0);
     float u0, u0e, v0, v0e, r0, r1a, r1, r2a;
     two_sum(d0, a.y, u0, u0e);
-    two_sum(u0, d0e - e0, r0, r1a);
+    two_sum(u0, -e0, r0, r1a);
     two_sum(u0e, a.z, v0, v0e);
     two_sum(r1a, v0, r1, r2a);
     float r2 = r2a + v0e + a.w;
@@ -691,20 +694,19 @@ export const GLSL_CDS_CORE = `
     split1(q1, q1h, q1l);
     tp_fast(b0, b0h, b0l, q1, q1h, q1l, m0, me0);
     tp_fast(q1, q1h, q1l, q1, q1h, q1l, s1, se1);
-    float k0, ke0, w0, w0e, n0, n0e, c1, c1e, r1_0, r1_1a;
-    two_sum(r0, -m0, k0, ke0);
+    float k0 = fence1(r0 - m0);
+    float w0, w0e, n0, n0e, r1_0, r1_1a;
     two_sum(r1, -me0, w0, w0e);
     two_sum(k0, w0, n0, n0e);
-    two_sum(ke0, -s1, c1, c1e);
-    two_sum(n0, c1, r1_0, r1_1a);
-    float r1_1 = r1_1a + (r2 + n0e + w0e + c1e - se1);
+    two_sum(n0, -s1, r1_0, r1_1a);
+    float r1_1 = r1_1a + (r2 + n0e + w0e - se1);
 
     float q2 = r1_0 * inv2q0;
-    float q2h, q2l, g0, ge0, h0, he0;
+    float q2h, q2l, g0, ge0;
     split1(q2, q2h, q2l);
     tp_fast(b0, b0h, b0l, q2, q2h, q2l, g0, ge0);
-    two_sum(r1_0, -g0, h0, he0);
-    float r2_top = h0 + (r1_1 + he0 - ge0 - 2.0 * q1 * q2);
+    float h0 = fence1(r1_0 - g0);
+    float r2_top = h0 + (r1_1 - ge0 - 2.0 * q1 * q2);
     float q3 = r2_top * inv2q0;
     return qs_renorm_fast(q0, q1, q2, q3);
   }
@@ -740,6 +742,7 @@ export const GLSL_CDS_CORE = `
     return cqs(qs_add(z.re, a), z.im);
   }
 
+  // Law 73: Fused Single-Renorm Complex Multiplication (eliminates 4 intermediate qs_renorm_fast passes)
   cqs cds_mul(cqs a, cqs b) {
     vec3 arh, arl, aih, ail, brh, brl, bih, bil;
     split3(a.re.xyz, arh, arl);
@@ -747,8 +750,8 @@ export const GLSL_CDS_CORE = `
     split3(b.re.xyz, brh, brl);
     split3(b.im.xyz, bih, bil);
     return cqs(
-      qs_sub(qs_mul_presplit_both(a.re, arh, arl, b.re, brh, brl), qs_mul_presplit_both(a.im, aih, ail, b.im, bih, bil)),
-      qs_add(qs_mul_presplit_both(a.re, arh, arl, b.im, bih, bil), qs_mul_presplit_both(a.im, aih, ail, b.re, brh, brl))
+      qs_sub_mul_presplit(a.re, arh, arl, b.re, brh, brl, a.im, aih, ail, b.im, bih, bil),
+      qs_add_mul_pair_presplit(a.re, arh, arl, b.im, bih, bil, a.im, aih, ail, b.re, brh, brl)
     );
   }
 
@@ -757,8 +760,8 @@ export const GLSL_CDS_CORE = `
     split3(b.re.xyz, brh, brl);
     split3(b.im.xyz, bih, bil);
     return cqs(
-      qs_sub(qs_mul_presplit_both(a.re, arh, arl, b.re, brh, brl), qs_mul_presplit_both(a.im, aih, ail, b.im, bih, bil)),
-      qs_add(qs_mul_presplit_both(a.re, arh, arl, b.im, bih, bil), qs_mul_presplit_both(a.im, aih, ail, b.re, brh, brl))
+      qs_sub_mul_presplit(a.re, arh, arl, b.re, brh, brl, a.im, aih, ail, b.im, bih, bil),
+      qs_add_mul_pair_presplit(a.re, arh, arl, b.im, bih, bil, a.im, aih, ail, b.re, brh, brl)
     );
   }
 
@@ -847,7 +850,7 @@ export const GLSL_CDS_CORE = `
 `;
 
 export const GLSL_QS_SINCOS = `
-  // V2 Single-Branch 1-Doubling qs_sincos (zero multi-branch AST duplication)
+  // Law 71 & Law 74: Graded-Limb Pre-Split 96-Bit qs_sincos (tail2 at S13/S11, tail3 at S9/S7/S5, presplit4 at S3)
   void qs_sincos(vec4 x, out vec4 s, out vec4 c) {
     if (abs(x.x) <= 1.7763568e-15) {
       s = x;
@@ -871,23 +874,23 @@ export const GLSL_QS_SINCOS = `
       cr = QS_ONE;
     } else {
       vec4 u = r * 0.5;
-      vec3 uh, ul, u2h, u2l;
+      vec3 uh, ul, uxh, uxl;
       split3(u.xyz, uh, ul);
       vec4 u2 = qs_sq_presplit(u, uh, ul);
-      split3(u2.xyz, u2h, u2l);
+      split3(u2.xyz, uxh, uxl);
 
       float s17_tail = 2.81145725e-15 + u2.x * (-8.22063525e-18 + 1.9572941e-20 * u2.x);
       float ds15 = C_S15.y + u2.x * s17_tail;
       float s15_0, s15_1;
       two_sum(C_S15.x, ds15, s15_0, s15_1);
-      vec4 ps13 = qs_add_mul_tail2_presplit(C_S13, u2, u2h.x, u2l.x, vec4(s15_0, s15_1, 0.0, 0.0));
-      vec4 ps11 = qs_add_mul_tail3_presplit(C_S11, u2, u2h.x, u2l.x, u2h.y, u2l.y, ps13);
-      vec4 ps9  = qs_add_mul_tail3_presplit(C_S9,  u2, u2h.x, u2l.x, u2h.y, u2l.y, ps11);
-      vec4 ps7  = qs_add_mul_tail3_presplit(C_S7,  u2, u2h.x, u2l.x, u2h.y, u2l.y, ps9);
-      vec4 ps5  = qs_add_mul_presplit4(C_S5, u2, u2h, u2l, ps7);
-      vec4 ps3  = qs_add_mul_presplit4(C_S3, u2, u2h, u2l, ps5);
-      vec4 t_poly = qs_mul_presplit_lhs(u2, u2h, u2l, ps3);
-      vec4 su   = qs_add(u, qs_mul_presplit_lhs(u, uh, ul, t_poly));
+      vec4 ps13 = qs_add_mul_tail2_presplit(C_S13, u2, uxh.x, uxl.x, vec4(s15_0, s15_1, 0.0, 0.0));
+      vec4 ps11 = qs_add_mul_tail2_presplit(C_S11, u2, uxh.x, uxl.x, ps13);
+      vec4 ps9  = qs_add_mul_tail3_presplit(C_S9,  u2, uxh.x, uxl.x, uxh.y, uxl.y, ps11);
+      vec4 ps7  = qs_add_mul_tail3_presplit(C_S7,  u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+      vec4 ps5  = qs_add_mul_presplit4(C_S5, u2, uxh, uxl, ps7);
+      vec4 ps3  = qs_add_mul_presplit4(C_S3, u2, uxh, uxl, ps5);
+      vec4 t_poly = qs_mul_presplit_lhs(u2, uxh, uxl, ps3);
+      vec4 su = qs_add(u, qs_mul_presplit_lhs(u, uh, ul, t_poly));
 
       vec3 suh, sul;
       split3(su.xyz, suh, sul);
@@ -906,11 +909,11 @@ export const GLSL_QS_SINCOS = `
 `;
 
 export const GLSL_CDS_TRIG_EXP = `
-  // V2 Direct Unhalved Hyperbolic Core qs_sinh_cosh_unit (single-branch AST, direct chr)
-  void qs_sinh_cosh_unit(vec4 r, out vec4 shr, out vec4 chr) {
+  // Law 64 & Law 74: Graded-Limb Pre-Split Hyperbolic Core qs_sinh_cosh_unit (tail2 at E9, tail3 at E7/E5, presplit4 at E3)
+  void qs_sinh_cosh_unit(vec4 r, out vec4 shr, out vec4 chm1) {
     if (abs(r.x) <= 1.7763568e-15) {
       shr = r;
-      chr = QS_ONE;
+      chm1 = vec4(0.0);
       return;
     }
     const vec4 C_E3  = vec4(0.1666666716337204, -4.967053731316521e-9, 1.6540909695999414e-16, 5.51363656e-24);
@@ -918,27 +921,30 @@ export const GLSL_CDS_TRIG_EXP = `
     const vec4 C_E7  = vec4(1.9841270113829523e-4, -2.7202538808100994e-12, -1.03382475e-19, -1.6626067e-27);
     const vec4 C_E9  = vec4(2.7557318844628753e-6, 3.793571393238459e-14, 2.0273377e-21, -7.4508615e-29);
     const vec4 C_E11 = vec4(2.505210838544172e-8, 5.527079e-16, -2.8698508e-23, -8.704229e-31);
-    const vec4 C_E13 = vec4(1.6059043836821613e-10, 4.3982297e-18, -3.5974616e-26, -1.9467698e-33);
-    const vec4 C_E15 = vec4(7.647163731819816e-13, 2.3587857e-20, -4.0005166e-28, 2.189715e-35);
 
-    vec3 rh, rl, r2h, r2l;
-    split3(r.xyz, rh, rl);
-    vec4 r2 = qs_sq_presplit(r, rh, rl);
-    split3(r2.xyz, r2h, r2l);
+    vec4 u = r * 0.5;
+    vec3 uh, ul, uxh, uxl;
+    split3(u.xyz, uh, ul);
+    vec4 u2 = qs_sq_presplit(u, uh, ul);
+    split3(u2.xyz, uxh, uxl);
 
-    float e17_tail = 2.81145725e-15 + r2.x * (8.22063525e-18 + 1.9572941e-20 * r2.x);
-    float de15 = C_E15.y + r2.x * e17_tail;
-    float e15_0, e15_1;
-    two_sum(C_E15.x, de15, e15_0, e15_1);
-    vec4 ps13 = qs_add_mul_tail2_presplit(C_E13, r2, r2h.x, r2l.x, vec4(e15_0, e15_1, 0.0, 0.0));
-    vec4 ps11 = qs_add_mul_tail3_presplit(C_E11, r2, r2h.x, r2l.x, r2h.y, r2l.y, ps13);
-    vec4 ps9  = qs_add_mul_tail3_presplit(C_E9,  r2, r2h.x, r2l.x, r2h.y, r2l.y, ps11);
-    vec4 ps7  = qs_add_mul_tail3_presplit(C_E7,  r2, r2h.x, r2l.x, r2h.y, r2l.y, ps9);
-    vec4 ps5  = qs_add_mul_presplit4(C_E5, r2, r2h, r2l, ps7);
-    vec4 ps3  = qs_add_mul_presplit4(C_E3, r2, r2h, r2l, ps5);
-    vec4 t_poly = qs_mul_presplit_lhs(r2, r2h, r2l, ps3);
-    shr = qs_add(r, qs_mul_presplit_lhs(r, rh, rl, t_poly));
-    chr = qs_sqrt(qs_add_f(1.0, qs_sq(shr)));
+    float e13_tail = 1.60590438e-10 + u2.x * (7.6471637e-13 + 2.81145725e-15 * u2.x);
+    float de11 = C_E11.y + u2.x * e13_tail;
+    float e11_0, e11_1;
+    two_sum(C_E11.x, de11, e11_0, e11_1);
+    vec4 ps9 = qs_add_mul_tail2_presplit(C_E9, u2, uxh.x, uxl.x, vec4(e11_0, e11_1, 0.0, 0.0));
+    vec4 ps7 = qs_add_mul_tail3_presplit(C_E7, u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+    vec4 ps5 = qs_add_mul_presplit4(C_E5, u2, uxh, uxl, ps7);
+    vec4 ps3 = qs_add_mul_presplit4(C_E3, u2, uxh, uxl, ps5);
+    vec4 t_poly = qs_mul_presplit_lhs(u2, uxh, uxl, ps3);
+    vec4 shu = qs_add(u, qs_mul_presplit_lhs(u, uh, ul, t_poly));
+
+    vec3 shuh, shul;
+    split3(shu.xyz, shuh, shul);
+    vec4 sh2 = qs_sq_presplit(shu, shuh, shul);
+    chm1 = sh2 * 2.0;
+    vec4 chu = qs_sqrt(qs_add_f(1.0, sh2));
+    shr = qs_mul_presplit_lhs(shu, shuh, shul, chu) * 2.0;
   }
 
   vec4 qs_exp(vec4 x) {
@@ -947,12 +953,12 @@ export const GLSL_CDS_TRIG_EXP = `
     if (x.x < -87.0) return vec4(0.0);
     float k = clamp(round(x.x * 1.4426950408889634), -125.0, 125.0);
     vec4 r = (k == 0.0) ? x : qs_sub(x, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, k));
-    vec4 shr, chr;
-    qs_sinh_cosh_unit(r, shr, chr);
-    return qs_add(chr, shr) * exp2(k);
+    vec4 shr, chm1;
+    qs_sinh_cosh_unit(r, shr, chm1);
+    return qs_add_f(1.0, qs_add(shr, chm1)) * exp2(k);
   }
 
-  // V2 Division-Free qs_sinh_cosh with direct chr (Law 64)
+  // V2 Division-Free qs_sinh_cosh (Law 64)
   void qs_sinh_cosh(vec4 x, out vec4 sh, out vec4 ch) {
     if (abs(x.x) <= 1.7763568e-15) {
       sh = x;
@@ -961,8 +967,9 @@ export const GLSL_CDS_TRIG_EXP = `
     }
     float k = clamp(round(x.x * 1.4426950408889634), -125.0, 125.0);
     vec4 r = (k == 0.0) ? x : qs_sub(x, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, k));
-    vec4 shr, chr;
-    qs_sinh_cosh_unit(r, shr, chr);
+    vec4 shr, chm1;
+    qs_sinh_cosh_unit(r, shr, chm1);
+    vec4 chr = qs_add_f(1.0, chm1);
     if (k == 0.0) {
       sh = shr;
       ch = chr;
@@ -1065,43 +1072,109 @@ export const GLSL_CDS_TRIG_EXP = `
     cqs w = cds_tan(cqs(-z.im, z.re));
     return cqs(w.im, -w.re);
   }
+
+  // Law 67 & Law 68: Unified Single-Call-Site Stage-Table VM Dispatcher for Trig/Hyperbolic/Exp Primitives
+  cqs cds_trig_hyp_vm(int opId, cqs z) {
+    if (opId == 8) return cds_exp(z);
+    bool isHyp = (opId >= 5 && opId <= 7);
+    cqs arg = z;
+    if (isHyp) {
+      arg = cqs(-z.im, z.re);
+    }
+    int baseOp = (opId == 5) ? 1 : ((opId == 6) ? 2 : ((opId == 7) ? 3 : opId));
+    if (baseOp == 3 && abs(arg.im.x) > 28.0) {
+      cqs wAsym = cqs(vec4(0.0), vec4(sign(arg.im.x), 0.0, 0.0, 0.0));
+      if (isHyp) return cqs(wAsym.im, -wAsym.re);
+      return wAsym;
+    }
+    if (baseOp == 4 && abs(arg.im.x) > 85.0) {
+      return cqs(vec4(0.0), vec4(0.0));
+    }
+    vec4 sx, cx, shy, chy;
+    qs_sincos(arg.re, sx, cx);
+    qs_sinh_cosh(arg.im, shy, chy);
+    cqs res;
+    if (baseOp == 1) {
+      res = cqs(qs_mul(sx, chy), qs_mul(cx, shy));
+    } else if (baseOp == 2) {
+      res = cqs(qs_mul(cx, chy), -qs_mul(sx, shy));
+    } else {
+      float m = max(abs(cx.x), abs(shy.x));
+      if (m == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
+      uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
+      float invScale = uintBitsToFloat(0x7F000000u - expBits);
+      vec4 cxs = cx * invScale;
+      vec4 shys = shy * invScale;
+      vec3 cxsh, cxsl, shysh, shysl, dh, dl;
+      split3(cxs.xyz, cxsh, cxsl);
+      split3(shys.xyz, shysh, shysl);
+      vec4 invD = qs_rcp(qs_sum_sq_presplit(cxs, cxsh, cxsl, shys, shysh, shysl)) * invScale;
+      split3(invD.xyz, dh, dl);
+      vec4 cxsInvD = qs_mul_presplit_both(cxs, cxsh, cxsl, invD, dh, dl);
+      vec4 shysInvD = qs_mul_presplit_both(shys, shysh, shysl, invD, dh, dl);
+      if (baseOp == 3) {
+        res = cqs(qs_mul(sx, cxsInvD), qs_mul(chy, shysInvD));
+      } else {
+        res = cqs(qs_mul(chy, cxsInvD), qs_mul(sx, shysInvD));
+      }
+    }
+    if (opId == 5 || opId == 7) return cqs(res.im, -res.re);
+    return res;
+  }
+
+  cqs cds_exp_fast(cqs z) {
+    return cds_exp(z);
+  }
+
+  cqs cds_sin_pi_fast(cqs z) {
+    float k = round(z.re.x);
+    float parity = (abs(k) < 16777216.0 && mod(abs(k), 2.0) == 1.0) ? -1.0 : 1.0;
+    vec4 x_red = qs_add_f(-k, z.re);
+    vec4 px = qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, x_red);
+    vec4 py = qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, z.im);
+    vec4 sx, cx, shy, chy;
+    qs_sincos(px, sx, cx);
+    qs_sinh_cosh(py, shy, chy);
+    return cqs(qs_mul(sx, chy) * parity, qs_mul(cx, shy) * parity);
+  }
 `;
 
 export const GLSL_CDS_LN_POW = `
-  // Fast Unhalved Scalar-Seeded qs_exp_scalar for qs_ln (seed has limbs 1..3 == 0, |r0| <= 0.3466)
+  // Law 74: Fast Scalar-Seeded 2-Limb u2 qs_exp_scalar for qs_ln (seed has limbs 1..3 == 0, |r0| <= 0.3466)
   vec4 qs_exp_scalar(float r0) {
     if (r0 == 0.0) return QS_ONE;
-    float r0h, r0l, p0, e0, e0h, e0l;
-    split1(r0, r0h, r0l);
-    tp_fast(r0, r0h, r0l, r0, r0h, r0l, p0, e0);
+    float u0 = r0 * 0.5;
+    float u0h, u0l, p0, e0, e0h, e0l;
+    split1(u0, u0h, u0l);
+    tp_fast(u0, u0h, u0l, u0, u0h, u0l, p0, e0);
     split1(e0, e0h, e0l);
-    vec4 r2 = vec4(p0, e0, 0.0, 0.0);
-    vec3 r2h = vec3(0.0, e0h, 0.0);
-    vec3 r2l = vec3(0.0, e0l, 0.0);
-    split1(p0, r2h.x, r2l.x);
+    vec4 u2 = vec4(p0, e0, 0.0, 0.0);
+    vec3 uxh = vec3(0.0, e0h, 0.0);
+    vec3 uxl = vec3(0.0, e0l, 0.0);
+    split1(p0, uxh.x, uxl.x);
 
     const vec4 C_E3  = vec4(0.1666666716337204, -4.967053731316521e-9, 1.6540909695999414e-16, 5.51363656e-24);
     const vec4 C_E5  = vec4(0.008333333767950535, -4.346172013191982e-10, -7.236773284266308e-18, -2.41225776e-25);
     const vec4 C_E7  = vec4(1.9841270113829523e-4, -2.7202538808100994e-12, -1.03382475e-19, -1.6626067e-27);
     const vec4 C_E9  = vec4(2.7557318844628753e-6, 3.793571393238459e-14, 2.0273377e-21, -7.4508615e-29);
     const vec4 C_E11 = vec4(2.505210838544172e-8, 5.527079e-16, -2.8698508e-23, -8.704229e-31);
-    const vec4 C_E13 = vec4(1.6059043836821613e-10, 4.3982297e-18, -3.5974616e-26, -1.9467698e-33);
-    const vec4 C_E15 = vec4(7.647163731819816e-13, 2.3587857e-20, -4.0005166e-28, 2.189715e-35);
 
-    float e17_tail = 2.81145725e-15 + p0 * (8.22063525e-18 + 1.9572941e-20 * p0);
-    float de15 = C_E15.y + p0 * e17_tail;
-    float e15_0, e15_1;
-    two_sum(C_E15.x, de15, e15_0, e15_1);
-    vec4 ps13 = qs_add_mul_tail2_presplit(C_E13, r2, r2h.x, r2l.x, vec4(e15_0, e15_1, 0.0, 0.0));
-    vec4 ps11 = qs_add_mul_tail3_presplit(C_E11, r2, r2h.x, r2l.x, r2h.y, r2l.y, ps13);
-    vec4 ps9  = qs_add_mul_tail3_presplit(C_E9,  r2, r2h.x, r2l.x, r2h.y, r2l.y, ps11);
-    vec4 ps7  = qs_add_mul_tail3_presplit(C_E7,  r2, r2h.x, r2l.x, r2h.y, r2l.y, ps9);
-    vec4 ps5  = qs_add_mul_presplit4(C_E5, r2, r2h, r2l, ps7);
-    vec4 ps3  = qs_add_mul_presplit4(C_E3, r2, r2h, r2l, ps5);
-    vec4 t_poly = qs_mul_presplit_lhs(r2, r2h, r2l, ps3);
-    vec4 shr = qs_add_f(r0, qs_mul_f(t_poly, r0));
-    vec4 chr = qs_sqrt(qs_add_f(1.0, qs_sq(shr)));
-    return qs_add(chr, shr);
+    float e13_tail = 1.60590438e-10 + p0 * (7.6471637e-13 + 2.81145725e-15 * p0);
+    float de11 = C_E11.y + p0 * e13_tail;
+    float e11_0, e11_1;
+    two_sum(C_E11.x, de11, e11_0, e11_1);
+    vec4 ps9 = qs_add_mul_tail2_presplit(C_E9, u2, uxh.x, uxl.x, vec4(e11_0, e11_1, 0.0, 0.0));
+    vec4 ps7 = qs_add_mul_tail3_presplit(C_E7, u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+    vec4 ps5 = qs_add_mul_presplit4(C_E5, u2, uxh, uxl, ps7);
+    vec4 ps3 = qs_add_mul_presplit4(C_E3, u2, uxh, uxl, ps5);
+    vec4 t_poly = qs_mul_presplit_lhs(u2, uxh, uxl, ps3);
+    vec4 shu = qs_add_f(u0, qs_mul_f(t_poly, u0));
+    vec3 shuh, shul;
+    split3(shu.xyz, shuh, shul);
+    vec4 sh2 = qs_sq_presplit(shu, shuh, shul);
+    vec4 chu = qs_sqrt(qs_add_f(1.0, sh2));
+    vec4 shr = qs_mul_presplit_lhs(shu, shuh, shul, chu) * 2.0;
+    return qs_add_f(1.0, qs_add(shr, sh2 * 2.0));
   }
 
   // V2 Division-Free Scalar-Seeded 95-Bit qs_ln
@@ -1134,7 +1207,7 @@ export const GLSL_CDS_LN_POW = `
     return (exp2 == 0) ? lnM : qs_add(lnM, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, float(exp2)));
   }
 
-  // V2 Fast Pre-Split 3-Limb Residual qs_atan2 (Knuth two_sum invariant)
+  // Law 73: Fused Single-Renorm 3-Limb Residual qs_atan2 (Knuth two_sum invariant)
   vec4 qs_atan2(vec4 y, vec4 x) {
     if (y.x == 0.0) return (x.x >= 0.0) ? vec4(0.0) : QS_PI;
     if (x.x == 0.0) return (y.x > 0.0) ? QS_PIO2 : -QS_PIO2;
@@ -1151,8 +1224,8 @@ export const GLSL_CDS_LN_POW = `
     split3(ys.xyz, ysh, ysl);
     split3(s0.xyz, s0h, s0l);
     split3(c0.xyz, c0h, c0l);
-    vec4 u = qs_sub(qs_mul_presplit_both(ys, ysh, ysl, c0, c0h, c0l), qs_mul_presplit_both(xs, xsh, xsl, s0, s0h, s0l));
-    vec4 v = qs_add(qs_mul_presplit_both(xs, xsh, xsl, c0, c0h, c0l), qs_mul_presplit_both(ys, ysh, ysl, s0, s0h, s0l));
+    vec4 u = qs_sub_mul_presplit(ys, ysh, ysl, c0, c0h, c0l, xs, xsh, xsl, s0, s0h, s0l);
+    vec4 v = qs_add_mul_pair_presplit(xs, xsh, xsl, c0, c0h, c0l, ys, ysh, ysl, s0, s0h, s0l);
 
     float yn = 1.0 / v.x;
     float v0h, v0l, v1h, v1l, q0h, q0l, p0, e0, p1, e1;
@@ -1162,21 +1235,19 @@ export const GLSL_CDS_LN_POW = `
     split1(q0, q0h, q0l);
     tp_fast(v.x, v0h, v0l, q0, q0h, q0l, p0, e0);
     tp_fast(v.y, v1h, v1l, q0, q0h, q0l, p1, e1);
-    float d0, d0e, s1, s1e, u0, u0e, v1, v1e, w1, w1e, r1_0, r1_1a;
-    two_sum(u.x, -p0, d0, d0e);
+    float d0 = fence1(u.x - p0);
+    float s1, s1e, u0, u0e, r1_0, r1_1a;
     two_sum(u.y, -p1, s1, s1e);
     two_sum(d0, s1, u0, u0e);
-    two_sum(d0e, -e0, v1, v1e);
-    two_sum(u0e, v1, w1, w1e);
-    two_sum(u0, w1, r1_0, r1_1a);
-    float r1_1 = r1_1a + (u.z - v.z * q0 + s1e - e1 + v1e + w1e);
+    two_sum(u0, -e0, r1_0, r1_1a);
+    float r1_1 = r1_1a + (u.z - v.z * q0 + s1e - e1 + u0e);
 
     float q1 = r1_0 * yn;
-    float q1h, q1l, m0, me0, k0, ke0;
+    float q1h, q1l, m0, me0;
     split1(q1, q1h, q1l);
     tp_fast(v.x, v0h, v0l, q1, q1h, q1l, m0, me0);
-    two_sum(r1_0, -m0, k0, ke0);
-    float r2_top = k0 + (r1_1 - v.y * q1 + ke0 - me0);
+    float k0 = fence1(r1_0 - m0);
+    float r2_top = k0 + (r1_1 - v.y * q1 - me0);
     float t3 = q0 * q0 * q0 * 0.33333334;
     float q2 = (r2_top * yn) - t3;
     vec4 corr = qs_renorm_fast(q0, q1, q2, 0.0);
@@ -1231,25 +1302,9 @@ export const GLSL_CDS_LN_POW = `
     return cqs(re, im);
   }
 
-  // Law 66: 96-Bit 4-Limb Complex Logarithm, Exponential & Modulo-1 Reflection Sine Helpers
+  // Law 66: 96-Bit 4-Limb Complex Logarithm Helper
   cqs cds_ln_fast(cqs z) {
     return cds_ln(z);
-  }
-
-  cqs cds_exp_fast(cqs z) {
-    return cds_exp(z);
-  }
-
-  cqs cds_sin_pi_fast(cqs z) {
-    float k = round(z.re.x);
-    float parity = (abs(k) < 16777216.0 && mod(abs(k), 2.0) == 1.0) ? -1.0 : 1.0;
-    vec4 x_red = qs_add_f(-k, z.re);
-    vec4 px = qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, x_red);
-    vec4 py = qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, z.im);
-    vec4 sx, cx, shy, chy;
-    qs_sincos(px, sx, cx);
-    qs_sinh_cosh(py, shy, chy);
-    return cqs(qs_mul(sx, chy) * parity, qs_mul(cx, shy) * parity);
   }
 `;
 
@@ -1481,18 +1536,18 @@ export const GLSL_CDS_ZETA_AC = `
 export const GLSL_CDS_ZETA = `${GLSL_CDS_ZETA_PRIME_POW}\n${GLSL_CDS_ZETA_BASE}\n${GLSL_CDS_ZETA_AC}`;
 
 export const GLSL_CDS_CHAIN_MACRO = `
-  // Law 47: Collapsed Unary Chain Loop Evaluators with Fixed-Point / Cycle-2 / NaN Early Exit (Single-Inlined OP)
+  // Law 47 & Law 72: Collapsed Unary Chain Loop Evaluators with 96-Bit Fixed-Point / Cycle-2 / Contraction Early Exit
   #define DEFINE_CDS_CHAIN(NAME, OP) \\
   cqs NAME(cqs z, int n) { \\
     if (n <= 0) return z; \\
-    int lim = min(n, 128); \\
+    int lim = min(n, 4096); \\
     cqs w = z; \\
     cqs prev = cqs(vec4(1e38), vec4(1e38)); \\
     for (int i = 0; i < lim; i++) { \\
       if (cds_invalid(w)) break; \\
       cqs wn = OP(w); \\
-      if (wn.re == w.re && wn.im == w.im) { w = wn; break; } \\
-      if (wn.re == prev.re && wn.im == prev.im) { \\
+      if (wn.re.xyz == w.re.xyz && wn.im.xyz == w.im.xyz && abs(wn.re.w - w.re.w) <= abs(w.re.w) * 2e-7 && abs(wn.im.w - w.im.w) <= abs(w.im.w) * 2e-7) { w = wn; break; } \\
+      if (wn.re.xyz == prev.re.xyz && wn.im.xyz == prev.im.xyz && abs(wn.re.w - prev.re.w) <= abs(prev.re.w) * 2e-7 && abs(wn.im.w - prev.im.w) <= abs(prev.im.w) * 2e-7) { \\
         if (((lim - 1 - i) & 1) == 0) w = wn; \\
         break; \\
       } \\
@@ -1527,30 +1582,97 @@ export const CHAINABLE_OPS = [
     'cds_zeta_ac'
 ];
 
-// Law 50, Law 51, Law 63 & Law 66: Dead-Code-Eliminated (DCE) Flat Single-Loop GLSL Compute Shader Builder with Stage Uniforms
+export const STAGE_OP_IDS = Object.freeze({
+    none: 0,
+    cds_sin: 1,
+    cds_cos: 2,
+    cds_tan: 3,
+    cds_sec: 4,
+    cds_sinh: 5,
+    cds_cosh: 6,
+    cds_tanh: 7,
+    cds_exp: 8,
+    cds_ln: 9,
+    cds_asin: 10,
+    cds_atan: 11,
+    cds_sqrt: 12,
+    cds_conj: 13,
+    cds_zeta: 14,
+    cds_zeta_ac: 15,
+    cds_gamma: 16,
+    cds_loggamma: 17
+});
+
+// Law 50, Law 51, Law 63, Law 66, Law 67, Law 68, Law 75 & Law 76:
+// Dead-Code-Eliminated (DCE) Flat Single-Loop GLSL Compute Shader Builder with Universal Multi-Stage Tape VM Uniforms
 export function buildComputeShader(compiled) {
     const innerExpr = compiled.innerGLSL || compiled.fullGLSL || 'z';
     const exprScan = `${innerExpr} ${compiled.outerChainFn || ''}`;
+    const vmFamily = compiled.vmFamily || null;
+    const isTapeVm = Boolean(vmFamily);
+    const isTrigVm = vmFamily === 'VM_TRIG_EXP';
+    const isElemLnVm = vmFamily === 'VM_ELEM_LN_TAPE';
+    const isZetaVm = vmFamily === 'VM_ZETA_TAPE';
+    const isGammaVm = vmFamily === 'VM_GAMMA_TAPE';
+
     const needsCCoord = /\bc_coord\b/.test(innerExpr);
-    const needsZetaAc = /\bcds_zeta_ac\b/.test(exprScan);
-    const needsZetaFn = /\bcds_zeta\b/.test(exprScan);
+    const needsZetaAc = isZetaVm || /\bcds_zeta_ac\b/.test(exprScan);
+    const needsZetaFn = isZetaVm || /\bcds_zeta\b/.test(exprScan);
     const needsZeta = Boolean(compiled.isZeta) || needsZetaFn || needsZetaAc;
-    const needsGamma = /\bcds_gamma\b/.test(exprScan);
+    const needsGamma = isGammaVm || isZetaVm || /\bcds_gamma\b/.test(exprScan);
     const needsBessel = /\bcds_bessel\b/.test(exprScan);
-    const needsLogGamma = /\bcds_loggamma\b/.test(exprScan) || needsGamma || needsBessel;
+    const needsLogGamma = isGammaVm || /\bcds_loggamma\b/.test(exprScan) || needsGamma || needsBessel;
     const needsPow = /\bcds_pow\b/.test(exprScan);
-    const needsLn = /\bcds_(ln|ln_branch|asin|atan)\b/.test(exprScan) || needsPow || needsLogGamma || needsZeta;
-    const needsTrigExp = /\bcds_(sin|cos|tan|sec|sinh|cosh|tanh|exp)\b/.test(exprScan) || needsPow || needsLogGamma || needsZeta;
+    const needsLn = isElemLnVm || /\bcds_(ln|ln_branch|asin|atan)\b/.test(exprScan) || needsPow || needsLogGamma || needsZeta;
+    const needsTrigExp = isTapeVm || /\bcds_(sin|cos|tan|sec|sinh|cosh|tanh|exp)\b/.test(exprScan) || needsPow || needsLogGamma || needsZeta;
     const needsSincos = needsTrigExp || needsLn;
 
     const activeChains = [];
-    for (const op of CHAINABLE_OPS) {
-        if (innerExpr.includes(`${op}_chain`)) {
-            activeChains.push(`DEFINE_CDS_CHAIN(${op}_chain, ${op})`);
+    if (!isTapeVm) {
+        for (const op of CHAINABLE_OPS) {
+            if (innerExpr.includes(`${op}_chain`)) {
+                activeChains.push(`DEFINE_CDS_CHAIN(${op}_chain, ${op})`);
+            }
         }
     }
 
-    const baseBody = compiled.outerChainFn
+    const vmDispatcherGLSL = isTapeVm
+        ? `
+    cqs cds_stage_op_vm(int opId, cqs z) {
+      if (opId <= 8) return cds_trig_hyp_vm(opId, z);
+      ${
+          needsLn
+              ? `if (opId == 9) return cds_ln(z);
+      if (opId == 10) return cds_asin(z);
+      if (opId == 11) return cds_atan(z);`
+              : ''
+      }
+      if (opId == 12) return cds_sqrt(z);
+      if (opId == 13) return cds_conj(z);
+      ${needsZetaFn ? `if (opId == 14) return cds_zeta(z);` : ''}
+      ${needsZetaAc ? `if (opId == 15) return cds_zeta_ac(z);` : ''}
+      ${needsGamma ? `if (opId == 16) return cds_gamma(z);` : ''}
+      ${needsLogGamma ? `if (opId == 17) return cds_loggamma(z);` : ''}
+      return z;
+    }
+
+    cqs cds_stage_chain_vm(int opId, cqs z, int n) {
+      cqs w = z;
+      for (int i = 0; i < n; i++) {
+        if (cds_invalid(w)) break;
+        cqs wn = cds_stage_op_vm(opId, w);
+        if (i > 0 && cds_invalid(wn)) break;
+        if (wn.re == w.re && wn.im == w.im) {
+          w = wn;
+          break;
+        }
+        w = wn;
+      }
+      return w;
+    }`
+        : '';
+
+    const staticBaseBody = compiled.outerChainFn
         ? innerExpr === 'z'
             ? `cqs w0 = ${compiled.outerChainFn}(z);
       if (u_outerPowExp != 1 && stepInCycle == u_outerChainCount - 1) return cds_pow_int(w0, u_outerPowExp);
@@ -1567,6 +1689,24 @@ export function buildComputeShader(compiled) {
         : `cqs w0 = ${innerExpr};
       if (u_outerPowExp != 1) return cds_pow_int(w0, u_outerPowExp);
       return w0;`;
+
+    const baseBody = isTapeVm
+        ? `cqs arg = z;
+      int startStage = (stepInCycle == 0) ? ((u_numInnerStages == 0 && u_vmInnerOp > 0) ? -1 : 0) : u_numInnerStages;
+      for (int s = startStage; s <= u_numInnerStages; s++) {
+        int idx = clamp(s, 0, 7);
+        int sOp = (s < 0) ? u_vmInnerOp : ((s < u_numInnerStages) ? u_innerStageOps[idx] : u_vmOuterOp);
+        int sCount = (s >= 0 && s < u_numInnerStages) ? u_innerStageCounts[idx] : 1;
+        int sPow = (s < 0) ? 1 : ((s < u_numInnerStages) ? u_innerStagePows[idx] : ((stepInCycle == u_outerChainCount - 1) ? u_outerPowExp : 1));
+        if (sOp > 0) {
+          arg = cds_stage_chain_vm(sOp, arg, sCount);
+        }
+        if (sPow != 1) {
+          arg = cds_pow_int(arg, sPow);
+        }
+      }
+      return arg;`
+        : staticBaseBody;
 
     const evalBody = compiled.isDerivative
         ? `const float h = 0.0000152587890625;
@@ -1595,6 +1735,10 @@ export function buildComputeShader(compiled) {
     uniform int u_recurrenceMode;
     uniform int u_outerChainCount;
     uniform int u_outerPowExp;
+    uniform int u_vmOuterOp;
+    uniform int u_vmInnerOp;
+    uniform int u_numInnerStages;
+    uniform int u_innerStageOps[8];
     uniform int u_innerStageCounts[8];
     uniform int u_innerStagePows[8];
     uniform int u_useChainSeed;
@@ -1628,6 +1772,7 @@ export function buildComputeShader(compiled) {
     ${needsZeta ? GLSL_CDS_ZETA_PRIME_POW : ''}
     ${needsZetaFn ? GLSL_CDS_ZETA_BASE : ''}
     ${needsZetaAc ? GLSL_CDS_ZETA_AC : ''}
+    ${vmDispatcherGLSL}
     ${activeChains.length > 0 ? GLSL_CDS_CHAIN_MACRO : ''}
     ${activeChains.join('\n    ')}
 
@@ -1733,12 +1878,12 @@ export function buildComputeShader(compiled) {
         } else {
           bool homStep = (u_outerChainCount == 1) || (stepInCycle > 0 && u_totalSteps == u_outerChainCount && u_outerPowExp == 1);
           if (homStep) {
-            if (wNext.re == w.re && wNext.im == w.im) {
+            if (wNext.re.xyz == w.re.xyz && wNext.im.xyz == w.im.xyz && abs(wNext.re.w - w.re.w) <= abs(w.re.w) * 2e-7 && abs(wNext.im.w - w.im.w) <= abs(w.im.w) * 2e-7) {
               w = wNext;
               w.re.w = 1e30;
               break;
             }
-            if (wNext.re == prevW.re && wNext.im == prevW.im) {
+            if (wNext.re.xyz == prevW.re.xyz && wNext.im.xyz == prevW.im.xyz && abs(wNext.re.w - prevW.re.w) <= abs(prevW.re.w) * 2e-7 && abs(wNext.im.w - prevW.im.w) <= abs(prevW.im.w) * 2e-7) {
               int remAfter = u_totalSteps - 1 - globalStep;
               if ((remAfter & 1) == 0) w = wNext;
               w.re.w = 1e30;
@@ -1763,14 +1908,14 @@ export function buildComputeShader(compiled) {
   `;
 }
 
+// Law 77: Stripped Display Core (only 96-bit core + atan2/ln; zero unused trig/hyperbolic bodies in FS_DISPLAY)
 export const GLSL_DISPLAY_CORE = `
   ${GLSL_CDS_CORE}
   ${GLSL_QS_SINCOS}
-  ${GLSL_CDS_TRIG_EXP}
   ${GLSL_CDS_LN_POW}
 `;
 
-// Law 55 & Law 56: Single Unified Domain Coloring Display Shader (Zero Dual Fractal Pipelines or Fallbacks)
+// Law 55, Law 56, Law 70 & Law 77: Single Unified Domain Coloring Display Shader with Cauchy-Riemann Differential SSAA
 export const FS_DISPLAY = `#version 300 es
   precision highp float;
   precision highp int;
@@ -1866,19 +2011,19 @@ export const FS_DISPLAY = `#version 300 es
     vec3 col = lut(normPhase);
 
     if (u_showModulus == 1) {
-      float nyquistFade = 1.0 - smoothstep(0.16, 0.45, fwMod);
+      float nyquistFade = 1.0 - smoothstep(0.20, 0.48, fwMod);
       float ringLine = 1.0 - (1.0 - smoothstep(0.0, 1.35, distToRing / max(fwMod, 1e-30))) * nyquistFade;
 
       float octaveSaw = fracMag - 0.5;
       float harmonicWave = sin(TAU * fracMag);
-      float bandShade = 1.0 + 0.16 * octaveSaw * (0.42 + 0.58 * nyquistFade) - 0.09 * harmonicWave * (0.35 + 0.65 * nyquistFade);
-      col *= mix(1.0, 0.66, 1.0 - ringLine) * bandShade;
+      float bandShade = 1.0 + 0.17 * octaveSaw * (0.45 + 0.55 * nyquistFade) - 0.095 * harmonicWave * (0.38 + 0.62 * nyquistFade);
+      col *= mix(1.0, 0.62, 1.0 - ringLine) * bandShade;
     }
 
     if (u_showPhase == 1) {
-      float nyquistFadeP = 1.0 - smoothstep(0.16, 0.45, fwPhase);
+      float nyquistFadeP = 1.0 - smoothstep(0.20, 0.48, fwPhase);
       float rayLine = 1.0 - (1.0 - smoothstep(0.0, 1.35, distToRay / max(fwPhase, 1e-30))) * nyquistFadeP;
-      col *= mix(1.0, 0.72, 1.0 - rayLine);
+      col *= mix(1.0, 0.68, 1.0 - rayLine);
     }
 
     float zeroDark = 1.0 - 0.86 * exp(-magApprox * 1.85);
@@ -1896,21 +2041,66 @@ export const FS_DISPLAY = `#version 300 es
     return shade_from_metrics(normPhase, fracMag, log2Mag, magApprox, distToRing, distToRay, fwMod, fwPhase);
   }
 
+  // Law 77: Cauchy-Riemann Complex Logarithm Differential SSAA Tap Evaluator
+  // Evaluates secondary SSAA taps from the 96-bit primary anchor (w00) + complex log differential
+  // ln(w_tap) = ln(w00) + ln(1 + dw / w00), eliminating 3 to 4 redundant 96-bit qs_atan2 + qs_ln calls per pixel.
+  vec3 shade_domain_tap_cr(
+    cqs wTapRaw,
+    cqs w00s,
+    float invScale0,
+    float u0,
+    float v0,
+    float invNorm0,
+    float normPhase0,
+    float fracMag0,
+    float log2Mag0,
+    float fwMod,
+    float fwPhase
+  ) {
+    if (cds_invalid(wTapRaw)) {
+      return vec3(0.95, 0.94, 0.91);
+    }
+    cqs wTap = sanitize_settled(wTapRaw);
+    vec4 dReQS = qs_sub(wTap.re * invScale0, w00s.re * invScale0);
+    vec4 dImQS = qs_sub(wTap.im * invScale0, w00s.im * invScale0);
+    float du = dReQS.x + dReQS.y;
+    float dv = dImQS.x + dImQS.y;
+    float a = (du * u0 + dv * v0) * invNorm0;
+    float b = (dv * u0 - du * v0) * invNorm0;
+    float dlnMag = a - 0.5 * (a * a - b * b) + 0.33333333 * a * (a * a - 3.0 * b * b);
+    float dArg = b * (1.0 - a + a * a - 0.33333333 * b * b);
+    float dLog2 = dlnMag * 1.4426950408889634;
+    float dPhaseNorm = dArg * (1.0 / TAU);
+
+    float normPhase = fract(normPhase0 + dPhaseNorm);
+    float np12 = normPhase * 12.0;
+    float distToRay = min(0.5, abs(np12 - round(np12)));
+
+    float fracMag = fract(fracMag0 + dLog2);
+    float distToRing = min(0.5, abs(fracMag - round(fracMag)));
+    float log2Mag = log2Mag0 + dLog2;
+    float magApprox = (log2Mag >= 6.0) ? 64.0 : ((log2Mag <= -20.0) ? 0.0 : exp2(log2Mag));
+    return shade_from_metrics(normPhase, fracMag, log2Mag, magApprox, distToRing, distToRay, fwMod, fwPhase);
+  }
+
   cqs fetch_state_clamped(ivec2 px) {
     ivec2 cpx = clamp(px, ivec2(0), ivec2(u_fboResolution) - ivec2(1));
     return cqs(texelFetch(u_stateReTex, cpx, 0), texelFetch(u_stateImTex, cpx, 0));
   }
 
+  // Law 70 & Law 77: Sub-Pixel Jacobian Ring Sharpness & Cauchy-Riemann Differential SSAA
   vec3 shade_domain_ssaa(vec2 fragxy) {
     vec2 ratio = u_fboResolution / u_resolution;
-    vec2 fboCoord = fragxy * ratio - vec2(0.5);
+    bool isExtremeSsaa = (u_ssaa > 2.1 && ratio.x > 2.1);
+    vec2 fboCoord = isExtremeSsaa ? (fragxy * ratio) : (fragxy * ratio - vec2(0.5));
     ivec2 p00 = ivec2(floor(fboCoord));
-    vec2 f = fract(fboCoord);
+    vec2 f = isExtremeSsaa ? vec2(0.5) : fract(fboCoord);
 
     cqs w00 = fetch_state_clamped(p00);
     cqs w10 = fetch_state_clamped(p00 + ivec2(1, 0));
     cqs w01 = fetch_state_clamped(p00 + ivec2(0, 1));
 
+    bool inv00 = cds_invalid(w00);
     bool inv10 = cds_invalid(w10);
     bool inv01 = cds_invalid(w01);
 
@@ -1919,39 +2109,73 @@ export const FS_DISPLAY = `#version 300 es
     if (!inv10) w10s = sanitize_settled(w10);
     cqs w01s = w00s;
     if (!inv01) w01s = sanitize_settled(w01);
-    vec4 dwReX = qs_sub(w10s.re, w00s.re);
-    vec4 dwImX = qs_sub(w10s.im, w00s.im);
-    vec4 dwReY = qs_sub(w01s.re, w00s.re);
-    vec4 dwImY = qs_sub(w01s.im, w00s.im);
-    float dWx = length(vec2(dwReX.x + dwReX.y, dwImX.x + dwImX.y)) * ratio.x;
-    float dWy = length(vec2(dwReY.x + dwReY.y, dwImY.x + dwImY.y)) * ratio.y;
-    float wMag = max(1e-30, length(vec2(w00s.re.x, w00s.im.x)));
+
+    float m0 = max(abs(w00s.re.x), abs(w00s.im.x));
+    float invScale0 = (m0 > 0.0)
+      ? uintBitsToFloat(0x7F000000u - clamp(floatBitsToUint(m0) & 0x7F800000u, 0x00800000u, 0x7E800000u))
+      : 1.0;
+
+    vec4 dwReX = qs_sub(w10s.re * invScale0, w00s.re * invScale0);
+    vec4 dwImX = qs_sub(w10s.im * invScale0, w00s.im * invScale0);
+    vec4 dwReY = qs_sub(w01s.re * invScale0, w00s.re * invScale0);
+    vec4 dwImY = qs_sub(w01s.im * invScale0, w00s.im * invScale0);
+    float dWx = length(vec2(dwReX.x + dwReX.y, dwImX.x + dwImX.y));
+    float dWy = length(vec2(dwReY.x + dwReY.y, dwImY.x + dwImY.y));
+    float u0 = (w00s.re.x + w00s.re.y) * invScale0;
+    float v0 = (w00s.im.x + w00s.im.y) * invScale0;
+    float norm0 = max(1e-30, u0 * u0 + v0 * v0);
+    float wMag = sqrt(norm0);
     float dLnW = max(1e-30, length(vec2(dWx, dWy)) / wMag);
 
-    float fwMod = clamp(dLnW * 1.4426950408889634, 1e-30, 1.0);
-    float fwPhase = clamp(dLnW * (12.0 / TAU), 1e-30, 1.0);
+    float ssaaScale = max(1.0, ratio.x * 0.85);
+    float fwMod = clamp(dLnW * 1.4426950408889634 * ssaaScale, 1e-30, 1.0);
+    float fwPhase = clamp(dLnW * (12.0 / TAU) * ssaaScale, 1e-30, 1.0);
 
-    vec3 c00 = shade_domain_point(w00, fwMod, fwPhase);
+    if (inv00) {
+      return vec3(0.95, 0.94, 0.91);
+    }
+
+    float normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0;
+    domain_metrics(w00, normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0);
+    vec3 c00 = shade_from_metrics(normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0, fwMod, fwPhase);
+
     if (u_ssaa <= 1.05 || ratio.x <= 1.05) {
       return c00;
     }
-
-    vec3 c10 = c00, c01 = c00, c11 = c00, ringAcc = vec3(0.0);
-    int extraTaps = (u_ssaa <= 2.1) ? min(3, u_showModulus + 3) : min(7, u_showModulus + 7);
-    for (int tap = 0; tap < extraTaps; ++tap) {
-      ivec2 off = (tap == 0) ? ivec2(1, 0) : ((tap == 1) ? ivec2(0, 1) : ((tap == 2) ? ivec2(1, 1) :
-                  ((tap == 3) ? ivec2(-1, 0) : ((tap == 4) ? ivec2(2, 0) : ((tap == 5) ? ivec2(0, -1) : ivec2(0, 2))))));
-      cqs wt = w10;
-      if (tap == 1) wt = w01;
-      else if (tap >= 2) wt = fetch_state_clamped(p00 + off);
-      vec3 ct = shade_domain_point(wt, fwMod, fwPhase);
-      if (tap == 0) c10 = ct;
-      else if (tap == 1) c01 = ct;
-      else if (tap == 2) c11 = ct;
-      else ringAcc += ct;
+    if (!inv10 && !inv01 && dLnW < 0.006 && distToRing0 > 2.2 * fwMod && (u_showPhase == 0 || distToRay0 > 2.2 * fwPhase)) {
+      return c00;
     }
-    vec3 bilinearCol = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
-    return (u_ssaa <= 2.1) ? bilinearCol : mix(bilinearCol, ringAcc * 0.25, 0.35);
+
+    bool useCrTap = (u_recurrenceMode == 0 && dLnW < 0.18 && m0 > 0.0 && log2Mag0 > -120.0);
+    float invNorm0 = 1.0 / norm0;
+    vec3 c10 = useCrTap
+      ? shade_domain_tap_cr(w10, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
+      : shade_domain_point(w10, fwMod, fwPhase);
+    vec3 c01 = useCrTap
+      ? shade_domain_tap_cr(w01, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
+      : shade_domain_point(w01, fwMod, fwPhase);
+
+    if (!isExtremeSsaa) {
+      cqs w11 = fetch_state_clamped(p00 + ivec2(1, 1));
+      vec3 c11 = useCrTap
+        ? shade_domain_tap_cr(w11, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
+        : shade_domain_point(w11, fwMod, fwPhase);
+      vec3 b00 = c00 * c00, b10 = c10 * c10, b01 = c01 * c01, b11 = c11 * c11;
+      vec3 quadSq = mix(mix(b00, b10, f.x), mix(b01, b11, f.x), f.y);
+      return sqrt(max(vec3(0.0), quadSq));
+    }
+
+    // 3x Extreme SSAA: Phase-locked symmetric 5-tap cross tent filter centered on p00
+    cqs wm10 = fetch_state_clamped(p00 + ivec2(-1, 0));
+    cqs w0m1 = fetch_state_clamped(p00 + ivec2(0, -1));
+    vec3 cm10 = useCrTap
+      ? shade_domain_tap_cr(wm10, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
+      : shade_domain_point(wm10, fwMod, fwPhase);
+    vec3 c0m1 = useCrTap
+      ? shade_domain_tap_cr(w0m1, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
+      : shade_domain_point(w0m1, fwMod, fwPhase);
+    vec3 crossSq = (c00 * c00) * 0.40 + (c10 * c10 + cm10 * cm10 + c01 * c01 + c0m1 * c0m1) * 0.15;
+    return sqrt(max(vec3(0.0), crossSq));
   }
 
   vec3 apply_bcs(vec3 col) {
@@ -2516,6 +2740,28 @@ function peelUnaryAndPowerStages(node) {
     return { stages, coreNode: cur };
 }
 
+// Law 75 & Law 76: Classify a multi-stage operator tape into one of the Universal Stage-Table VM families
+export function classifyTapeVmFamily(vmOuterOp, numInnerStages, innerStageOps, coreGLSL, outerPowExp = 1) {
+    if (coreGLSL !== 'z') return null;
+    if (vmOuterOp <= 0 && numInnerStages <= 0 && outerPowExp === 1) return null;
+    if (vmOuterOp < 0 || vmOuterOp > 17) return null;
+    const ops = [vmOuterOp];
+    for (let i = 0; i < numInnerStages; i++) {
+        const op = innerStageOps[i] ?? 0;
+        if (op < 0 || op > 17) return null;
+        ops.push(op);
+    }
+    const hasZeta = ops.some(op => op === 14 || op === 15);
+    if (hasZeta) return 'VM_ZETA_TAPE';
+    const hasGamma = ops.some(op => op === 16 || op === 17);
+    if (hasGamma) return 'VM_GAMMA_TAPE';
+    const hasElemLn = ops.some(op => op >= 9 && op <= 13);
+    if (hasElemLn) return 'VM_ELEM_LN_TAPE';
+    const maxOp = Math.max(0, ...ops);
+    if (maxOp >= 1 && maxOp <= 8) return 'VM_TRIG_EXP';
+    return null;
+}
+
 export function compileMathExpression(rawExpr, stateConfig = null) {
     const normalized = preprocessNotation(rawExpr);
     const root = unwrapGroupNode(
@@ -2532,13 +2778,17 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
 
     // Inner stages [1..k] execute bottom-up (from stages[stages.length - 1] up to stages[1])
     const innerStages = stages.slice(1).reverse();
+    const numInnerStages = innerStages.length;
+    const innerStageOps = new Array(8).fill(0);
     const innerStageCounts = new Array(8).fill(1);
     const innerStagePows = new Array(8).fill(1);
 
-    let innerGLSL = astToGLSL(coreNode, 'z', stateConfig);
+    const coreGLSL = astToGLSL(coreNode, 'z', stateConfig);
+    let innerGLSL = coreGLSL;
     const stageSigParts = [];
     for (let s = 0; s < innerStages.length; s++) {
         const st = innerStages[s];
+        innerStageOps[s] = st.fn ? (STAGE_OP_IDS[st.fn] || 0) : 0;
         innerStageCounts[s] = st.count;
         innerStagePows[s] = st.powExp;
         stageSigParts.push(st.fn || 'pow');
@@ -2550,6 +2800,10 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
 
     const fullGLSL = astToGLSL(root, 'z', stateConfig);
     const shaderKey = `${outerChainFn || 'none'}::${stageSigParts.join('>')}::${innerGLSL}`;
+    const vmOuterOp = outerChainFn ? (STAGE_OP_IDS[outerChainFn] || 0) : 0;
+    const vmInnerOp = numInnerStages === 1 && innerStageCounts[0] === 1 && innerStagePows[0] === 1 ? innerStageOps[0] : 0;
+    const vmFamily = classifyTapeVmFamily(vmOuterOp, numInnerStages, innerStageOps, coreGLSL, outerPowExp);
+    const vmProgramKey = vmFamily || shaderKey;
     const isZeta = /\bcds_(zeta|zeta_ac|gamma|loggamma|bessel)\b/.test(fullGLSL);
     const baseWeight = isZeta ? 4 : 1;
     const totalPrimWeight = stages.reduce((acc, st) => acc + (st.fn ? st.count : 0), 0);
@@ -2594,11 +2848,18 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
     return {
         fullGLSL,
         innerGLSL,
+        coreGLSL,
         outerChainFn,
         outerChainCount,
         outerPowExp,
+        numInnerStages,
+        innerStageOps,
         innerStageCounts,
         innerStagePows,
+        vmOuterOp,
+        vmInnerOp,
+        vmFamily,
+        vmProgramKey,
         isDerivative: false,
         shaderKey,
         batchSize,
@@ -2777,7 +3038,9 @@ export function emitCoreFunctionGLSL(fnKey, argGLSL, cSym, runtimeState) {
 function emitAlgebraicChainingDecomposed(runtimeState) {
     const zExprRaw = String(runtimeState?.algebraicChainingZExpr ?? 'z').trim() || 'z';
     let zTransformed = 'z';
+    let compiledZ = null;
     if (zExprRaw !== 'z') {
+        compiledZ = compileMathExpression(zExprRaw, runtimeState);
         const normalizedZ = preprocessNotation(zExprRaw);
         const parsedZ =
             typeof window !== 'undefined' && window.math?.parse
@@ -2786,6 +3049,7 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
         zTransformed = astToGLSL(parsedZ, 'z', runtimeState);
     }
 
+    const innerStageOps = new Array(8).fill(0);
     const innerStageCounts = new Array(8).fill(1);
     const innerStagePows = new Array(8).fill(1);
 
@@ -2797,9 +3061,12 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
         return {
             fullGLSL: zero,
             innerGLSL: zero,
+            coreGLSL: zero,
             outerChainFn: null,
             outerChainCount: 1,
             outerPowExp: 1,
+            numInnerStages: 0,
+            innerStageOps,
             innerStageCounts,
             innerStagePows,
             stageSig: ''
@@ -2808,7 +3075,7 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
 
     const nonZeroTerms = terms.filter(t => Number(t?.coeff?.re ?? 1) !== 0 || Number(t?.coeff?.im ?? 0) !== 0);
 
-    // Law 47, Law 51 & Law 63: Decompose single-term chainable outer primitive, inner stages, and integer power
+    // Law 47, Law 51, Law 63, Law 75 & Law 76: Decompose single-term chainable outer primitive, inner stages, and integer power
     if (nonZeroTerms.length === 1) {
         const singleTerm = nonZeroTerms[0];
         const coeffRe = Number(singleTerm?.coeff?.re ?? 1);
@@ -2826,15 +3093,17 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
                 !f.log &&
                 !f.exp &&
                 (!f.chainedFunc || f.chainedFunc === 'none') &&
-                zExprRaw !== 'z'
+                compiledZ
             ) {
-                const compiledZ = compileMathExpression(zExprRaw, runtimeState);
                 return {
                     fullGLSL: compiledZ.fullGLSL,
                     innerGLSL: compiledZ.innerGLSL,
+                    coreGLSL: compiledZ.coreGLSL,
                     outerChainFn: compiledZ.outerChainFn,
                     outerChainCount: compiledZ.outerChainCount,
                     outerPowExp: compiledZ.outerPowExp,
+                    numInnerStages: compiledZ.numInnerStages,
+                    innerStageOps: compiledZ.innerStageOps,
                     innerStageCounts: compiledZ.innerStageCounts,
                     innerStagePows: compiledZ.innerStagePows,
                     stageSig: compiledZ.shaderKey.split('::')[1] || ''
@@ -2859,12 +3128,72 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
                 } else if (outerPowExp !== 1) {
                     fullGLSL = `cds_pow_int(${fullGLSL}, ${outerPowExp})`;
                 }
+
+                // Populate Universal Tape VM inner stages when zExpr and chainedFunc are standard chainable stages
+                let numInnerStages = 0;
+                let coreGLSL = innerGLSL;
+                if (!compiledZ) {
+                    if (!sameNested && f.chainedFunc && f.chainedFunc !== 'none' && isStandardChainablePrim(f.chainedFunc, runtimeState)) {
+                        const chOp = resolveChainableOp(f.chainedFunc, runtimeState);
+                        if (chOp && STAGE_OP_IDS[chOp]) {
+                            numInnerStages = 1;
+                            innerStageOps[0] = STAGE_OP_IDS[chOp];
+                            innerStageCounts[0] = 1;
+                            innerStagePows[0] = 1;
+                            coreGLSL = 'z';
+                        }
+                    } else if (innerGLSL === 'z') {
+                        coreGLSL = 'z';
+                    }
+                } else if (compiledZ.coreGLSL === 'z') {
+                    const zStages = [];
+                    for (let s = 0; s < compiledZ.numInnerStages; s++) {
+                        zStages.push({
+                            op: compiledZ.innerStageOps[s],
+                            count: compiledZ.innerStageCounts[s],
+                            pow: compiledZ.innerStagePows[s]
+                        });
+                    }
+                    if (compiledZ.outerChainFn || compiledZ.outerPowExp !== 1) {
+                        zStages.push({
+                            op: compiledZ.outerChainFn ? (STAGE_OP_IDS[compiledZ.outerChainFn] || 0) : 0,
+                            count: compiledZ.outerChainCount,
+                            pow: compiledZ.outerPowExp
+                        });
+                    }
+                    let validTape = true;
+                    if (!sameNested && f.chainedFunc && f.chainedFunc !== 'none') {
+                        if (isStandardChainablePrim(f.chainedFunc, runtimeState)) {
+                            const chOp = resolveChainableOp(f.chainedFunc, runtimeState);
+                            if (chOp && STAGE_OP_IDS[chOp]) {
+                                zStages.push({ op: STAGE_OP_IDS[chOp], count: 1, pow: 1 });
+                            } else {
+                                validTape = false;
+                            }
+                        } else {
+                            validTape = false;
+                        }
+                    }
+                    if (validTape && zStages.length <= 8) {
+                        numInnerStages = zStages.length;
+                        for (let s = 0; s < numInnerStages; s++) {
+                            innerStageOps[s] = zStages[s].op;
+                            innerStageCounts[s] = zStages[s].count;
+                            innerStagePows[s] = zStages[s].pow;
+                        }
+                        coreGLSL = 'z';
+                    }
+                }
+
                 return {
                     fullGLSL,
                     innerGLSL,
+                    coreGLSL,
                     outerChainFn,
                     outerChainCount,
                     outerPowExp,
+                    numInnerStages,
+                    innerStageOps,
                     innerStageCounts,
                     innerStagePows,
                     stageSig: ''
@@ -2938,9 +3267,12 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
         return {
             fullGLSL: zero,
             innerGLSL: zero,
+            coreGLSL: zero,
             outerChainFn: null,
             outerChainCount: 1,
             outerPowExp: 1,
+            numInnerStages: 0,
+            innerStageOps,
             innerStageCounts,
             innerStagePows,
             stageSig: ''
@@ -2953,9 +3285,12 @@ function emitAlgebraicChainingDecomposed(runtimeState) {
     return {
         fullGLSL: sum,
         innerGLSL: sum,
+        coreGLSL: sum,
         outerChainFn: null,
         outerChainCount: 1,
         outerPowExp: 1,
+        numInnerStages: 0,
+        innerStageOps,
         innerStageCounts,
         innerStagePows,
         stageSig: ''
@@ -2996,9 +3331,12 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
     const isDerivative = runtimeState?.mapPresentation === 'derivative';
     let fullGLSL;
     let innerGLSL;
+    let coreGLSL = 'z';
     let outerChainFn = null;
     let outerChainCount = 1;
     let outerPowExp = 1;
+    let numInnerStages = 0;
+    let innerStageOps = new Array(8).fill(0);
     let innerStageCounts = new Array(8).fill(1);
     let innerStagePows = new Array(8).fill(1);
     let stageSig = '';
@@ -3006,13 +3344,17 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
     if (runtimeState?.taylorSeriesEnabled) {
         fullGLSL = emitTaylorApproximationGLSL(runtimeState);
         innerGLSL = fullGLSL;
+        coreGLSL = fullGLSL;
     } else if (fnKey === 'algebraic_chaining') {
         const decomposed = emitAlgebraicChainingDecomposed(runtimeState);
         fullGLSL = decomposed.fullGLSL;
         innerGLSL = decomposed.innerGLSL;
+        coreGLSL = decomposed.coreGLSL ?? decomposed.innerGLSL;
         outerChainFn = decomposed.outerChainFn;
         outerChainCount = decomposed.outerChainCount;
         outerPowExp = decomposed.outerPowExp;
+        numInnerStages = decomposed.numInnerStages ?? 0;
+        innerStageOps = decomposed.innerStageOps ?? innerStageOps;
         innerStageCounts = decomposed.innerStageCounts;
         innerStagePows = decomposed.innerStagePows;
         stageSig = decomposed.stageSig;
@@ -3021,36 +3363,54 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
         outerChainCount = 1;
         outerPowExp = 1;
         innerGLSL = 'z';
+        coreGLSL = 'z';
         fullGLSL = `${outerChainFn}(z)`;
     } else if (fnKey === 'power') {
         const p = Number(runtimeState?.fractionalPowerN ?? 1);
         fullGLSL = emitCoreFunctionGLSL('power', 'z', 'c_coord', runtimeState);
         if (Number.isInteger(p) && p !== 0 && p >= -64 && p <= 64) {
             innerGLSL = 'z';
+            coreGLSL = 'z';
             outerPowExp = p;
         } else {
             innerGLSL = fullGLSL;
+            coreGLSL = fullGLSL;
         }
     } else {
         fullGLSL = emitCoreFunctionGLSL(fnKey, 'z', 'c_coord', runtimeState);
         innerGLSL = fullGLSL;
+        coreGLSL = fullGLSL;
     }
 
     const shaderKey = `${isDerivative ? 'deriv::' : ''}${outerChainFn || 'none'}::${stageSig ? `${stageSig}::` : ''}${innerGLSL}`;
+    const vmOuterOp = outerChainFn ? (STAGE_OP_IDS[outerChainFn] || 0) : 0;
+    const innerPrimMatch = /^([a-z0-9_]+)\(z\)$/.exec(innerGLSL || '');
+    const vmInnerOp = innerGLSL === 'z' ? 0 : (innerPrimMatch && STAGE_OP_IDS[innerPrimMatch[1]] ? STAGE_OP_IDS[innerPrimMatch[1]] : -1);
+    const vmFamily = classifyTapeVmFamily(vmOuterOp, numInnerStages, innerStageOps, coreGLSL, outerPowExp);
+    const vmProgramKey = vmFamily ? `${isDerivative ? 'deriv::' : ''}${vmFamily}` : shaderKey;
+
     const isHeavy = /\bcds_(zeta|zeta_ac|gamma|loggamma|bessel)\b/.test(fullGLSL);
     const baseWeight = isHeavy ? 4 : 1;
-    const astWeight = baseWeight * Math.max(1, Math.min(outerChainCount, 32));
+    const innerWeight = innerStageCounts.slice(0, numInnerStages).reduce((a, b) => a + b, 0);
+    const astWeight = baseWeight * Math.max(1, Math.min(outerChainCount + innerWeight, 32));
     // Law 61 & Law 62: Formally verified 120 FPS batch cap from Bend 2 proof engine
     const batchSize = compute120FpsBatchSize(isHeavy ? 1 : 0, astWeight);
 
     return {
         fullGLSL,
         innerGLSL,
+        coreGLSL,
         outerChainFn,
         outerChainCount,
         outerPowExp,
+        numInnerStages,
+        innerStageOps,
         innerStageCounts,
         innerStagePows,
+        vmOuterOp,
+        vmInnerOp: Math.max(0, vmInnerOp),
+        vmFamily,
+        vmProgramKey,
         isDerivative,
         shaderKey,
         batchSize
@@ -3341,6 +3701,7 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
     const nextMode = getBendRecurrenceMode(runtimeState);
     const nextChainEnabled = Boolean(runtimeState.chainingEnabled);
     const nextCount = Math.max(1, Math.floor(Number(runtimeState.chainCount) || 1));
+    const nextFnId = STAGE_OP_IDS[runtimeState.currentFunction] || 0;
 
     workstationState.palette = getPaletteRowIndex(runtimeState.domainPalette);
     workstationState.brightness = (Number(runtimeState.domainBrightness) || 1.0) - 1.0;
@@ -3351,7 +3712,7 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
     workstationState.resScale =
         Number.isFinite(Number(runtimeState.domainResScale)) && Number(runtimeState.domainResScale) > 0
             ? Number(runtimeState.domainResScale)
-            : 1.5;
+            : 2.0;
     workstationState.showModulus =
         runtimeState.domainShowModulus !== undefined
             ? Boolean(runtimeState.domainShowModulus)
@@ -3362,6 +3723,7 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
         workstationState.mode = nextMode;
         workstationState.chainEnabled = nextChainEnabled;
         workstationState.chainCount = nextCount;
+        workstationState.stageFnId = nextFnId;
         return;
     }
 
@@ -3373,17 +3735,23 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
         workstationState.mode = nextMode;
         workstationState.chainEnabled = nextChainEnabled;
         workstationState.chainCount = nextCount;
+        workstationState.stageFnId = nextFnId;
         liveUI.chain_enabled = nextChainEnabled;
         liveUI.chain_count = nextCount;
         syncFromBendUI(w, bendEngine.live_ui_set_mode(liveUI, nextMode));
     } else if (nextChainEnabled !== workstationState.chainEnabled) {
         workstationState.chainEnabled = nextChainEnabled;
         workstationState.chainCount = nextCount;
+        workstationState.stageFnId = nextFnId;
         liveUI.chain_count = nextCount;
         syncFromBendUI(w, bendEngine.live_ui_toggle_chain(liveUI));
     } else if (nextCount !== workstationState.chainCount) {
         workstationState.chainCount = nextCount;
+        workstationState.stageFnId = nextFnId;
         syncFromBendUI(w, bendEngine.live_ui_set_depth(liveUI, nextCount));
+    } else if (nextFnId !== workstationState.stageFnId) {
+        workstationState.stageFnId = nextFnId;
+        syncFromBendUI(w, bendEngine.live_ui_switch_stage_fn(liveUI, nextFnId));
     }
 }
 
@@ -3706,6 +4074,10 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
         u_recurrenceMode: Number(bendEngine.live_ui_is_recurrence(workstationState.mode, workstationState.chainEnabled)),
         u_outerChainCount: w.compiled?.outerChainCount ?? 1,
         u_outerPowExp: w.compiled?.outerPowExp ?? 1,
+        u_vmOuterOp: w.compiled?.vmOuterOp ?? 0,
+        u_vmInnerOp: w.compiled?.vmInnerOp ?? 0,
+        u_numInnerStages: w.compiled?.numInnerStages ?? 0,
+        u_innerStageOps: w.compiled?.innerStageOps ?? [0, 0, 0, 0, 0, 0, 0, 0],
         u_innerStageCounts: w.compiled?.innerStageCounts ?? [1, 1, 1, 1, 1, 1, 1, 1],
         u_innerStagePows: w.compiled?.innerStagePows ?? [1, 1, 1, 1, 1, 1, 1, 1],
         u_useChainSeed: useChainSeed,
@@ -3733,7 +4105,9 @@ function buildComputeStateSignature(compiled, runtimeState) {
     const powN = Number(runtimeState.fractionalPowerN ?? 1);
     const branch = Number(runtimeState.branchCutAngle ?? Math.PI);
     const mob = `${runtimeState.mobiusA?.re},${runtimeState.mobiusA?.im},${runtimeState.mobiusB?.re},${runtimeState.mobiusB?.im},${runtimeState.mobiusC?.re},${runtimeState.mobiusC?.im},${runtimeState.mobiusD?.re},${runtimeState.mobiusD?.im}`;
-    return `${compiled.shaderKey}|oc:${compiled.outerChainCount}|op:${compiled.outerPowExp}|m:${mode}|ce:${chainEnabled ? 1 : 0}|cc:${chainCount}|sm:${seedMode}|sr:${seedRe}|si:${seedIm}|eb:${expRe},${expIm}|lb:${logRe},${logIm}|bo:${besRe},${besIm}|pn:${powN}|br:${branch}|mb:${mob}`;
+    const nSt = compiled.numInnerStages || 0;
+    const stSig = nSt > 0 ? `${(compiled.innerStageOps || []).slice(0, nSt).join(',')}:${(compiled.innerStageCounts || []).slice(0, nSt).join(',')}:${(compiled.innerStagePows || []).slice(0, nSt).join(',')}` : '';
+    return `${compiled.shaderKey}|oc:${compiled.outerChainCount}|op:${compiled.outerPowExp}|is:${nSt}:${stSig}|m:${mode}|ce:${chainEnabled ? 1 : 0}|cc:${chainCount}|sm:${seedMode}|sr:${seedRe}|si:${seedIm}|eb:${expRe},${expIm}|lb:${logRe},${logIm}|bo:${besRe},${besIm}|pn:${powN}|br:${branch}|mb:${mob}`;
 }
 
 function buildCameraSignature(planeParams) {
@@ -3884,22 +4258,23 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     const cssH = Math.max(1, Math.floor(pP?.height || w.canvas.clientHeight || 0));
     if (cssW === 0 || cssH === 0) return false;
 
-    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
-    const dispW = Math.max(1, Math.floor(cssW * dpr));
-    const dispH = Math.max(1, Math.floor(cssH * dpr));
+    const dispW = cssW;
+    const dispH = cssH;
 
     if (!w.computeProg || !w.compiled || expressionDirty) {
         const compiled = compileStateToUnifiedExpression(state);
         workstationState.expr = compiled.fullGLSL;
-        if (!w.computeProg || w.compiled?.shaderKey !== compiled.shaderKey) {
-            const cached = w.shaderCache.get(compiled.shaderKey);
+        const progKey = compiled.vmProgramKey || compiled.shaderKey;
+        const prevProgKey = w.compiled?.vmProgramKey || w.compiled?.shaderKey;
+        if (!w.computeProg || prevProgKey !== progKey) {
+            const cached = w.shaderCache.get(progKey);
             if (cached) {
                 w.computeProg = cached.prog;
                 w.compiled = compiled;
             } else {
                 const fsSrc = buildComputeShader(compiled);
                 const newProg = createProgramInfo(gl, [VS_QUAD, fsSrc]);
-                w.shaderCache.set(compiled.shaderKey, { prog: newProg, compiled });
+                w.shaderCache.set(progKey, { prog: newProg, compiled });
                 w.computeProg = newProg;
                 w.compiled = compiled;
             }
@@ -3915,7 +4290,8 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.lastComputeSignature = '';
     }
 
-    const maxTex = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2560, 2560);
+    // Law 70: High-Definition 8192 FBO Texture Cap for true 2x Ultra & 3x Extreme SSAA
+    const maxTex = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 8192, 8192);
     const fboScaleCap = Math.min(workstationState.resScale, maxTex / Math.max(1, dispW, dispH));
     const fboW = Math.max(1, Math.floor(dispW * fboScaleCap));
     const fboH = Math.max(1, Math.floor(dispH * fboScaleCap));
@@ -3952,11 +4328,9 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     let didGlWork = false;
 
     if (isBusyCompute && w.computeProg && w.compiled) {
-        // Law 44, Law 54, Law 61 & Law 62: adaptive non-blocking progressive batch (1 batch per frame, immediate presentation)
+        // Law 44, Law 54, Law 61 & Law 62: adaptive non-blocking progressive batch (1 full interactive batch per frame, zero partial-depth pumping)
         const baseBatch = w.compiled.batchSize;
-        const batchCap = w.needSeedPass
-            ? Math.max(1, Math.min(8, Math.ceil(baseBatch * 0.5 * w.adaptiveBatchScale)))
-            : Math.max(1, Math.round(baseBatch * w.adaptiveBatchScale));
+        const batchCap = Math.max(1, Math.round(baseBatch * w.adaptiveBatchScale));
         const passIdx = w.needSeedPass ? 0 : 1;
         const chunk = Math.min(w.remainingSteps, batchCap);
         runWorkstationComputePass(
