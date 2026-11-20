@@ -1,10 +1,4 @@
-@import './foundation.css';
-@import './workspace.css';
+@import './base.css';
 @import './controls.css';
-@import './components.css';
-@import './themes.css';
-@import './vertical-layout.css';
-@import './plotting.css';
-@import './context-menu.css';
-@import './canvas-overlays.css';
-@import './control-sections.css';
+@import './dynamic-studio.css';
+@import './workspace.css';

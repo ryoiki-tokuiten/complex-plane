@@ -1,5 +1,5 @@
 /** @jsxImportSource preact */
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 import { getManifold } from '../../rendering/manifold-registry.js';
 import {
     setManifoldTransformationProgress,

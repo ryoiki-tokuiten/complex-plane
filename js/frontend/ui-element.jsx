@@ -2,7 +2,7 @@
 import { h } from 'preact';
 import { computed, signal } from '@preact/signals';
 import { context } from '../store/state.js';
-import { controlKeyFromId } from './control-key.js';
+import { controlKeyFromId } from './ui-state.js';
 import { buildViewModel } from './view-model.js';
 import { PolynomialCoefficients } from './components/polynomial-coefficients.jsx';
 import { ComplexParameterEditor } from './components/complex-parameter-editor.jsx';
@@ -22,7 +22,7 @@ import { PanelEdgeControls } from './components/panel-edge-controls.jsx';
 import { getPanelProps } from '../ui/panel-layout-manager.js';
 import { ManifoldTransformationControls } from './components/manifold-transformation-controls.jsx';
 import { NavigationKeyHints } from './components/navigation-key-hints.jsx';
-import { VideoPlaybackButton, VideoPlaybackStatus } from './components/video-playback-status.jsx';
+import { VideoPlaybackButton, VideoPlaybackStatus } from './components/ui-controls.jsx';
 
 const SLOTS = {
     polynomial_coeffs_container: PolynomialCoefficients,

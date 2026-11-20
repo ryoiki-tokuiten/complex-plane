@@ -2,14 +2,11 @@ export {
     EXPRESSION_LIMITS,
     ExpressionSyntaxError,
     collectExpressionDependencies,
-    parseExpression
+    parseExpression,
+    validateExpression
 } from './parser.js';
 
-export {
-    ExpressionEvaluationError,
-    asComplex,
-    compileExpression
-} from './evaluator.js';
+export { asComplex } from '../../utils/numeric-contracts.js';
 
 export {
     createAggregateMathML,

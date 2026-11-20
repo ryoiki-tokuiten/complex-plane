@@ -124,7 +124,6 @@ const rawState = {
 
     isZFullScreen: false,
     isWFullScreen: false,
-    fullscreenWIndex: 0,
     topControlsCollapsed: false,
     controlCategory: 'complex_functions',
     domainPaletteGuideVisible: false,
@@ -173,7 +172,6 @@ const rawState = {
     taylorSeriesOrder: 3,
     taylorSeriesCenter: { re: 0, im: 0 },
     taylorSeriesConvergenceRadius: Infinity,
-    taylorSeriesCustomCenterEnabled: false,
     taylorSeriesCustomCenter: { re: 0, im: 0 },
     taylorSeriesCanvasClickCenterEnabled: false,
     canvasClickPickerTarget: null,
@@ -375,21 +373,21 @@ subscribeState(() => {
     }
 }, 'currentFunction');
 
+export function initializePolynomialCoeffs(n, preserveExisting = false) {
+    const previous = preserveExisting ? state.polynomialCoeffs : [];
+    state.polynomialCoeffs = Array.from({ length: n + 1 }, (_, index) =>
+        previous[index] ?? { re: Number(n <= 1 ? index === n : index === 0 || index === n), im: 0 }
+    );
+}
+
 export const context = {
     zCanvas: null,
     wCanvas: null,
     zCtx: null,
     wCtx: null,
     zDomainColorCanvas: null,
-
-    wCanvasList: [],
-    wCtxList: [],
-    wPlaneParamsList: [],
-    wPlaneThreeContainersList: [],
-    wPlanarTransformedLayerCacheList: [],
     redrawRequest: null,
     redrawQueued: false,
     domainColoringDirty: true,
-
     controls: {}
 };

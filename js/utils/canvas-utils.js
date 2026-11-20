@@ -1,14 +1,11 @@
-// js/utils/canvas-utils.js
+import { requireVisibleViewport } from './numeric-contracts.js';
 
-import { requireVisibleViewport } from './viewport.js';
-
-export function mapToCanvasCoords(wX,wY,p){return{x:p.origin.x+wX*p.scale.x,y:p.origin.y-wY*p.scale.y};}
-export function mapCanvasToWorldCoords(cX,cY,p){
-    if (!Number.isFinite(p?.scale?.x) || !Number.isFinite(p?.scale?.y) ||
-        p.scale.x === 0 || p.scale.y === 0) {
+export function mapToCanvasCoords(wX, wY, p) { return { x: p.origin.x + wX * p.scale.x, y: p.origin.y - wY * p.scale.y }; }
+export function mapCanvasToWorldCoords(cX, cY, p) {
+    if (!Number.isFinite(p?.scale?.x) || !Number.isFinite(p?.scale?.y) || p.scale.x === 0 || p.scale.y === 0) {
         throw new Error('Canvas projection requires finite non-zero plane scales.');
     }
-    return{x:(cX-p.origin.x)/p.scale.x,y:(p.origin.y-cY)/p.scale.y};
+    return { x: (cX - p.origin.x) / p.scale.x, y: (p.origin.y - cY) / p.scale.y };
 }
 export function updatePlaneViewportRanges(planeParams) {
     if (planeParams.preciseViewport) return;

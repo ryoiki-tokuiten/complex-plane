@@ -1,7 +1,6 @@
-import { state, context } from './store/state.js';
+import { state, context, initializePolynomialCoeffs } from './store/state.js';
 import { runtime } from './store/runtime.js';
 import { setupCanvasReferences, setupVisualParameters } from './utils/dom-utils.js';
-import { initializePolynomialCoeffs } from './store/polynomial-state.js';
 import { createFrontendActions } from './frontend/actions.js';
 import { initializeDynamicPlottingEngine } from './analysis/dynamic-plotting.js';
 import { renderApplicationFrame } from './rendering/application-renderer.js';

@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { state, mutateState } from '../../store/state.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 import { TAYLOR_CENTER_PRESETS } from '../../constants/numerical.js';
 import { requestDomainRedraw, requestUiRedraw } from '../../rendering/redraw-scheduler.js';
 import { formatTaylorNumericValue } from '../../utils/dom-utils.js';

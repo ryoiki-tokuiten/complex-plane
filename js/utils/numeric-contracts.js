@@ -26,3 +26,25 @@ export function isFiniteComplex(value) {
            typeof value?.im === 'number' && Number.isFinite(value.im);
 }
 
+export function asComplex(value) {
+    if (value && typeof value === 'object' && typeof value.re === 'number' && typeof value.im === 'number') return value;
+    if (typeof value === 'number') return { re: value, im: 0 };
+    if (typeof value === 'boolean') return { re: value ? 1 : 0, im: 0 };
+    return { re: NaN, im: NaN };
+}
+
+export function requireFiniteRange(range, label) {
+    if (!Array.isArray(range) || range.length < 2 ||
+        !Number.isFinite(range[0]) || !Number.isFinite(range[1]) ||
+        !(range[1] > range[0])) {
+        throw new Error(`${label} requires a finite increasing range.`);
+    }
+    return range;
+}
+
+export function requireVisibleViewport(planeParams, label = 'Plane viewport') {
+    if (!planeParams || typeof planeParams !== 'object') throw new Error(`${label} is missing.`);
+    requireFiniteRange(planeParams.currentVisXRange, `${label} x-axis`);
+    requireFiniteRange(planeParams.currentVisYRange, `${label} y-axis`);
+    return planeParams;
+}

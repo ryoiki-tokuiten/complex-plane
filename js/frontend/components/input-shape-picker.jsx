@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useState } from 'preact/hooks';
 import { CUSTOM_GRID_INPUT_SHAPE_SET } from '../../constants/grid-shapes.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 import { selectInputShape } from '../actions.js';
 
 const PRIMARY_SHAPES = [

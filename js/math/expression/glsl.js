@@ -1,55 +1,39 @@
 import { generateDiscreteSource } from '../../analysis/discrete-sources.js';
-import {
-    generateSequenceBindingSeries,
-    synchronizeSequenceBindings
-} from '../../analysis/sequence-bindings.js';
+import { generateSequenceBindingSeries, synchronizeSequenceBindings } from '../../analysis/sequence-bindings.js';
 import { parseExpression, FUNCTION_ARITY } from './parser.js';
 import { requireFiniteComplex, requireFiniteNumber, requireInteger } from '../../utils/numeric-contracts.js';
 
-const MAX_SHADER_CACHE_ENTRIES = 12;
-const MAX_EXPRESSION_CACHE_ENTRIES = 64;
-const MAX_CSE_EXPRESSION_CACHE_ENTRIES = 128;
 const CSE_MIN_COST = 20;
 const aggregateShaderCache = new Map();
 const expressionCache = new Map();
 const cseExpressionCache = new Map();
-const ZERO_VEC = 'vec2(0.0)';
-const ONE_VEC = 'vec2(1.0, 0.0)';
-const I_VEC = 'vec2(0.0, 1.0)';
-const PI_VEC = 'vec2(PI, 0.0)';
-const E_VEC = 'vec2(2.718281828459045, 0.0)';
-const TRUE_VEC = 'vec2(1.0, 0.0)';
-const FALSE_VEC = ZERO_VEC;
 const TEXT_HASH_CACHE = new Map();
 
-function isBooleanBinaryOperator(op) {
-    return op === '&&' || op === '||' || op === '==' || op === '!=' ||
-        op === '<' || op === '<=' || op === '>' || op === '>=';
-}
+const CONST_VECS = Object.freeze({
+    i: 'vec2(0.0, 1.0)', pi: 'vec2(PI, 0.0)', e: 'vec2(2.718281828459045, 0.0)',
+    true: 'vec2(1.0, 0.0)', false: 'vec2(0.0)'
+});
+const BOOL_OPS = new Set(['&&', '||', '==', '!=', '<', '<=', '>', '>=']);
 
-function cacheMapResult(cache, limit, key, result) {
-    cache.set(key, result);
+function lruSet(cache, limit, key, value) {
+    cache.set(key, value);
     if (cache.size > limit) cache.delete(cache.keys().next().value);
-    return result;
-}
-
-function cacheShaderResult(key, result) {
-    return cacheMapResult(aggregateShaderCache, MAX_SHADER_CACHE_ENTRIES, key, result);
+    return value;
 }
 
 function glslFloat(value) {
-    const numeric = requireFiniteNumber(value, 'GLSL numeric literal');
-    if (Object.is(numeric, -0)) return '0.0';
-    const rendered = Number(numeric.toPrecision(12)).toString();
-    return rendered.includes('.') || /e/i.test(rendered) ? rendered : `${rendered}.0`;
+    const n = requireFiniteNumber(value, 'GLSL numeric literal');
+    if (Object.is(n, -0)) return '0.0';
+    const s = Number(n.toPrecision(12)).toString();
+    return s.includes('.') || /e/i.test(s) ? s : `${s}.0`;
 }
 
-function vec2(value) {
-    const point = requireFiniteComplex(value, 'GLSL complex literal');
-    return `vec2(${glslFloat(point.re)}, ${glslFloat(point.im)})`;
-}
+const vec2 = value => {
+    const p = requireFiniteComplex(value, 'GLSL complex literal');
+    return `vec2(${glslFloat(p.re)}, ${glslFloat(p.im)})`;
+};
 
-function assertExpressionNode(node) {
+function assertNode(node) {
     if (!node || typeof node !== 'object' || typeof node.type !== 'string') {
         throw new Error('Invalid expression AST node received by the GPU expression compiler');
     }
@@ -59,181 +43,91 @@ function assertGPUArity(node) {
     const args = Array.isArray(node.args) ? node.args : [];
     const range = FUNCTION_ARITY[node.name];
     if (!range) throw new Error(`Unsupported GPU function "${node.name}"`);
-    const [minimum, maximum] = range;
-    if (args.length < minimum || args.length > maximum) {
-        const expected = minimum === maximum
-            ? String(minimum)
-            : `${minimum} to ${maximum === Infinity ? 'many' : maximum}`;
-        throw new Error(
-            `Function "${node.name}" expects ${expected} argument(s), received ${args.length}`
-        );
+    if (args.length < range[0] || args.length > range[1]) {
+        const exp = range[0] === range[1] ? `${range[0]}` : `${range[0]} to ${range[1] === Infinity ? 'many' : range[1]}`;
+        throw new Error(`Function "${node.name}" expects ${exp} argument(s), received ${args.length}`);
     }
 }
 
 function dynamicEnabled(appState) {
-    const config = appState?.dynamicPlotting;
-    if (!config?.enabled) return false;
-    if (config.mode === 'map') return false;
-    if (config.mode !== 'aggregate' ||
-        (config.reduction?.kind !== 'sum' && config.reduction?.kind !== 'product')) {
+    const cfg = appState?.dynamicPlotting;
+    if (!cfg?.enabled || cfg.mode === 'map') return false;
+    if (cfg.mode !== 'aggregate' || (cfg.reduction?.kind !== 'sum' && cfg.reduction?.kind !== 'product')) {
         throw new Error('GPU dynamic plotting requires a valid aggregate reduction.');
     }
     return true;
 }
 
-function variableExpression(node, context) {
-    const name = node.name;
-    if (name === 'd' || name === 'z' || name === 's') return name;
-    if (name === 'j') return 'vec2(float(idx), 0.0)';
-    if (name === 'i') return I_VEC;
-    if (name === 'pi') return PI_VEC;
-    if (name === 'e') return E_VEC;
-    if (name === 'true') return TRUE_VEC;
-    if (name === 'false') return FALSE_VEC;
-    if (context.variables?.[name]) return context.variables[name];
-    throw new Error(`Variable "${name}" is not supported by the GPU expression compiler`);
-}
-
-function literalSignature(value) {
-    return `${glslFloat(value?.re)},${glslFloat(value?.im)}`;
+function variableExpr(node, ctx) {
+    const n = node.name;
+    if (n === 'd' || n === 'z' || n === 's') return n;
+    if (n === 'j') return 'vec2(float(idx), 0.0)';
+    if (CONST_VECS[n]) return CONST_VECS[n];
+    if (ctx.variables?.[n]) return ctx.variables[n];
+    throw new Error(`Variable "${n}" is not supported by the GPU expression compiler`);
 }
 
 function hashText(text) {
-    const source = String(text);
-    const cached = TEXT_HASH_CACHE.get(source);
+    const s = String(text);
+    const cached = TEXT_HASH_CACHE.get(s);
     if (cached !== undefined) return cached;
-    let hash = 2166136261;
-    for (let index = 0; index < source.length; index++) {
-        hash = Math.imul(hash ^ source.charCodeAt(index), 16777619) >>> 0;
-    }
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
     if (TEXT_HASH_CACHE.size > 512) TEXT_HASH_CACHE.clear();
-    TEXT_HASH_CACHE.set(source, hash);
-    return hash;
+    TEXT_HASH_CACHE.set(s, h);
+    return h;
 }
+const hMix = (h, p) => Math.imul(h ^ (p >>> 0), 16777619) >>> 0;
+const hTag = t => Math.imul(2166136261 ^ t, 16777619) >>> 0;
 
-function hashMix(hash, part) {
-    return Math.imul(hash ^ (part >>> 0), 16777619) >>> 0;
-}
-
-function hashStart(tag) {
-    return Math.imul(2166136261 ^ tag, 16777619) >>> 0;
-}
-
-function sheetSalt(context, enabled) {
-    return enabled && context.sheet ? 0x9e3779b9 : 0;
-}
-
-function pushAnalysisChildren(stack, node) {
-    switch (node.type) {
-        case 'group':
-            if (node.expression) stack.push([node.expression, 0]);
-            break;
-        case 'unary':
-        case 'postfix':
-            if (node.argument) stack.push([node.argument, 0]);
-            break;
-        case 'binary':
-            if (node.right) stack.push([node.right, 0]);
-            if (node.left) stack.push([node.left, 0]);
-            break;
-        case 'conditional':
-            if (node.alternate) stack.push([node.alternate, 0]);
-            if (node.consequent) stack.push([node.consequent, 0]);
-            if (node.test) stack.push([node.test, 0]);
-            break;
-        case 'call': {
-            const args = node.args || [];
-            for (let index = args.length - 1; index >= 0; index--) stack.push([args[index], 0]);
-            break;
-        }
-        default:
-            break;
-    }
-}
-
-function analyzeExpressionTree(root, context) {
-    assertExpressionNode(root);
+function analyzeTree(root, ctx) {
     const meta = new WeakMap();
     const counts = new Map();
-    const representatives = new Map();
-    const stack = [[root, 0]];
-
-    while (stack.length) {
-        const frame = stack.pop();
-        const node = frame[0];
-        assertExpressionNode(node);
-        if (frame[1] === 0) {
-            frame[1] = 1;
-            stack.push(frame);
-            pushAnalysisChildren(stack, node);
-            continue;
-        }
-
-        let hash;
-        let cost = 1;
+    const salt = ok => (ok && ctx.sheet ? 0x9e3779b9 : 0);
+    const visit = node => {
+        assertNode(node);
+        let hash, cost = 1;
         switch (node.type) {
             case 'literal':
-                hash = hashMix(hashStart(1), hashText(literalSignature(node.value)));
+                hash = hMix(hTag(1), hashText(`${glslFloat(node.value?.re)},${glslFloat(node.value?.im)}`));
                 break;
-            case 'variable': {
-                hash = hashStart(2);
-                hash = hashMix(hash, hashText(node.name));
-                hash = hashMix(hash, hashText(variableExpression(node, context)));
+            case 'variable':
+                hash = hMix(hMix(hTag(2), hashText(node.name)), hashText(variableExpr(node, ctx)));
                 break;
-            }
             case 'group': {
-                const child = meta.get(node.expression);
-                hash = hashMix(hashStart(3), child.hash);
-                cost = child.cost + 1;
+                const c = visit(node.expression);
+                hash = hMix(hTag(3), c.hash); cost = c.cost + 1;
                 break;
             }
             case 'unary': {
-                const child = meta.get(node.argument);
-                hash = hashStart(4);
-                hash = hashMix(hash, hashText(node.op));
-                hash = hashMix(hash, child.hash);
-                cost = child.cost + 2;
+                const c = visit(node.argument);
+                hash = hMix(hMix(hTag(4), hashText(node.op)), c.hash); cost = c.cost + 2;
                 break;
             }
             case 'postfix': {
-                const child = meta.get(node.argument);
-                hash = hashStart(5);
-                hash = hashMix(hash, hashText(node.op || '!'));
-                hash = hashMix(hash, child.hash);
-                cost = child.cost + 6;
+                const c = visit(node.argument);
+                hash = hMix(hMix(hTag(5), hashText(node.op || '!')), c.hash); cost = c.cost + 6;
                 break;
             }
             case 'binary': {
-                const left = meta.get(node.left);
-                const right = meta.get(node.right);
-                hash = hashStart(6);
-                hash = hashMix(hash, hashText(node.op));
-                hash = hashMix(hash, sheetSalt(context, node.op === '^'));
-                hash = hashMix(hash, left.hash);
-                hash = hashMix(hash, right.hash);
-                cost = left.cost + right.cost + (node.op === '^' ? 14 : isBooleanBinaryOperator(node.op) ? 5 : 3);
+                const l = visit(node.left), r = visit(node.right);
+                hash = hMix(hMix(hMix(hMix(hTag(6), hashText(node.op)), salt(node.op === '^')), l.hash), r.hash);
+                cost = l.cost + r.cost + (node.op === '^' ? 14 : BOOL_OPS.has(node.op) ? 5 : 3);
                 break;
             }
             case 'conditional': {
-                const test = meta.get(node.test);
-                const consequent = meta.get(node.consequent);
-                const alternate = meta.get(node.alternate);
-                hash = hashStart(7);
-                hash = hashMix(hash, test.hash);
-                hash = hashMix(hash, consequent.hash);
-                hash = hashMix(hash, alternate.hash);
-                cost = test.cost + consequent.cost + alternate.cost + 5;
+                const t = visit(node.test), c = visit(node.consequent), a = visit(node.alternate);
+                hash = hMix(hMix(hMix(hTag(7), t.hash), c.hash), a.hash);
+                cost = t.cost + c.cost + a.cost + 5;
                 break;
             }
             case 'call': {
                 const args = node.args || [];
-                hash = hashStart(8);
-                hash = hashMix(hash, hashText(node.name));
-                hash = hashMix(hash, sheetSalt(context, node.name === 'ln' || node.name === 'log' || node.name === 'sqrt' || node.name === 'pow'));
-                for (let index = 0; index < args.length; index++) {
-                    const child = meta.get(args[index]);
-                    cost += child.cost;
-                    hash = hashMix(hash, child.hash);
+                hash = hMix(hMix(hTag(8), hashText(node.name)), salt(/^(ln|log|sqrt|pow)$/.test(node.name)));
+                for (const arg of args) {
+                    const c = visit(arg);
+                    cost += c.cost;
+                    hash = hMix(hash, c.hash);
                 }
                 cost += node.name === 'pow' ? 14 : 8;
                 break;
@@ -241,232 +135,150 @@ function analyzeExpressionTree(root, context) {
             default:
                 throw new Error(`Expression node "${node.type}" is not supported by the GPU expression compiler`);
         }
-
-        meta.set(node, { hash, cost });
+        const entry = { hash, cost };
+        meta.set(node, entry);
         counts.set(hash, (counts.get(hash) || 0) + 1);
-        if (!representatives.has(hash)) representatives.set(hash, node);
-    }
-
-    return { meta, counts, representatives };
+        return entry;
+    };
+    visit(root);
+    return { meta, counts };
 }
 
-function shouldMaterialize(node, hash, analysis) {
-    if (node.type === 'literal' || node.type === 'variable' || node.type === 'group') return false;
-    const item = analysis.meta.get(node);
-    return item.cost >= CSE_MIN_COST && (analysis.counts.get(hash) || 0) > 1;
-}
-
-
-function realIntegerLiteral(node) {
+function realIntLiteral(node) {
     if (node?.type !== 'literal') return null;
-    const re = Number(node.value?.re);
-    const im = Number(node.value?.im);
-    if (!Number.isFinite(re) || !Number.isFinite(im) || Math.abs(im) > 1.0e-12) return null;
-    const rounded = Math.round(re);
-    return Math.abs(re - rounded) < 1.0e-12 ? rounded : null;
+    const re = Number(node.value?.re), im = Number(node.value?.im);
+    if (!Number.isFinite(re) || !Number.isFinite(im) || Math.abs(im) > 1e-12) return null;
+    const r = Math.round(re);
+    return Math.abs(re - r) < 1e-12 ? r : null;
 }
 
-function compilePowExpression(left, right, rightNode, context) {
-    const integerExponent = realIntegerLiteral(rightNode);
-    if (integerExponent === 1) return left;
-    if (integerExponent === 2 && left.length <= 48) return `complexMul(${left}, ${left})`;
-    if (integerExponent === 3 && left.length <= 36) return `complexMul(complexMul(${left}, ${left}), ${left})`;
-    return context.sheet
-        ? `dynamicComplexPowOnSheet(${left}, ${right}, branchIndex, branchCutWidth)`
-        : `dynamicComplexPow(${left}, ${right})`;
+function compilePow(left, right, rightNode, ctx) {
+    const exp = realIntLiteral(rightNode);
+    if (exp === 1) return left;
+    if (exp === 2 && left.length <= 48) return `complexMul(${left}, ${left})`;
+    if (exp === 3 && left.length <= 36) return `complexMul(complexMul(${left}, ${left}), ${left})`;
+    return ctx.sheet ? `dynamicComplexPowOnSheet(${left}, ${right}, branchIndex, branchCutWidth)` : `dynamicComplexPow(${left}, ${right})`;
 }
 
-function foldReal(args, operation) {
-    if (!args.length) return '0.0';
-    let result = `dynamicReal(${args[0]})`;
-    for (let index = 1; index < args.length; index++) {
-        result = `${operation}(${result}, dynamicReal(${args[index]}))`;
-    }
-    return result;
+const UNARY_CALLS = Object.freeze({
+    sin: x => `complexSin(${x})`, cos: x => `complexCos(${x})`,
+    tan: x => `complexDiv(complexSin(${x}), complexCos(${x}))`,
+    sec: x => `complexDiv(vec2(1.0, 0.0), complexCos(${x}))`,
+    exp: x => `complexExpWithBase(${x})`, asin: x => `complexArcsin(${x})`,
+    atan: x => `complexArctan(${x})`, gamma: x => `complexGamma(${x})`,
+    loggamma: x => `complexLogGamma(${x})`, sinh: x => `complexSinh(${x})`,
+    tanh: x => `complexTanh(${x})`, abs: x => `vec2(length(${x}), 0.0)`,
+    arg: x => `vec2(atan((${x}).y, (${x}).x), 0.0)`, re: x => `vec2((${x}).x, 0.0)`,
+    im: x => `vec2((${x}).y, 0.0)`, conj: x => `vec2((${x}).x, -(${x}).y)`,
+    floor: x => `vec2(floor(dynamicReal(${x})), 0.0)`, ceil: x => `vec2(ceil(dynamicReal(${x})), 0.0)`,
+    round: x => `vec2(floor(dynamicReal(${x}) + 0.5), 0.0)`, trunc: x => `vec2(dynamicTrunc(dynamicReal(${x})), 0.0)`,
+    sign: x => `vec2(sign(dynamicReal(${x})), 0.0)`, factorial: x => `vec2(dynamicFactorial(dynamicReal(${x})), 0.0)`
+});
+
+function evalBasicCall(fnId, arg, ctx) {
+    return ctx.sheet
+        ? `dynamicEvaluateBasicOnSheet(${glslFloat(fnId)}, ${arg}, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower)`
+        : `dynamicEvaluateBasic(${glslFloat(fnId)}, ${arg}, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower)`;
 }
 
-function compileCallExpression(node, args, context) {
+function compileCall(node, args, ctx) {
     assertGPUArity(node);
-    const first = args[0] || ZERO_VEC;
-
+    const a0 = args[0] || 'vec2(0.0)';
+    if (UNARY_CALLS[node.name]) return UNARY_CALLS[node.name](a0);
     switch (node.name) {
-        case 'sin': return `complexSin(${first})`;
-        case 'cos': return `complexCos(${first})`;
-        case 'tan': return `complexDiv(complexSin(${first}), complexCos(${first}))`;
-        case 'sec': return `complexDiv(${ONE_VEC}, complexCos(${first}))`;
-        case 'exp': return `complexExpWithBase(${first})`;
-        case 'asin': return `complexArcsin(${first})`;
-        case 'atan': return `complexArctan(${first})`;
-        case 'gamma': return `complexGamma(${first})`;
-        case 'loggamma': return `complexLogGamma(${first})`;
-        case 'bessel': return args.length === 1
-            ? `complexBesselJ(${first}, u_besselOrder)`
-            : `complexBesselJ(${args[1]}, ${first})`;
-        case 'ln':
-        case 'log':
-            return context.sheet
-                ? `dynamicLnOnSheet(${first}, branchIndex, branchCutWidth)`
-                : `complexLogWithBase(${first})`;
-        case 'sinh': return `complexSinh(${first})`;
-        case 'tanh': return `complexTanh(${first})`;
+        case 'bessel': return args.length === 1 ? `complexBesselJ(${a0}, u_besselOrder)` : `complexBesselJ(${args[1]}, ${a0})`;
+        case 'ln': case 'log':
+            return ctx.sheet ? `dynamicLnOnSheet(${a0}, branchIndex, branchCutWidth)` : `complexLogWithBase(${a0})`;
         case 'sqrt':
-            return context.sheet
-                ? `dynamicComplexPowOnSheet(${first}, vec2(0.5, 0.0), branchIndex, branchCutWidth)`
-                : `dynamicComplexPow(${first}, vec2(0.5, 0.0))`;
-        case 'abs': return `vec2(length(${first}), 0.0)`;
-        case 'arg': return `vec2(atan((${first}).y, (${first}).x), 0.0)`;
-        case 're': return `vec2((${first}).x, 0.0)`;
-        case 'im': return `vec2((${first}).y, 0.0)`;
-        case 'conj': return `vec2((${first}).x, -(${first}).y)`;
-        case 'complex': return `vec2(dynamicReal(${args[0]}), dynamicReal(${args[1] || ZERO_VEC}))`;
-        case 'floor': return `vec2(floor(dynamicReal(${first})), 0.0)`;
-        case 'ceil': return `vec2(ceil(dynamicReal(${first})), 0.0)`;
-        case 'round': return `vec2(floor(dynamicReal(${first}) + 0.5), 0.0)`;
-        case 'trunc': return `vec2(dynamicTrunc(dynamicReal(${first})), 0.0)`;
-        case 'sign': return `vec2(sign(dynamicReal(${first})), 0.0)`;
-        case 'min': return `vec2(${foldReal(args, 'min')}, 0.0)`;
-        case 'max': return `vec2(${foldReal(args, 'max')}, 0.0)`;
+            return ctx.sheet ? `dynamicComplexPowOnSheet(${a0}, vec2(0.5, 0.0), branchIndex, branchCutWidth)` : `dynamicComplexPow(${a0}, vec2(0.5, 0.0))`;
+        case 'complex': return `vec2(dynamicReal(${a0}), dynamicReal(${args[1] || 'vec2(0.0)'}))`;
+        case 'min': case 'max':
+            return `vec2(${args.reduce((acc, x, i) => i ? `${node.name}(${acc}, dynamicReal(${x}))` : `dynamicReal(${x})`, '0.0')}, 0.0)`;
         case 'mod': {
-            const left = `dynamicReal(${args[0]})`;
-            const right = `dynamicReal(${args[1]})`;
-            return `vec2(${left} - ${right} * dynamicTrunc(${left} / ${right}), 0.0)`;
+            const l = `dynamicReal(${a0})`, r = `dynamicReal(${args[1]})`;
+            return `vec2(${l} - ${r} * dynamicTrunc(${l} / ${r}), 0.0)`;
         }
-        case 'gcd': return `vec2(dynamicGcd(dynamicReal(${args[0]}), dynamicReal(${args[1]})), 0.0)`;
-        case 'factorial': return `vec2(dynamicFactorial(dynamicReal(${first})), 0.0)`;
-        case 'isPrime':
-            throw new Error('isPrime() is evaluated by the exact CPU backend');
-        case 'pow':
-            return compilePowExpression(args[0], args[1], node.args?.[1], context);
-        case 'selected':
-        case 'selectedFunction':
-        case 'f':
-            return context.sheet
-                ? `dynamicEvaluateBasicOnSheet(${glslFloat(context.selectedFunctionId)}, ${first}, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower)`
-                : `dynamicEvaluateBasic(${glslFloat(context.selectedFunctionId)}, ${first}, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower)`;
+        case 'gcd': return `vec2(dynamicGcd(dynamicReal(${a0}), dynamicReal(${args[1]})), 0.0)`;
+        case 'isPrime': throw new Error('isPrime() is evaluated by the exact CPU backend');
+        case 'pow': return compilePow(a0, args[1], node.args?.[1], ctx);
+        case 'selected': case 'selectedFunction': case 'f':
+            return evalBasicCall(ctx.selectedFunctionId, a0, ctx);
         default: {
-            const functionId = context.getFunctionId(node.name);
-            if (!functionId || functionId === 16 || functionId === 17) {
+            const id = ctx.getFunctionId(node.name);
+            if (!id || id === 16 || id === 17) {
                 throw new Error(`Function "${node.name}" is not supported by the GPU expression compiler`);
             }
-            return context.sheet
-                ? `dynamicEvaluateBasicOnSheet(${glslFloat(functionId)}, ${first}, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower)`
-                : `dynamicEvaluateBasic(${glslFloat(functionId)}, ${first}, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower)`;
+            return evalBasicCall(id, a0, ctx);
         }
     }
 }
 
-
-function compileBoolean(node, context, cseState = null) {
-    if (node.type === 'unary' && node.op === '!') return `(!${compileBoolean(node.argument, context, cseState)})`;
+function compileBool(node, ctx, cse) {
+    if (node.type === 'unary' && node.op === '!') return `(!${compileBool(node.argument, ctx, cse)})`;
     if (node.type === 'binary') {
-        if (node.op === '&&' || node.op === '||') {
-            return `(${compileBoolean(node.left, context, cseState)} ${node.op} ${compileBoolean(node.right, context, cseState)})`;
-        }
-        const left = compileAstNode(node.left, context, cseState, true);
-        const right = compileAstNode(node.right, context, cseState, true);
-        if (node.op === '==') return `(distance(${left}, ${right}) < 1.0e-6)`;
-        if (node.op === '!=') return `(distance(${left}, ${right}) >= 1.0e-6)`;
+        if (node.op === '&&' || node.op === '||') return `(${compileBool(node.left, ctx, cse)} ${node.op} ${compileBool(node.right, ctx, cse)})`;
+        const l = compileNode(node.left, ctx, cse, true), r = compileNode(node.right, ctx, cse, true);
+        if (node.op === '==') return `(distance(${l}, ${r}) < 1.0e-6)`;
+        if (node.op === '!=') return `(distance(${l}, ${r}) >= 1.0e-6)`;
         if (node.op === '<' || node.op === '<=' || node.op === '>' || node.op === '>=') {
-            return `(dynamicReal(${left}) ${node.op} dynamicReal(${right}))`;
+            return `(dynamicReal(${l}) ${node.op} dynamicReal(${r}))`;
         }
     }
     if (node.type === 'call' && node.name === 'isPrime') throw new Error('isPrime() is evaluated by the exact CPU backend');
-    return `dynamicTruthy(${compileAstNode(node, context, cseState, true)})`;
+    return `dynamicTruthy(${compileNode(node, ctx, cse, true)})`;
 }
 
-function compileAstNode(node, context, cseState = null, allowMaterialize = false) {
-    assertExpressionNode(node);
-    if (cseState && shouldMaterializeInState(node, cseState, allowMaterialize)) {
-        const hash = cseState.analysis.meta.get(node).hash;
-        const existing = cseState.names.get(hash);
-        if (existing) return existing;
-        const expression = compileAstNode(node, context, cseState, false);
-        const name = `${cseState.prefix}Tmp_${cseState.index++}`;
-        cseState.names.set(hash, name);
-        cseState.statements.push('    vec2 ', name, ' = ', expression, ';\n');
-        return name;
+function compileNode(node, ctx, cse = null, allowMat = false) {
+    assertNode(node);
+    if (cse && allowMat && node.type !== 'literal' && node.type !== 'variable' && node.type !== 'group') {
+        const entry = cse.analysis.meta.get(node);
+        if (entry.cost >= CSE_MIN_COST && (cse.analysis.counts.get(entry.hash) || 0) > 1) {
+            const existing = cse.names.get(entry.hash);
+            if (existing) return existing;
+            const expr = compileNode(node, ctx, cse, false);
+            const name = `${cse.prefix}Tmp_${cse.index++}`;
+            cse.names.set(entry.hash, name);
+            cse.statements.push(`    vec2 ${name} = ${expr};\n`);
+            return name;
+        }
     }
-
     switch (node.type) {
         case 'literal': return vec2(node.value);
-        case 'variable': return variableExpression(node, context);
-        case 'group': return `(${compileAstNode(node.expression, context, cseState, true)})`;
+        case 'variable': return variableExpr(node, ctx);
+        case 'group': return `(${compileNode(node.expression, ctx, cse, true)})`;
         case 'unary':
-            if (node.op === '+') return compileAstNode(node.argument, context, cseState, true);
-            if (node.op === '-') return `(-${compileAstNode(node.argument, context, cseState, true)})`;
-            if (node.op === '!') return `dynamicBool(${compileBoolean(node, context, cseState)})`;
+            if (node.op === '+') return compileNode(node.argument, ctx, cse, true);
+            if (node.op === '-') return `(-${compileNode(node.argument, ctx, cse, true)})`;
+            if (node.op === '!') return `dynamicBool(${compileBool(node, ctx, cse)})`;
             throw new Error(`Unary operator "${node.op}" is not supported by the GPU expression compiler`);
-        case 'postfix': return `vec2(dynamicFactorial(dynamicReal(${compileAstNode(node.argument, context, cseState, true)})), 0.0)`;
+        case 'postfix': return `vec2(dynamicFactorial(dynamicReal(${compileNode(node.argument, ctx, cse, true)})), 0.0)`;
         case 'binary': {
-            if (isBooleanBinaryOperator(node.op)) return `dynamicBool(${compileBoolean(node, context, cseState)})`;
-            const left = compileAstNode(node.left, context, cseState, true);
-            const right = compileAstNode(node.right, context, cseState, true);
-            if (node.op === '+') return `(${left} + ${right})`;
-            if (node.op === '-') return `(${left} - ${right})`;
-            if (node.op === '*') return `complexMul(${left}, ${right})`;
-            if (node.op === '/') return `complexDiv(${left}, ${right})`;
-            if (node.op === '^') return compilePowExpression(left, right, node.right, context);
+            if (BOOL_OPS.has(node.op)) return `dynamicBool(${compileBool(node, ctx, cse)})`;
+            const l = compileNode(node.left, ctx, cse, true), r = compileNode(node.right, ctx, cse, true);
+            if (node.op === '+' || node.op === '-') return `(${l} ${node.op} ${r})`;
+            if (node.op === '*') return `complexMul(${l}, ${r})`;
+            if (node.op === '/') return `complexDiv(${l}, ${r})`;
+            if (node.op === '^') return compilePow(l, r, node.right, ctx);
             throw new Error(`Operator "${node.op}" is not supported by the GPU expression compiler`);
         }
         case 'conditional':
-            return `(${compileBoolean(node.test, context, cseState)} ? ${compileAstNode(node.consequent, context, cseState, true)} : ${compileAstNode(node.alternate, context, cseState, true)})`;
+            return `(${compileBool(node.test, ctx, cse)} ? ${compileNode(node.consequent, ctx, cse, true)} : ${compileNode(node.alternate, ctx, cse, true)})`;
         case 'call':
-            return compileCallExpression(
-                node,
-                (node.args || []).map(argument => compileAstNode(argument, context, cseState, true)),
-                context
-            );
+            return compileCall(node, (node.args || []).map(a => compileNode(a, ctx, cse, true)), ctx);
         default:
             throw new Error(`Expression node "${node.type}" is not supported by the GPU expression compiler`);
     }
 }
 
-function compileNode(node, context) {
-    return compileAstNode(node, context, null, false);
-}
-
-function shouldMaterializeInState(node, state, allowMaterialize) {
-    if (!allowMaterialize) return false;
-    const hash = state.analysis.meta.get(node).hash;
-    return shouldMaterialize(node, hash, state.analysis);
-}
-
-function compileExpressionWithCSE(ast, context, prefix) {
-    const analysis = analyzeExpressionTree(ast, context);
-    const state = {
-        context,
-        analysis,
-        names: new Map(),
-        statements: [],
-        index: 0,
-        prefix
-    };
-    const expression = compileAstNode(ast, context, state, true);
-    return {
-        statements: state.statements.join(''),
-        expression,
-        tempCount: state.index
-    };
-}
-
-
-function contextSignature(context) {
-    const variables = context.variables || {};
-    const variableKeys = Object.keys(variables).sort();
-    const parts = [context.sheet ? '1' : '0', '|', glslFloat(context.selectedFunctionId || 0), '|v'];
-    for (let index = 0; index < variableKeys.length; index++) {
-        const key = variableKeys[index];
-        parts.push('|', key, '=', variables[key]);
-    }
-    return parts.join('');
-}
-
-function compileSourceExpressionWithCSE(source, context) {
-    const key = `${contextSignature(context)}\n${source}`;
-    const cached = cseExpressionCache.get(key);
+function compileWithCSE(source, ctx) {
+    const vars = ctx.variables || {};
+    const sig = `${ctx.sheet ? 1 : 0}|${glslFloat(ctx.selectedFunctionId || 0)}|${Object.keys(vars).sort().map(k => `${k}=${vars[k]}`).join('|')}\n${source}`;
+    const cached = cseExpressionCache.get(sig);
     if (cached) return cached;
-    const compiled = compileExpressionWithCSE(parseExpression(source), context, 'dyn');
-    return cacheMapResult(cseExpressionCache, MAX_CSE_EXPRESSION_CACHE_ENTRIES, key, compiled);
+    const ast = parseExpression(source);
+    const cse = { analysis: analyzeTree(ast, ctx), names: new Map(), statements: [], index: 0, prefix: 'dyn' };
+    const expression = compileNode(ast, ctx, cse, true);
+    return lruSet(cseExpressionCache, 128, sig, { statements: cse.statements.join(''), expression, tempCount: cse.index });
 }
 
 export function createGlslExpressionHelpers({ drawnBranchCuts = false } = {}) {
@@ -481,9 +293,7 @@ bool dynamicTruthy(vec2 value) { return dot(value, value) > 1.0e-20; }
 vec2 dynamicBool(bool value) { return value ? vec2(1.0, 0.0) : vec2(0.0); }
 float dynamicTrunc(float value) { return value < 0.0 ? ceil(value) : floor(value); }
 vec2 dynamicComplexPow(vec2 base, vec2 exponent) {
-  if (dot(base, base) < 1.0e-20) {
-    return exponent.x > 0.0 ? vec2(0.0) : vec2(1.0e20);
-  }
+  if (dot(base, base) < 1.0e-20) return exponent.x > 0.0 ? vec2(0.0) : vec2(1.0e20);
   return complexExp(complexMul(exponent, complexLnActive(base)));
 }
 vec2 dynamicNaturalLnOnSheet(vec2 value, float branchIndex, float branchCutWidth) {
@@ -492,277 +302,116 @@ vec2 dynamicNaturalLnOnSheet(vec2 value, float branchIndex, float branchCutWidth
   float argument = atan(value.y, value.x);
   if (argument > u_branchCutAngle) argument -= TWO_PI;
   if (argument <= u_branchCutAngle - TWO_PI) argument += TWO_PI;
-  vec2 logarithm = vec2(log(length(value)), argument + branchIndex * TWO_PI);
-  return logarithm;
+  return vec2(log(length(value)), argument + branchIndex * TWO_PI);
 }
 vec2 dynamicLnOnSheet(vec2 value, float branchIndex, float branchCutWidth) {
   return complexDiv(dynamicNaturalLnOnSheet(value, branchIndex, branchCutWidth), complexLn(u_logBase));
 }
-vec2 dynamicComplexPowOnSheet(
-  vec2 base,
-  vec2 exponent,
-  float branchIndex,
-  float branchCutWidth
-) {
-  if (dot(base, base) < 1.0e-20) {
-    return exponent.x > 0.0 ? vec2(0.0) : vec2(1.0e20);
-  }
-  return complexExp(complexMul(
-    exponent,
-    dynamicNaturalLnOnSheet(base, branchIndex, branchCutWidth)
-  ));
+vec2 dynamicComplexPowOnSheet(vec2 base, vec2 exponent, float branchIndex, float branchCutWidth) {
+  if (dot(base, base) < 1.0e-20) return exponent.x > 0.0 ? vec2(0.0) : vec2(1.0e20);
+  return complexExp(complexMul(exponent, dynamicNaturalLnOnSheet(base, branchIndex, branchCutWidth)));
 }
 float dynamicFactorial(float value) {
   float rounded = floor(value + 0.5);
   if (value < 0.0 || abs(value - rounded) > 1.0e-5 || rounded > 170.0) return 1.0e20;
   float result = 1.0;
-  for (int i = 2; i <= 170; i++) {
-    if (float(i) > rounded) break;
-    result *= float(i);
-  }
+  for (int i = 2; i <= 170; i++) { if (float(i) > rounded) break; result *= float(i); }
   return result;
 }
 float dynamicGcd(float leftValue, float rightValue) {
-  float left = abs(floor(leftValue + 0.5));
-  float right = abs(floor(rightValue + 0.5));
-  for (int i = 0; i < 64; i++) {
-    if (right < 0.5) break;
-    float remainder = mod(left, right);
-    left = right;
-    right = remainder;
-  }
+  float left = abs(floor(leftValue + 0.5)), right = abs(floor(rightValue + 0.5));
+  for (int i = 0; i < 64; i++) { if (right < 0.5) break; float r = mod(left, right); left = right; right = r; }
   return left;
 }
-vec2 dynamicEvaluateBasic(
-  float functionId,
-  vec2 value,
-  vec2 mA,
-  vec2 mB,
-  vec2 mC,
-  vec2 mD,
-  int polyDeg,
-  vec2 polyCoeffs[11],
-  float zetaCont,
-  float zetaRefl,
-  float fracPower
-) {
+vec2 dynamicEvaluateBasic(float functionId, vec2 value, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower) {
   vec2 mapped = vec2(0.0);
-  bool ok = evaluateBasicFuncShared(
-    functionId, value, mA, mB, mC, mD, polyDeg, polyCoeffs,
-    zetaCont, zetaRefl, fracPower, mapped
-  );
-  return ok ? mapped : vec2(1.0e20);
+  return evaluateBasicFuncShared(functionId, value, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped) ? mapped : vec2(1.0e20);
 }
-vec2 dynamicEvaluateBasicOnSheet(
-  float functionId,
-  vec2 value,
-  float branchIndex,
-  float branchCutWidth,
-  vec2 mA,
-  vec2 mB,
-  vec2 mC,
-  vec2 mD,
-  int polyDeg,
-  vec2 polyCoeffs[11],
-  float zetaCont,
-  float zetaRefl,
-  float fracPower
-) {
+vec2 dynamicEvaluateBasicOnSheet(float functionId, vec2 value, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower) {
   float fId = floor(functionId + 0.5);
-  if (abs(fId - 6.0) < 0.5) {
-    return dynamicLnOnSheet(value, branchIndex, branchCutWidth);
-  }
+  if (abs(fId - 6.0) < 0.5) return dynamicLnOnSheet(value, branchIndex, branchCutWidth);
   if (abs(fId - 15.0) < 0.5) {
-    float nearestInteger = floor(fracPower + 0.5);
-    float sheet = abs(fracPower - nearestInteger) < 1.0e-5 ? 0.0 : branchIndex;
-    float cut = abs(fracPower - nearestInteger) < 1.0e-5 ? 0.0 : branchCutWidth;
-    return dynamicComplexPowOnSheet(value, vec2(fracPower, 0.0), sheet, cut);
+    float n = floor(fracPower + 0.5);
+    bool isInt = abs(fracPower - n) < 1.0e-5;
+    return dynamicComplexPowOnSheet(value, vec2(fracPower, 0.0), isInt ? 0.0 : branchIndex, isInt ? 0.0 : branchCutWidth);
   }
-  return dynamicEvaluateBasic(
-    fId, value, mA, mB, mC, mD, polyDeg, polyCoeffs,
-    zetaCont, zetaRefl, fracPower
-  );
+  return dynamicEvaluateBasic(fId, value, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower);
 }
 `;
 }
 
-function sourceRecords(appState) {
-    const raw = appState?.dynamicPlotting?.source;
-    if (!raw || typeof raw !== 'object') throw new Error('GPU dynamic plotting requires a source.');
-    const sourceConfig = { ...raw };
-    if (Array.isArray(raw.points)) sourceConfig.points = raw.points.slice();
-    if (sourceConfig.kind === 'custom_points' && !Array.isArray(sourceConfig.points)) {
-        throw new Error('GPU custom-point sources require a points array.');
-    }
-    const source = generateDiscreteSource(sourceConfig);
-    const limit = requireInteger(
-        appState.dynamicPlotting.playback?.visibleCount,
-        'GPU dynamic visible count'
-    );
-    const visibleCount = Math.max(0, Math.min(source.records.length, limit));
-    return visibleCount === source.records.length ? source.records : source.records.slice(0, visibleCount);
+function lookupFn(name, values) {
+    return `vec2 ${name}(int idx) {\n${values.map((v, i) => `  if (idx == ${i}) return ${vec2(v)};\n`).join('')}  return vec2(0.0);\n}`;
 }
 
-function domainValueFunction(records) {
-    const out = ['vec2 dynamicDomainValue(int idx) {\n'];
-    for (let index = 0; index < records.length; index++) {
-        out.push('  if (idx == ', String(index), ') return ', vec2(records[index].domainValue), ';\n');
-    }
-    out.push('  return vec2(0.0);\n}');
-    return out.join('');
+function emitAssign(name, compiled) {
+    return compiled.statements
+        ? `    vec2 ${name};\n    {\n${compiled.statements.replace(/^    /gm, '      ')}      ${name} = ${compiled.expression};\n    }\n`
+        : `    vec2 ${name} = ${compiled.expression};\n`;
 }
 
-function bindingValueFunctions(bindingResult, bindings) {
-    const out = [];
-    for (const binding of bindings) {
-        if (binding.kind === 'parameter' || binding.kind === 'parameter_real') continue;
-        const values = bindingResult.series[binding.symbol] || [];
-        out.push('vec2 dynamicBinding_', binding.symbol, '(int idx) {\n');
-        for (let index = 0; index < values.length; index++) {
-            out.push('  if (idx == ', String(index), ') return ', vec2(values[index]), ';\n');
-        }
-        out.push('  return vec2(0.0);\n}\n');
-    }
-    return out.join('');
+function emitLoop(point, term, count, isProd, skipInvalid) {
+    return [
+        `  vec2 accumulator = ${isProd ? 'vec2(1.0, 0.0)' : 'vec2(0.0)'};\n`,
+        `  for (int idx = 0; idx < ${count}; idx++) {\n`,
+        `    vec2 d = dynamicDomainValue(idx);\n`,
+        emitAssign('z', point),
+        emitAssign('termValue', term),
+        `    if (!isFiniteVec2Compat(z) || !isFiniteVec2Compat(termValue)) ${skipInvalid ? 'continue;' : 'return false;'}\n`,
+        `    accumulator = ${isProd ? 'complexMul(accumulator, termValue)' : 'accumulator + termValue'};\n`,
+        `  }\n  mapped = accumulator;\n  return isFiniteVec2Compat(mapped);\n`
+    ].join('');
 }
-
-function emitScopedEvaluation(out, targetType, targetName, compiled) {
-    out.push('    ', targetType, ' ', targetName, ';\n');
-    if (compiled.statements) {
-        out.push('    {\n');
-        out.push(compiled.statements.replace(/^    /gm, '      '));
-        out.push('      ', targetName, ' = ', compiled.expression, ';\n');
-        out.push('    }\n');
-    } else {
-        out.push('    ', targetName, ' = ', compiled.expression, ';\n');
-    }
-}
-
-function compileAggregateLoop(point, term, reduction, invalid) {
-    const out = [];
-    out.push('  vec2 accumulator = ', reduction.initial, ';\n');
-    out.push('  for (int idx = 0; idx < ', String(reduction.count), '; idx++) {\n');
-    out.push('    vec2 d = dynamicDomainValue(idx);\n');
-    emitScopedEvaluation(out, 'vec2', 'z', point);
-    emitScopedEvaluation(out, 'vec2', 'termValue', term);
-    out.push('    ', invalid, '\n');
-    out.push('    ', reduction.combine, '\n');
-    out.push('  }\n');
-    out.push('  mapped = accumulator;\n');
-    out.push('  return isFiniteVec2Compat(mapped);\n');
-    return out.join('');
-}
-
 
 export function buildDynamicAggregateGLSL(appState, getFunctionId) {
     if (!dynamicEnabled(appState)) return { enabled: false, source: '', termCount: 0 };
-
     const cacheKey = dynamicAggregateGLSLSignature(appState);
     const cached = aggregateShaderCache.get(cacheKey);
     if (cached) return cached;
 
     try {
-        const config = appState.dynamicPlotting;
-        if (!config.term || typeof config.term !== 'object') {
-            throw new Error('GPU dynamic plotting requires a term.');
+        const cfg = appState.dynamicPlotting;
+        if (!cfg.term || typeof cfg.term !== 'object') throw new Error('GPU dynamic plotting requires a term.');
+        const rawSrc = cfg.source;
+        if (!rawSrc || typeof rawSrc !== 'object') throw new Error('GPU dynamic plotting requires a source.');
+        if (rawSrc.kind === 'custom_points' && !Array.isArray(rawSrc.points)) {
+            throw new Error('GPU custom-point sources require a points array.');
         }
-        const records = sourceRecords(appState);
-        const bindings = config.term?.kind === 'expression'
-            ? synchronizeSequenceBindings(
-                config.term.expression,
-                config.term.bindings
-            )
-            : [];
-        const bindingResult = generateSequenceBindingSeries(bindings, records.length, {
-            aggregateParameter: config.aggregateParameter
-        });
-        const variables = {};
-        for (let index = 0; index < bindings.length; index++) {
-            const binding = bindings[index];
-            variables[binding.symbol] = binding.kind === 'parameter'
-                ? 's'
-                : binding.kind === 'parameter_real'
-                    ? 'vec2(s.x, 0.0)'
-                    : `dynamicBinding_${binding.symbol}(idx)`;
+        const src = generateDiscreteSource({ ...rawSrc, ...(Array.isArray(rawSrc.points) ? { points: rawSrc.points.slice() } : {}) });
+        const limit = requireInteger(cfg.playback?.visibleCount, 'GPU dynamic visible count');
+        const records = src.records.slice(0, Math.max(0, Math.min(src.records.length, limit)));
+        const bindings = cfg.term.kind === 'expression' ? synchronizeSequenceBindings(cfg.term.expression, cfg.term.bindings) : [];
+        const bindingResult = generateSequenceBindingSeries(bindings, records.length, { aggregateParameter: cfg.aggregateParameter });
+
+        const variables = { c: 'c' };
+        for (const b of bindings) {
+            variables[b.symbol] = b.kind === 'parameter' ? 's' : b.kind === 'parameter_real' ? 'vec2(s.x, 0.0)' : `dynamicBinding_${b.symbol}(idx)`;
         }
-        variables.c = 'c';
-        const selectedFunctionId = getFunctionId(config.selectedFunction || appState.currentFunction, true);
+        const selectedFunctionId = getFunctionId(cfg.selectedFunction || appState.currentFunction, true);
         if (!selectedFunctionId || selectedFunctionId === 16 || selectedFunctionId === 17) {
             throw new Error('The selected function is not available in the GPU expression backend');
         }
-
-        const context = {
-            variables,
-            selectedFunctionId,
-            sheet: false,
-            getFunctionId: name => getFunctionId(name, true)
-        };
-        const sheetContext = { ...context, sheet: true };
-        const pointExpression = String(config.pointExpression ?? 'd');
-        const termExpression = config.term?.kind === 'selected-function'
-            ? 'selected(z)'
-            : String(config.term?.expression ?? '');
-        const pointCode = compileSourceExpressionWithCSE(pointExpression, context);
-        const termCode = compileSourceExpressionWithCSE(termExpression, context);
-        const pointCodeOnSheet = compileSourceExpressionWithCSE(pointExpression, sheetContext);
-        const termCodeOnSheet = compileSourceExpressionWithCSE(termExpression, sheetContext);
-        const reductionKind = config.reduction?.kind;
-        const reduction = {
-            count: records.length,
-            initial: reductionKind === 'product' ? ONE_VEC : ZERO_VEC,
-            combine: reductionKind === 'product'
-                ? 'accumulator = complexMul(accumulator, termValue);'
-                : 'accumulator = accumulator + termValue;'
-        };
-        const invalid = config.reduction?.invalidPolicy === 'skip'
-            ? 'if (!isFiniteVec2Compat(z) || !isFiniteVec2Compat(termValue)) continue;'
-            : 'if (!isFiniteVec2Compat(z) || !isFiniteVec2Compat(termValue)) return false;';
-
+        const ctx = { variables, selectedFunctionId, sheet: false, getFunctionId: n => getFunctionId(n, true) };
+        const sCtx = { ...ctx, sheet: true };
+        const ptSrc = String(cfg.pointExpression ?? 'd');
+        const tmSrc = cfg.term.kind === 'selected-function' ? 'selected(z)' : String(cfg.term.expression ?? '');
+        const isProd = cfg.reduction?.kind === 'product';
+        const skipInv = cfg.reduction?.invalidPolicy === 'skip';
+        const bindingFns = bindings
+            .filter(b => b.kind !== 'parameter' && b.kind !== 'parameter_real')
+            .map(b => `${lookupFn(`dynamicBinding_${b.symbol}`, bindingResult.series[b.symbol] || [])}\n`)
+            .join('');
+        const params = 'vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped';
         const source = [
-            domainValueFunction(records), '\n',
-            bindingValueFunctions(bindingResult, bindings),
-            'bool evaluateDynamicAggregate(\n',
-            '  vec2 s,\n',
-            '  vec2 c,\n',
-            '  vec2 mA,\n',
-            '  vec2 mB,\n',
-            '  vec2 mC,\n',
-            '  vec2 mD,\n',
-            '  int polyDeg,\n',
-            '  vec2 polyCoeffs[11],\n',
-            '  float zetaCont,\n',
-            '  float zetaRefl,\n',
-            '  float fracPower,\n',
-            '  out vec2 mapped\n',
-            ') {\n',
-            compileAggregateLoop(pointCode, termCode, reduction, invalid),
-            '}\n',
-            'bool evaluateDynamicAggregateOnSheet(\n',
-            '  vec2 s,\n',
-            '  vec2 c,\n',
-            '  float branchIndex,\n',
-            '  float branchCutWidth,\n',
-            '  vec2 mA,\n',
-            '  vec2 mB,\n',
-            '  vec2 mC,\n',
-            '  vec2 mD,\n',
-            '  int polyDeg,\n',
-            '  vec2 polyCoeffs[11],\n',
-            '  float zetaCont,\n',
-            '  float zetaRefl,\n',
-            '  float fracPower,\n',
-            '  out vec2 mapped\n',
-            ') {\n',
-            compileAggregateLoop(pointCodeOnSheet, termCodeOnSheet, reduction, invalid),
-            '}\n'
+            lookupFn('dynamicDomainValue', records.map(r => r.domainValue)), '\n', bindingFns,
+            `bool evaluateDynamicAggregate(vec2 s, vec2 c, ${params}) {\n`,
+            emitLoop(compileWithCSE(ptSrc, ctx), compileWithCSE(tmSrc, ctx), records.length, isProd, skipInv), '}\n',
+            `bool evaluateDynamicAggregateOnSheet(vec2 s, vec2 c, float branchIndex, float branchCutWidth, ${params}) {\n`,
+            emitLoop(compileWithCSE(ptSrc, sCtx), compileWithCSE(tmSrc, sCtx), records.length, isProd, skipInv), '}\n'
         ].join('');
 
-        return cacheShaderResult(cacheKey, {
-            enabled: true,
-            source,
-            termCount: records.length,
-            truncated: false,
-            error: null
+        return lruSet(aggregateShaderCache, 12, cacheKey, {
+            enabled: true, source, termCount: records.length, truncated: false, error: null
         });
     } catch (error) {
         throw new Error(`Dynamic aggregate shader compilation failed: ${error?.message || String(error)}`);
@@ -771,36 +420,23 @@ export function buildDynamicAggregateGLSL(appState, getFunctionId) {
 
 export function dynamicAggregateGLSLSignature(appState) {
     if (!dynamicEnabled(appState)) return 'off';
+    const d = appState.dynamicPlotting;
     return JSON.stringify({
-        currentFunction: appState.currentFunction,
-        source: appState.dynamicPlotting.source,
-        pointExpression: appState.dynamicPlotting.pointExpression,
-        term: appState.dynamicPlotting.term,
-        reduction: appState.dynamicPlotting.reduction,
-        visibleCount: appState.dynamicPlotting.playback?.visibleCount
+        currentFunction: appState.currentFunction, source: d.source, pointExpression: d.pointExpression,
+        term: d.term, reduction: d.reduction, visibleCount: d.playback?.visibleCount
     });
 }
 
-export function isDynamicAggregateGLSLActive(appState) {
-    return dynamicEnabled(appState);
-}
+export const isDynamicAggregateGLSLActive = appState => dynamicEnabled(appState);
 
 export function compileCustomExpressionToGLSL(source, getFunctionId, options = null) {
-    if (!source || source === 'z') {
-        return 'z';
-    }
-    const cached = expressionCache.get(source);
+    if (!source || source === 'z') return 'z';
+    const key = `${options?.sheet ? '1' : '0'}:${source}`;
+    const cached = expressionCache.get(key);
     if (cached) return cached;
-    const ast = parseExpression(source);
-    const context = {
-        variables: { z: 'z', i: I_VEC },
+    return lruSet(expressionCache, 64, key, compileNode(parseExpression(source), {
+        variables: { z: 'z', i: CONST_VECS.i },
         sheet: Boolean(options?.sheet),
         getFunctionId: name => getFunctionId(name, true)
-    };
-    return cacheMapResult(
-        expressionCache,
-        MAX_EXPRESSION_CACHE_ENTRIES,
-        source,
-        compileNode(ast, context)
-    );
+    }));
 }

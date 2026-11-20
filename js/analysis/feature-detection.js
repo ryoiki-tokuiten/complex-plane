@@ -1,316 +1,213 @@
 import { state, zPlaneParams } from '../store/state.js';
 import { resolveActiveMap } from '../math/active-map.js';
-import {
-    estimateNativeResidue,
-    evaluateNativePoints,
-    findNativePolynomialRoots,
-    findNativePreimages
-} from '../native/complex-engine.js';
+import { estimateNativeResidue, evaluateNativePoints, findNativePolynomialRoots, findNativePreimages } from '../native/complex-engine.js';
 import { nativeOptionsForActiveMap, resolveNativeMapOptions } from '../native/map-runtime.js';
-import {
-    CRITICAL_POINT_FIND_GRID_SIZE,
-    TWO_PI,
-    ZERO_POLE_GRID_SIZE,
-    ZETA_POLE
-} from '../constants/numerical.js';
-import { requireVisibleViewport } from '../utils/viewport.js';
+import { CRITICAL_POINT_FIND_GRID_SIZE, TWO_PI, ZERO_POLE_GRID_SIZE, ZETA_POLE } from '../constants/numerical.js';
+import { requireVisibleViewport } from '../utils/numeric-contracts.js';
+
+const mag2 = v => v.re * v.re + v.im * v.im;
+const mul = (a, b) => ({ re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re });
+const sub = (a, b) => ({ re: a.re - b.re, im: a.im - b.im });
+function div(a, b) {
+    const d = mag2(b);
+    if (d === 0) throw new Error('Cannot divide by a zero complex coefficient.');
+    return { re: (a.re * b.re + a.im * b.im) / d, im: (a.im * b.re - a.re * b.im) / d };
+}
 
 function cacheKey(active) {
     requireVisibleViewport(zPlaneParams, 'Feature-detection viewport');
-    return [
-        active.signature,
-        zPlaneParams.currentVisXRange.join(','), zPlaneParams.currentVisYRange.join(',')
-    ].join('|');
+    return `${active.signature}|${zPlaneParams.currentVisXRange.join(',')}|${zPlaneParams.currentVisYRange.join(',')}`;
 }
 
-function inRange(point, xRange, yRange, padding) {
-    return point.re >= xRange[0] - padding && point.re <= xRange[1] + padding &&
-        point.im >= yRange[0] - padding && point.im <= yRange[1] + padding;
+const inRange = (p, xr, yr, pad) => p.re >= xr[0] - pad && p.re <= xr[1] + pad && p.im >= yr[0] - pad && p.im <= yr[1] + pad;
+function unique(points, dist) {
+    const out = [];
+    for (const p of points) if (!out.some(o => Math.hypot(o.re - p.re, o.im - p.im) <= dist)) out.push(p);
+    return out;
 }
 
-function unique(points, distance) {
-    const result = [];
-    for (const point of points) {
-        if (!result.some(other => Math.hypot(other.re - point.re, other.im - point.im) <= distance)) {
-            result.push(point);
-        }
-    }
-    return result;
-}
-
-function activeNativeMap(active, derivativeOrder = null) {
-    return derivativeOrder === null
-        ? nativeOptionsForActiveMap(active)
-        : resolveNativeMapOptions(state.currentFunction, active.stage, derivativeOrder);
-}
-
-let criticalKey = null;
-
-export function findCriticalPoints() {
-    if (!state.showCriticalPoints || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) ||
-        zPlaneParams.preciseViewport) {
-        state.criticalPoints = [];
-        state.criticalValues = [];
-        criticalKey = null;
-        return;
-    }
-    const active = resolveActiveMap();
-    const key = cacheKey(active);
-    if (key === criticalKey) return;
-    const xRange = zPlaneParams.currentVisXRange;
-    const yRange = zPlaneParams.currentVisYRange;
-    const map = activeNativeMap(active);
-    const simple = active.presentation === 'function' && !map.chainingEnabled && !map.taylor && !map.dynamicAggregate;
-    const span = Math.max(xRange[1] - xRange[0], yRange[1] - yRange[0]);
-    const merge = Math.max(1e-8, span * 1e-7);
-    let points = [];
-    if (simple && ['exp', 'tan', 'ln'].includes(state.currentFunction)) {
-        points = [];
-    } else if (simple && ['sin', 'cos', 'sec'].includes(state.currentFunction)) {
-        const offset = state.currentFunction === 'sin' ? 0.5 : 0;
-        for (let n = Math.ceil(xRange[0] / Math.PI - offset) - 1;
-            n <= Math.floor(xRange[1] / Math.PI - offset) + 1; n += 1) {
-            points.push({ re: (n + offset) * Math.PI, im: 0 });
-        }
-    } else {
-        const derivativeMap = activeNativeMap(active, active.presentation === 'derivative' ? 2 : 1);
-        points = findNativePreimages({
-            map: derivativeMap,
-            target: { re: 0, im: 0 }, xRange, yRange,
-            density: Math.min(32, CRITICAL_POINT_FIND_GRID_SIZE), maxIterations: 30
-        });
-        points = certifyCandidates(derivativeMap, points, points, 1, span);
-    }
-    state.criticalPoints = unique(points.filter(point => inRange(point, xRange, yRange, merge)), merge)
-        .map(({ analysisRadius: _, ...point }) => point);
-    const values = evaluateNativePoints(map, state.criticalPoints);
-    state.criticalValues = values.values.map((value, index) => values.valid[index] ? value : { re: NaN, im: NaN });
-    criticalKey = key;
-}
-
-let zerosPolesKey = null;
-
-function decoratePole(map, point) {
-    const residue = point.residue ?? estimateNativeResidue(map, point, point.analysisRadius, 160);
-    const { analysisRadius: _, ...pole } = point;
-    return { ...pole, type: 'pole', order: point.order ?? 1, residue };
-}
+const activeNativeMap = (active, derivOrder = null) =>
+    derivOrder === null ? nativeOptionsForActiveMap(active) : resolveNativeMapOptions(state.currentFunction, active.stage, derivOrder);
 
 function lattice(range, offset, period, imaginary = false) {
-    const points = [];
+    const out = [];
     for (let n = Math.ceil((range[0] - offset) / period); n <= Math.floor((range[1] - offset) / period); n++) {
-        points.push(imaginary ? { re: 0, im: offset + n * period, order: 1 }
-            : { re: offset + n * period, im: 0, order: 1 });
+        out.push(imaginary ? { re: 0, im: offset + n * period, order: 1 } : { re: offset + n * period, im: 0, order: 1 });
     }
-    return points;
-}
-
-const magnitudeSquared = value => value.re * value.re + value.im * value.im;
-const multiply = (a, b) => ({ re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re });
-const subtract = (a, b) => ({ re: a.re - b.re, im: a.im - b.im });
-
-function divide(a, b) {
-    const denominator = magnitudeSquared(b);
-    if (denominator === 0) throw new Error('Cannot divide by a zero complex coefficient.');
-    return {
-        re: (a.re * b.re + a.im * b.im) / denominator,
-        im: (a.im * b.re - a.re * b.im) / denominator
-    };
+    return out;
 }
 
 function mobiusFeatures() {
     const { mobiusA: a, mobiusB: b, mobiusC: c, mobiusD: d } = state;
-    const determinant = subtract(multiply(a, d), multiply(b, c));
-    if (magnitudeSquared(c) === 0 && magnitudeSquared(d) === 0) {
-        throw new Error('Zero/pole analysis is undefined for a Möbius map with zero denominator.');
-    }
-    if (magnitudeSquared(determinant) === 0) {
-        if (magnitudeSquared(a) === 0 && magnitudeSquared(b) === 0) {
-            throw new Error('The zero Möbius map has no isolated zeros.');
-        }
+    const det = sub(mul(a, d), mul(b, c));
+    if (mag2(c) === 0 && mag2(d) === 0) throw new Error('Zero/pole analysis is undefined for a Möbius map with zero denominator.');
+    if (mag2(det) === 0) {
+        if (mag2(a) === 0 && mag2(b) === 0) throw new Error('The zero Möbius map has no isolated zeros.');
         return { zeros: [], poles: [] };
     }
     return {
-        zeros: magnitudeSquared(a) === 0 ? [] : [{ ...divide({ re: -b.re, im: -b.im }, a), order: 1 }],
-        poles: magnitudeSquared(c) === 0 ? [] : [{
-            ...divide({ re: -d.re, im: -d.im }, c), order: 1,
-            residue: divide({ re: -determinant.re, im: -determinant.im }, multiply(c, c))
-        }]
+        zeros: mag2(a) === 0 ? [] : [{ ...div({ re: -b.re, im: -b.im }, a), order: 1 }],
+        poles: mag2(c) === 0 ? [] : [{ ...div({ re: -d.re, im: -d.im }, c), order: 1, residue: div({ re: -det.re, im: -det.im }, mul(c, c)) }]
     };
 }
 
 function simpleFeaturePlan(xRange, yRange) {
-    const real = (offset = 0) => lattice(xRange, offset, Math.PI);
-    const imaginary = (offset = 0) => lattice(yRange, offset, Math.PI, true);
+    const real = (off = 0) => lattice(xRange, off, Math.PI);
+    const imag = (off = 0) => lattice(yRange, off, Math.PI, true);
     switch (state.currentFunction) {
-        case 'identity': return { zeros: [{ re: 0, im: 0, order: 1 }], poles: [] };
+        case 'identity': case 'asin': case 'atan': return { zeros: [{ re: 0, im: 0, order: 1 }], poles: [] };
         case 'exp': return { zeros: [], poles: [] };
         case 'sin': return { zeros: real(), poles: [] };
         case 'cos': return { zeros: real(Math.PI / 2), poles: [] };
-        case 'tan': return {
-            zeros: real(),
-            poles: real(Math.PI / 2).map(point => ({ ...point, residue: { re: -1, im: 0 } }))
-        };
-        case 'sec': return {
-            zeros: [],
-            poles: real(Math.PI / 2).map(point => ({
-                ...point, residue: { re: -1 / Math.sin(point.re), im: 0 }
-            }))
-        };
-        case 'sinh': return { zeros: imaginary(), poles: [] };
-        case 'tanh': return {
-            zeros: imaginary(),
-            poles: imaginary(Math.PI / 2).map(point => ({ ...point, residue: { re: 1, im: 0 } }))
-        };
+        case 'tan': return { zeros: real(), poles: real(Math.PI / 2).map(p => ({ ...p, residue: { re: -1, im: 0 } })) };
+        case 'sec': return { zeros: [], poles: real(Math.PI / 2).map(p => ({ ...p, residue: { re: -1 / Math.sin(p.re), im: 0 } })) };
+        case 'sinh': return { zeros: imag(), poles: [] };
+        case 'tanh': return { zeros: imag(), poles: imag(Math.PI / 2).map(p => ({ ...p, residue: { re: 1, im: 0 } })) };
         case 'ln': return { zeros: [{ re: 1, im: 0, order: 1 }], poles: [] };
-        case 'asin':
-        case 'atan': return { zeros: [{ re: 0, im: 0, order: 1 }], poles: [] };
         case 'gamma': {
             const poles = [];
-            let factorial = 1;
-            for (let n = 0; -n >= xRange[0]; n++) {
-                poles.push({ re: -n, im: 0, order: 1, residue: { re: (n % 2 ? -1 : 1) / factorial, im: 0 } });
-                factorial *= n + 1;
+            for (let n = 0, fact = 1; -n >= xRange[0]; n++, fact *= n) {
+                poles.push({ re: -n, im: 0, order: 1, residue: { re: (n % 2 ? -1 : 1) / fact, im: 0 } });
             }
             return { zeros: [], poles };
         }
-        case 'loggamma':
-        case 'bessel': return { zeros: null, poles: [] };
+        case 'loggamma': case 'bessel': return { zeros: null, poles: [] };
         case 'power': {
-            const exponent = state.fractionalPowerN;
-            if (!Number.isInteger(exponent)) return { zeros: [], poles: [] };
-            if (exponent > 0) return { zeros: [{ re: 0, im: 0, order: exponent }], poles: [] };
-            if (exponent < 0) return {
-                zeros: [],
-                poles: [{ re: 0, im: 0, order: -exponent, residue: { re: exponent === -1 ? 1 : 0, im: 0 } }]
-            };
-            return { zeros: [], poles: [] };
+            const n = state.fractionalPowerN;
+            if (!Number.isInteger(n) || n === 0) return { zeros: [], poles: [] };
+            return n > 0
+                ? { zeros: [{ re: 0, im: 0, order: n }], poles: [] }
+                : { zeros: [], poles: [{ re: 0, im: 0, order: -n, residue: { re: n === -1 ? 1 : 0, im: 0 } }] };
         }
         case 'mobius': return mobiusFeatures();
-        case 'polynomial': {
-            if (state.polynomialCoeffs.every(coefficient => magnitudeSquared(coefficient) === 0)) {
-                throw new Error('The zero polynomial has no isolated zeros.');
-            }
-            return {
-                zeros: findNativePolynomialRoots([...state.polynomialCoeffs].reverse(), {
-                    maxIterations: 1000, tolerance: 1e-7
-                }),
-                poles: []
-            };
-        }
-        case 'zeta': return {
-            zeros: state.zetaContinuationEnabled ? null : [],
-            poles: [{ ...ZETA_POLE, order: 1, residue: { re: 1, im: 0 } }]
-        };
+        case 'polynomial':
+            if (state.polynomialCoeffs.every(c => mag2(c) === 0)) throw new Error('The zero polynomial has no isolated zeros.');
+            return { zeros: findNativePolynomialRoots([...state.polynomialCoeffs].reverse(), { maxIterations: 1000, tolerance: 1e-7 }), poles: [] };
+        case 'zeta':
+            return { zeros: state.zetaContinuationEnabled ? null : [], poles: [{ ...ZETA_POLE, order: 1, residue: { re: 1, im: 0 } }] };
         default: return null;
     }
 }
 
 function winding(values, valid, start, count) {
-    if (valid.slice(start, start + count).some(value => !value)) return null;
-    let previous = Math.atan2(values[start + count - 1].im, values[start + count - 1].re);
-    let total = 0;
-    for (let index = 0; index < count; index++) {
-        const value = values[start + index];
-        if (value.re === 0 && value.im === 0) return null;
-        const angle = Math.atan2(value.im, value.re);
-        let delta = angle - previous;
-        if (delta > Math.PI) delta -= TWO_PI;
-        else if (delta < -Math.PI) delta += TWO_PI;
-        total += delta;
-        previous = angle;
+    for (let i = 0; i < count; i++) if (!valid[start + i]) return null;
+    let prev = Math.atan2(values[start + count - 1].im, values[start + count - 1].re), total = 0;
+    for (let i = 0; i < count; i++) {
+        const v = values[start + i];
+        if (v.re === 0 && v.im === 0) return null;
+        const angle = Math.atan2(v.im, v.re);
+        let d = angle - prev;
+        if (d > Math.PI) d -= TWO_PI; else if (d < -Math.PI) d += TWO_PI;
+        total += d; prev = angle;
     }
-    const result = total / TWO_PI;
-    const integer = Math.round(result);
-    return Math.abs(result - integer) <= 0.08 ? integer : null;
+    const turns = total / TWO_PI, integer = Math.round(turns);
+    return Math.abs(turns - integer) <= 0.08 ? integer : null;
 }
 
 function certifyCandidates(map, candidates, allCandidates, sign, span) {
     if (!candidates.length) return [];
-    const samples = 48;
-    const points = [];
-    const radii = candidates.map(candidate => {
-        let radius = span / 300;
-        for (const other of allCandidates) {
-            const distance = Math.hypot(candidate.re - other.re, candidate.im - other.im);
-            if (distance > 0) radius = Math.min(radius, distance / 3);
+    const samples = 48, points = [];
+    const radii = candidates.map(c => {
+        let r = span / 300;
+        for (const o of allCandidates) {
+            const d = Math.hypot(c.re - o.re, c.im - o.im);
+            if (d > 0) r = Math.min(r, d / 3);
         }
-        return Math.max(span * 1e-7, radius);
+        return Math.max(span * 1e-7, r);
     });
-    for (let index = 0; index < candidates.length; index++) {
+    candidates.forEach((c, i) => {
         for (const scale of [1, 0.5]) {
-            for (let sample = 0; sample < samples; sample++) {
-                const angle = sample / samples * TWO_PI;
-                points.push({
-                    re: candidates[index].re + radii[index] * scale * Math.cos(angle),
-                    im: candidates[index].im + radii[index] * scale * Math.sin(angle)
-                });
+            for (let s = 0; s < samples; s++) {
+                const a = (s / samples) * TWO_PI;
+                points.push({ re: c.re + radii[i] * scale * Math.cos(a), im: c.im + radii[i] * scale * Math.sin(a) });
             }
         }
-    }
-    const evaluated = evaluateNativePoints(map, points);
-    return candidates.flatMap((candidate, index) => {
-        const offset = index * samples * 2;
-        const outer = winding(evaluated.values, evaluated.valid, offset, samples);
-        const inner = winding(evaluated.values, evaluated.valid, offset + samples, samples);
+    });
+    const ev = evaluateNativePoints(map, points);
+    return candidates.flatMap((c, i) => {
+        const off = i * samples * 2;
+        const outer = winding(ev.values, ev.valid, off, samples);
+        const inner = winding(ev.values, ev.valid, off + samples, samples);
         return outer !== null && outer === inner && Math.sign(outer) === sign
-            ? [{ ...candidate, order: Math.abs(outer), analysisRadius: radii[index] * 0.5 }]
+            ? [{ ...c, order: Math.abs(outer), analysisRadius: radii[i] * 0.5 }]
             : [];
     });
 }
 
-export function findZerosAndPoles() {
-    if (!state.showZerosPoles || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) ||
-        zPlaneParams.preciseViewport) {
-        state.zeros = [];
-        state.poles = [];
-        zerosPolesKey = null;
-        return;
+let criticalKey = null;
+let zerosPolesKey = null;
+
+export function findCriticalPoints() {
+    if (!state.showCriticalPoints || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) || zPlaneParams.preciseViewport) {
+        state.criticalPoints = []; state.criticalValues = []; criticalKey = null; return;
     }
-    const active = resolveActiveMap();
-    const key = cacheKey(active);
+    const active = resolveActiveMap(), key = cacheKey(active);
+    if (key === criticalKey) return;
+    const xRange = zPlaneParams.currentVisXRange, yRange = zPlaneParams.currentVisYRange;
+    const map = activeNativeMap(active);
+    const simple = active.presentation === 'function' && !map.chainingEnabled && !map.taylor && !map.dynamicAggregate;
+    const span = Math.max(xRange[1] - xRange[0], yRange[1] - yRange[0]);
+    const merge = Math.max(1e-8, span * 1e-7);
+
+    let points = [];
+    if (simple && ['exp', 'tan', 'ln'].includes(state.currentFunction)) {
+        points = [];
+    } else if (simple && ['sin', 'cos', 'sec'].includes(state.currentFunction)) {
+        const off = state.currentFunction === 'sin' ? 0.5 : 0;
+        for (let n = Math.ceil(xRange[0] / Math.PI - off) - 1; n <= Math.floor(xRange[1] / Math.PI - off) + 1; n++) {
+            points.push({ re: (n + off) * Math.PI, im: 0 });
+        }
+    } else {
+        const dMap = activeNativeMap(active, active.presentation === 'derivative' ? 2 : 1);
+        const raw = findNativePreimages({ map: dMap, target: { re: 0, im: 0 }, xRange, yRange, density: Math.min(32, CRITICAL_POINT_FIND_GRID_SIZE), maxIterations: 30 });
+        points = certifyCandidates(dMap, raw, raw, 1, span);
+    }
+    state.criticalPoints = unique(points.filter(p => inRange(p, xRange, yRange, merge)), merge).map(({ analysisRadius: _, ...p }) => p);
+    const values = evaluateNativePoints(map, state.criticalPoints);
+    state.criticalValues = values.values.map((v, i) => (values.valid[i] ? v : { re: NaN, im: NaN }));
+    criticalKey = key;
+}
+
+export function findZerosAndPoles() {
+    if (!state.showZerosPoles || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) || zPlaneParams.preciseViewport) {
+        state.zeros = []; state.poles = []; zerosPolesKey = null; return;
+    }
+    const active = resolveActiveMap(), key = cacheKey(active);
     if (key === zerosPolesKey) return;
-    const xRange = zPlaneParams.currentVisXRange;
-    const yRange = zPlaneParams.currentVisYRange;
+    const xRange = zPlaneParams.currentVisXRange, yRange = zPlaneParams.currentVisYRange;
     const span = Math.max(xRange[1] - xRange[0], yRange[1] - yRange[0]);
     const merge = Math.max(1e-8, span * 1e-7);
     const map = activeNativeMap(active);
     const simple = active.presentation === 'function' && !map.chainingEnabled && !map.taylor && !map.dynamicAggregate;
     const plan = simple ? simpleFeaturePlan(xRange, yRange) : null;
-    const density = Math.min(32, ZERO_POLE_GRID_SIZE);
-    const candidateDistance = span / (density * 120);
-    const search = (inverseOutput, candidateMap = map) => findNativePreimages({
-        map: candidateMap, target: { re: 0, im: 0 }, xRange, yRange,
-        density, maxIterations: 30, inverseOutput
-    });
-    let zeroCandidates = plan?.zeros ?? search(false);
-    if (simple && state.currentFunction === 'polynomial') {
-        zeroCandidates = unique(zeroCandidates, candidateDistance);
-    }
-    let poleCandidates = plan?.poles ?? search(true);
-    if (!plan && active.presentation === 'derivative') {
-        poleCandidates = unique([...search(true, activeNativeMap(active, 0)), ...poleCandidates], candidateDistance);
-    }
-    const allCandidates = [...zeroCandidates, ...poleCandidates];
-    const numericalZeros = plan?.zeros === null || !plan || (simple && state.currentFunction === 'polynomial');
-    let zeros = numericalZeros
-        ? certifyCandidates(map, zeroCandidates, allCandidates, 1, span)
-        : zeroCandidates;
-    const poles = plan?.poles === null || !plan
-        ? certifyCandidates(map, poleCandidates, allCandidates, -1, span)
-        : poleCandidates;
+    const density = Math.min(32, ZERO_POLE_GRID_SIZE), candDist = span / (density * 120);
+    const search = (inverseOutput, m = map) => findNativePreimages({ map: m, target: { re: 0, im: 0 }, xRange, yRange, density, maxIterations: 30, inverseOutput });
+
+    let zeroCands = plan?.zeros ?? search(false);
+    if (simple && state.currentFunction === 'polynomial') zeroCands = unique(zeroCands, candDist);
+    let poleCands = plan?.poles ?? search(true);
+    if (!plan && active.presentation === 'derivative') poleCands = unique([...search(true, activeNativeMap(active, 0)), ...poleCands], candDist);
+
+    const all = [...zeroCands, ...poleCands];
+    let zeros = (plan?.zeros === null || !plan || (simple && state.currentFunction === 'polynomial'))
+        ? certifyCandidates(map, zeroCands, all, 1, span) : zeroCands;
+    const poles = (plan?.poles === null || !plan) ? certifyCandidates(map, poleCands, all, -1, span) : poleCands;
 
     if (simple && state.currentFunction === 'zeta' && state.zetaContinuationEnabled) {
-        for (let real = -2; real >= Math.floor(xRange[0]); real -= 2) {
-            if (real <= xRange[1]) {
-                zeros = zeros.filter(point => Math.hypot(point.re - real, point.im) > candidateDistance);
-                zeros.push({ re: real, im: 0, order: 1 });
+        for (let r = -2; r >= Math.floor(xRange[0]); r -= 2) {
+            if (r <= xRange[1]) {
+                zeros = zeros.filter(p => Math.hypot(p.re - r, p.im) > candDist);
+                zeros.push({ re: r, im: 0, order: 1 });
             }
         }
     }
-    state.zeros = unique(zeros.filter(point => inRange(point, xRange, yRange, merge)), merge)
-        .map(({ analysisRadius: _, ...point }) => ({ ...point, type: 'zero', order: point.order ?? 1, residue: null }));
-    state.poles = unique(poles.filter(point => inRange(point, xRange, yRange, merge)), merge)
-        .map(point => decoratePole(map, point));
+    state.zeros = unique(zeros.filter(p => inRange(p, xRange, yRange, merge)), merge)
+        .map(({ analysisRadius: _, ...p }) => ({ ...p, type: 'zero', order: p.order ?? 1, residue: null }));
+    state.poles = unique(poles.filter(p => inRange(p, xRange, yRange, merge)), merge)
+        .map(p => {
+            const residue = p.residue ?? estimateNativeResidue(map, p, p.analysisRadius, 160);
+            const { analysisRadius: _, ...rest } = p;
+            return { ...rest, type: 'pole', order: p.order ?? 1, residue };
+        });
     zerosPolesKey = key;
 }

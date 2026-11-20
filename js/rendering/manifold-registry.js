@@ -1,531 +1,179 @@
-/**
- * Differential Geometry 3D Manifold Embedding & Morphing Registry
- * 
- * Decouples the 2D complex function transformation f: C -> C
- * from the 3D manifold embedding S: R^2 -> R^3.
- */
-
-export class AbstractManifold {
-    /**
-     * @param {string} id Unique identifier
-     * @param {string} name Display name
-     * @param {string} title Detailed title
-     * @param {string} formula Mathematical formula notation
-     * @param {string} concept Differential geometry explanation
-     */
-    constructor(id, name, title, formula, concept) {
+class Manifold {
+    constructor({ id, name, title, formula, concept, project, morphIntermediate, domain }) {
         this.id = id;
         this.name = name;
         this.title = title;
         this.formula = formula;
         this.concept = concept;
+        this._project = project;
+        this._morphIntermediate = morphIntermediate || null;
+        this._domain = domain || null;
     }
 
-    /**
-     * Maps the 2D complex plane coordinate (u, v) onto the 3D surface at t = 1.
-     * @returns {{X: number, Y: number, Z: number}} 3D point
-     */
-    project() {
-        throw new Error(`Manifold '${this.id}' must implement project(u, v)`);
-    }
+    project(u, v) { return this._project(u, v); }
 
-    /**
-     * Handles continuous morphing from flat plane (u, 0, v) at t=0 to final 3D shape S(u, v) at t=1.
-     * @param {number} u
-     * @param {number} v
-     * @param {number} t Time parameter in [0, 1]
-     * @returns {{X: number, Y: number, Z: number}} Interpolated 3D point
-     */
     morph(u, v, t) {
         if (t <= 0.0001) return { X: u, Y: 0, Z: v };
         if (t >= 0.9999) return this.project(u, v);
-
         const eased = (1 - Math.cos(Math.PI * t)) / 2;
-        return this.morphIntermediate(u, v, eased);
-    }
-
-    morphIntermediate(u, v, eased) {
+        if (this._morphIntermediate) return this._morphIntermediate(u, v, eased);
         const target = this.project(u, v);
-        return {
-            X: (1 - eased) * u + eased * target.X,
-            Y: eased * target.Y,
-            Z: (1 - eased) * v + eased * target.Z
-        };
+        return { X: (1 - eased) * u + eased * target.X, Y: eased * target.Y, Z: (1 - eased) * v + eased * target.Z };
     }
 
-    /**
-     * Generates a representative domain sample point (u, v) for UV parameters in [0, 1] x [0, 1].
-     * Used for canonical surface mesh generation.
-     * @param {number} uNorm Normalized parameter in [0, 1]
-     * @param {number} vNorm Normalized parameter in [0, 1]
-     * @returns {{re: number, im: number}}
-     */
     getDomainPoint(uNorm, vNorm) {
-        return {
-            re: (uNorm * 2 - 1) * 4.5,
-            im: (vNorm * 2 - 1) * 4.5
-        };
+        return this._domain ? this._domain(uNorm, vNorm) : { re: (uNorm * 2 - 1) * 4.5, im: (vNorm * 2 - 1) * 4.5 };
     }
 }
 
-// 1. Riemann Sphere (S²) - Conformal Stereographic Folding
-class SphereManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'sphere',
-            'Riemann Sphere',
-            'Riemann Sphere (S²)',
-            'Stereographic: (2u, 2u²+2v², 2v) / (u²+v²+1)',
-            'A true geometric conformal stereographic morph. The complex plane bends upwards into a sphere, mapping the unit circle to the equator and ∞ to the North Pole.'
-        );
-        this.radius = 5.0;
-    }
+const boxDomain = (rx, ry) => (u, v) => ({ re: (u * 2 - 1) * rx, im: (v * 2 - 1) * ry });
 
-    project(u, v) {
-        const r2 = u * u + v * v;
-        const denom = r2 + 1.0;
-        return {
-            X: (2.0 * this.radius * u) / denom,
-            Y: (2.0 * this.radius * r2) / denom,
-            Z: (2.0 * this.radius * v) / denom
-        };
-    }
+function evalBonnet(u, v, thetaB, scale = 2.4) {
+    const us = u * 0.35;
+    const vs = Math.max(-3, Math.min(3, v * 0.35));
+    const cb = Math.cos(thetaB), sb = Math.sin(thetaB);
+    const sh = Math.sinh(vs), ch = Math.cosh(vs), su = Math.sin(us), cu = Math.cos(us);
+    return {
+        X: (cb * sh * su + sb * ch * cu) * scale,
+        Y: (us * cb + vs * sb) * scale,
+        Z: (-cb * sh * cu + sb * ch * su) * scale
+    };
+}
 
-    morphIntermediate(u, v, eased) {
-        const r = Math.hypot(u, v);
-        const theta = Math.atan2(v, u);
-
-        const R_final = this.radius;
-        const alpha = 2 * Math.atan(r);
-
-        if (alpha < 0.0001) {
-            return { X: u, Y: 0, Z: v };
+const MANIFOLD_DEFS = [
+    {
+        id: 'sphere', name: 'Riemann Sphere', title: 'Riemann Sphere (S²)',
+        formula: 'Stereographic: (2u, 2u²+2v², 2v) / (u²+v²+1)',
+        concept: 'A true geometric conformal stereographic morph. The complex plane bends upwards into a sphere, mapping the unit circle to the equator and ∞ to the North Pole.',
+        project(u, v) {
+            const r2 = u * u + v * v, d = r2 + 1;
+            return { X: (10 * u) / d, Y: (10 * r2) / d, Z: (10 * v) / d };
+        },
+        morphIntermediate(u, v, eased) {
+            const r = Math.hypot(u, v), alpha = 2 * Math.atan(r);
+            if (alpha < 0.0001) return { X: u, Y: 0, Z: v };
+            const theta = Math.atan2(v, u), cur = eased * alpha;
+            const rt = (r / cur) * (1 - eased) + 5 * eased;
+            return { X: rt * Math.sin(cur) * Math.cos(theta), Y: rt * (1 - Math.cos(cur)), Z: rt * Math.sin(cur) * Math.sin(theta) };
+        },
+        domain(u, v) {
+            const r = Math.tan((u * Math.PI * 0.96) / 2), th = (v * 2 - 1) * Math.PI;
+            return { re: r * Math.cos(th), im: r * Math.sin(th) };
         }
-
-        const curAlpha = eased * alpha;
-        const R_t = (r / curAlpha) * (1 - eased) + R_final * eased;
-
-        return {
-            X: R_t * Math.sin(curAlpha) * Math.cos(theta),
-            Y: R_t * (1 - Math.cos(curAlpha)),
-            Z: R_t * Math.sin(curAlpha) * Math.sin(theta)
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        // Parametric stereographic domain sampling covering from South to North Pole
-        const alpha = uNorm * Math.PI * 0.96;
-        const r = Math.tan(alpha / 2);
-        const theta = (vNorm * 2 - 1) * Math.PI;
-        return { re: r * Math.cos(theta), im: r * Math.sin(theta) };
-    }
-}
-
-// 2. Log-Cylinder - Cylindrical Axis Rolling
-class CylinderManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'cylinder',
-            'Log-Cylinder',
-            'Logarithmic Cylinder',
-            '(u, R(1 - cos(v/R)), R sin(v/R))',
-            'The plane is physically rolled into a cylinder along the imaginary axis, wrapping periodic periods into closed orbits.'
-        );
-        this.radius = 2.8;
-    }
-
-    project(u, v) {
-        return {
-            X: u,
-            Y: this.radius * (1 - Math.cos(v / this.radius)),
-            Z: this.radius * Math.sin(v / this.radius)
-        };
-    }
-
-    morphIntermediate(u, v, eased) {
-        const R_roll = this.radius / eased;
-        const angle = v / R_roll;
-
-        return {
-            X: u,
-            Y: R_roll * (1 - Math.cos(angle)),
-            Z: R_roll * Math.sin(angle)
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * 14.0;
-        const y = (vNorm * 2 - 1) * Math.PI * this.radius;
-        return { re: x, im: y };
-    }
-}
-
-// 3. Complex Torus (T²) - Two-Stage Double Periodic Lattice Rolling
-class TorusManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'torus',
-            'Complex Torus',
-            'Complex Torus (T²)',
-            '((R + r cos θ) cos φ, r sin θ, (R + r cos θ) sin φ)',
-            'Double-periodic lattice folding. The plane is rolled horizontally into a tube, then curled vertically to close into a doughnut.'
-        );
-        this.R_major = 4.5;
-        this.r_minor = 1.8;
-    }
-
-    project(u, v) {
-        const theta = u / this.r_minor;
-        const phi = v / this.R_major;
-        return {
-            X: (this.R_major + this.r_minor * Math.cos(theta)) * Math.cos(phi),
-            Y: this.r_minor * Math.sin(theta),
-            Z: (this.R_major + this.r_minor * Math.cos(theta)) * Math.sin(phi)
-        };
-    }
-
-    morphIntermediate(u, v, eased) {
-        const roll1 = Math.min(eased * 1.8, 1.0);
-        const roll2 = Math.max((eased - 0.4) / 0.6, 0.0);
-
-        const R1 = this.r_minor / Math.max(0.001, roll1);
-        const angle1 = u / R1;
-        const X1 = R1 * Math.sin(angle1);
-        const Y1 = R1 * (1 - Math.cos(angle1));
-        const Z1 = v;
-
-        if (roll2 <= 0.0001) {
-            return { X: X1, Y: Y1, Z: Z1 };
+    },
+    {
+        id: 'cylinder', name: 'Log-Cylinder', title: 'Logarithmic Cylinder',
+        formula: '(u, R(1 - cos(v/R)), R sin(v/R))',
+        concept: 'The plane is physically rolled into a cylinder along the imaginary axis, wrapping periodic periods into closed orbits.',
+        project(u, v) { return { X: u, Y: 2.8 * (1 - Math.cos(v / 2.8)), Z: 2.8 * Math.sin(v / 2.8) }; },
+        morphIntermediate(u, v, eased) {
+            const R = 2.8 / eased, a = v / R;
+            return { X: u, Y: R * (1 - Math.cos(a)), Z: R * Math.sin(a) };
+        },
+        domain: boxDomain(14, Math.PI * 2.8)
+    },
+    {
+        id: 'torus', name: 'Complex Torus', title: 'Complex Torus (T²)',
+        formula: '((R + r cos θ) cos φ, r sin θ, (R + r cos θ) sin φ)',
+        concept: 'Double-periodic lattice folding. The plane is rolled horizontally into a tube, then curled vertically to close into a doughnut.',
+        project(u, v) {
+            const th = u / 1.8, ph = v / 4.5, rho = 4.5 + 1.8 * Math.cos(th);
+            return { X: rho * Math.cos(ph), Y: 1.8 * Math.sin(th), Z: rho * Math.sin(ph) };
+        },
+        morphIntermediate(u, v, eased) {
+            const r1 = Math.min(eased * 1.8, 1), r2 = Math.max((eased - 0.4) / 0.6, 0);
+            const R1 = 1.8 / Math.max(0.001, r1), a1 = u / R1;
+            const X1 = R1 * Math.sin(a1), Y1 = R1 * (1 - Math.cos(a1)), Z1 = v;
+            if (r2 <= 0.0001) return { X: X1, Y: Y1, Z: Z1 };
+            const t = this.project(u, v);
+            return { X: (1 - r2) * X1 + r2 * t.X, Y: (1 - r2) * Y1 + r2 * t.Y, Z: (1 - r2) * Z1 + r2 * t.Z };
+        },
+        domain: boxDomain(Math.PI * 1.8, Math.PI * 4.5)
+    },
+    {
+        id: 'helicoid', name: 'Riemann Helicoid', title: 'Riemann Helicoid',
+        formula: '(u, c · arg(w), v)',
+        concept: 'Unrolling multi-valued branch cuts vertically into an infinite minimal screw-surface where sheets seamlessly connect.',
+        project(u, v) { return { X: u, Y: 1.3 * Math.atan2(v, u), Z: v }; },
+        morphIntermediate(u, v, eased) { return { X: u, Y: eased * 1.3 * Math.atan2(v, u), Z: v }; },
+        domain(u, v) {
+            const r = u * 5.5, th = (v * 2 - 1) * Math.PI * 2;
+            return { re: r * Math.cos(th), im: r * Math.sin(th) };
         }
-
-        const target = this.project(u, v);
-        return {
-            X: (1 - roll2) * X1 + roll2 * target.X,
-            Y: (1 - roll2) * Y1 + roll2 * target.Y,
-            Z: (1 - roll2) * Z1 + roll2 * target.Z
-        };
+    },
+    {
+        id: 'catenoid', name: 'Catenoid Minimal', title: 'Catenoid Minimal Surface',
+        formula: '(c cosh(v/c) cos(u/c), v, c cosh(v/c) sin(u/c))',
+        concept: 'The only minimal surface of revolution. Holomorphically conjugate to the Helicoid under the Weierstrass representation.',
+        project(u, v) {
+            const vc = Math.max(-3.5, Math.min(3.5, v / 2)), ch = Math.cosh(vc), ua = u / 2;
+            return { X: 2 * ch * Math.cos(ua), Y: vc * 2, Z: 2 * ch * Math.sin(ua) };
+        },
+        domain: boxDomain(Math.PI * 2, 6)
+    },
+    {
+        id: 'enneper', name: 'Enneper Minimal', title: 'Enneper Minimal Surface',
+        formula: 'Weierstrass-Enneper (f=1, g=z)',
+        concept: 'Self-intersecting minimal surface with zero mean curvature, generated by Weierstrass representation with algebraic growth.',
+        project(u, v) {
+            const us = u * 0.32, vs = v * 0.32;
+            return {
+                X: (us - (us ** 3) / 3 + us * vs * vs) * 2,
+                Y: (us * us - vs * vs) * 2,
+                Z: (vs - (vs ** 3) / 3 + us * us * vs) * 2
+            };
+        },
+        domain: boxDomain(3.5, 3.5)
+    },
+    {
+        id: 'bonnet', name: 'Bonnet Family', title: 'Bonnet Isometric Family',
+        formula: 'cos(θ_B) · Helicoid + sin(θ_B) · Catenoid',
+        concept: 'A 1-parameter continuous isometric deformation family connecting Helicoid and Catenoid with invariant Riemannian metric.',
+        project(u, v) { return evalBonnet(u, v, Math.PI / 2); },
+        morphIntermediate(u, v, eased) {
+            const p = evalBonnet(u, v, eased * (Math.PI / 2));
+            return { X: (1 - eased) * u + eased * p.X, Y: eased * p.Y, Z: (1 - eased) * v + eased * p.Z };
+        },
+        domain: boxDomain(4, 2.2)
+    },
+    {
+        id: 'klein_bottle', name: 'Klein Bottle', title: 'Klein Bottle Immersion',
+        formula: 'Figure-8 Immersion in R³',
+        concept: 'Non-orientable closed 2D manifold immersed in 3D. Features one continuous boundaryless surface with self-intersection.',
+        project(u, v) {
+            const h = u * 0.5, ch = Math.cos(h), sh = Math.sin(h), sv = Math.sin(v), s2 = Math.sin(2 * v);
+            const r = 4 + 1.6 * ch * sv - 1.6 * sh * s2;
+            return { X: r * Math.cos(u), Y: 1.6 * sh * sv + 1.6 * ch * s2, Z: r * Math.sin(u) };
+        },
+        domain: boxDomain(Math.PI, Math.PI)
+    },
+    {
+        id: 'pseudosphere', name: 'Beltrami Pseudosphere', title: 'Beltrami Pseudosphere (H²)',
+        formula: '(a sech(v) cos(u), a(v - tanh(v)), a sech(v) sin(u))',
+        concept: 'Surface of constant negative Gaussian curvature -1/a², providing a local isometric embedding of the hyperbolic plane H².',
+        project(u, v) {
+            const vc = Math.max(-3.5, Math.min(3.5, v * 0.6)), sech = 1 / Math.cosh(vc);
+            return { X: 3 * sech * Math.cos(u), Y: 3 * (vc - Math.tanh(vc)), Z: 3 * sech * Math.sin(u) };
+        },
+        domain: boxDomain(Math.PI, 3.5)
+    },
+    {
+        id: 'scherk', name: 'Scherk Minimal', title: 'Scherk Minimal Surface',
+        formula: 'Y = ln(cos(a u) / cos(a v)) / a',
+        concept: 'Doubly periodic minimal surface discovered by Heinrich Scherk in 1834, forming an infinite checkerboard of saddle towers.',
+        project(u, v) {
+            const ratio = Math.max(1e-4, Math.abs(Math.cos(0.5 * u))) / Math.max(1e-4, Math.abs(Math.cos(0.5 * v)));
+            return { X: u, Y: Math.max(-6.5, Math.min(6.5, 2 * Math.log(ratio))), Z: v };
+        },
+        morphIntermediate(u, v, eased) { return { X: u, Y: eased * this.project(u, v).Y, Z: v }; },
+        domain: boxDomain(3.5, 3.5)
     }
+];
 
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * Math.PI * this.r_minor;
-        const y = (vNorm * 2 - 1) * Math.PI * this.R_major;
-        return { re: x, im: y };
-    }
-}
-
-// 4. Riemann Helicoid - Vertical Branch Screw Unrolling
-class HelicoidManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'helicoid',
-            'Riemann Helicoid',
-            'Riemann Helicoid',
-            '(u, c · arg(w), v)',
-            'Unrolling multi-valued branch cuts vertically into an infinite minimal screw-surface where sheets seamlessly connect.'
-        );
-        this.pitch = 1.3;
-    }
-
-    project(u, v) {
-        const theta = Math.atan2(v, u);
-        return {
-            X: u,
-            Y: this.pitch * theta,
-            Z: v
-        };
-    }
-
-    morphIntermediate(u, v, eased) {
-        const theta = Math.atan2(v, u);
-
-        return {
-            X: u,
-            Y: eased * this.pitch * theta,
-            Z: v
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const r = uNorm * 5.5;
-        const theta = (vNorm * 2 - 1) * Math.PI * 2.0;
-        return { re: r * Math.cos(theta), im: r * Math.sin(theta) };
-    }
-}
-
-// 5. Catenoid Minimal Surface
-class CatenoidManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'catenoid',
-            'Catenoid Minimal',
-            'Catenoid Minimal Surface',
-            '(c cosh(v/c) cos(u/c), v, c cosh(v/c) sin(u/c))',
-            'The only minimal surface of revolution. Holomorphically conjugate to the Helicoid under the Weierstrass representation.'
-        );
-        this.c = 2.0;
-    }
-
-    project(u, v) {
-        const vClamped = Math.max(-3.5, Math.min(3.5, v / this.c));
-        const uAngle = u / this.c;
-        const coshV = Math.cosh(vClamped);
-        return {
-            X: this.c * coshV * Math.cos(uAngle),
-            Y: vClamped * this.c,
-            Z: this.c * coshV * Math.sin(uAngle)
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * Math.PI * this.c;
-        const y = (vNorm * 2 - 1) * 3.0 * this.c;
-        return { re: x, im: y };
-    }
-}
-
-// 6. Enneper Minimal Surface
-class EnneperManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'enneper',
-            'Enneper Minimal',
-            'Enneper Minimal Surface',
-            'Weierstrass-Enneper (f=1, g=z)',
-            'Self-intersecting minimal surface with zero mean curvature, generated by Weierstrass representation with algebraic growth.'
-        );
-        this.scaleFactor = 2.0;
-    }
-
-    project(u, v) {
-        const u_s = u * 0.32;
-        const v_s = v * 0.32;
-        const X_end = u_s - Math.pow(u_s, 3) / 3 + u_s * v_s * v_s;
-        const Z_end = v_s - Math.pow(v_s, 3) / 3 + u_s * u_s * v_s;
-        const Y_end = u_s * u_s - v_s * v_s;
-
-        return {
-            X: X_end * this.scaleFactor,
-            Y: Y_end * this.scaleFactor,
-            Z: Z_end * this.scaleFactor
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * 3.5;
-        const y = (vNorm * 2 - 1) * 3.5;
-        return { re: x, im: y };
-    }
-}
-
-// 7. Bonnet Isometric Family
-class BonnetManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'bonnet',
-            'Bonnet Family',
-            'Bonnet Isometric Family',
-            'cos(θ_B) · Helicoid + sin(θ_B) · Catenoid',
-            'A 1-parameter continuous isometric deformation family connecting Helicoid and Catenoid with invariant Riemannian metric.'
-        );
-        this.scale = 2.4;
-    }
-
-    project(u, v) {
-        const u_s = u * 0.35;
-        const v_s = Math.max(-3, Math.min(3, v * 0.35));
-        const theta_b = Math.PI / 2;
-
-        const X_end = Math.cos(theta_b) * Math.sinh(v_s) * Math.sin(u_s) + Math.sin(theta_b) * Math.cosh(v_s) * Math.cos(u_s);
-        const Z_end = -Math.cos(theta_b) * Math.sinh(v_s) * Math.cos(u_s) + Math.sin(theta_b) * Math.cosh(v_s) * Math.sin(u_s);
-        const Y_end = u_s * Math.cos(theta_b) + v_s * Math.sin(theta_b);
-
-        return {
-            X: X_end * this.scale,
-            Y: Y_end * this.scale,
-            Z: Z_end * this.scale
-        };
-    }
-
-    morphIntermediate(u, v, eased) {
-        const theta_b = eased * (Math.PI / 2);
-        const u_s = u * 0.35;
-        const v_s = Math.max(-3, Math.min(3, v * 0.35));
-
-        const X_end = Math.cos(theta_b) * Math.sinh(v_s) * Math.sin(u_s) + Math.sin(theta_b) * Math.cosh(v_s) * Math.cos(u_s);
-        const Z_end = -Math.cos(theta_b) * Math.sinh(v_s) * Math.cos(u_s) + Math.sin(theta_b) * Math.cosh(v_s) * Math.sin(u_s);
-        const Y_end = u_s * Math.cos(theta_b) + v_s * Math.sin(theta_b);
-
-        return {
-            X: (1 - eased) * u + eased * X_end * this.scale,
-            Y: eased * Y_end * this.scale,
-            Z: (1 - eased) * v + eased * Z_end * this.scale
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * 4.0;
-        const y = (vNorm * 2 - 1) * 2.2;
-        return { re: x, im: y };
-    }
-}
-
-// 8. Klein Bottle (Figure-8 Immersion)
-class KleinBottleManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'klein_bottle',
-            'Klein Bottle',
-            'Klein Bottle Immersion',
-            'Figure-8 Immersion in R³',
-            'Non-orientable closed 2D manifold immersed in 3D. Features one continuous boundaryless surface with self-intersection.'
-        );
-        this.a = 4.0;
-        this.b = 1.6;
-    }
-
-    project(u, v) {
-        const theta = u;
-        const phi = v;
-        const halfTheta = theta * 0.5;
-
-        const r = this.a + this.b * Math.cos(halfTheta) * Math.sin(phi) - this.b * Math.sin(halfTheta) * Math.sin(2 * phi);
-        const X = r * Math.cos(theta);
-        const Z = r * Math.sin(theta);
-        const Y = this.b * Math.sin(halfTheta) * Math.sin(phi) + this.b * Math.cos(halfTheta) * Math.sin(2 * phi);
-
-        return { X, Y, Z };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * Math.PI;
-        const y = (vNorm * 2 - 1) * Math.PI;
-        return { re: x, im: y };
-    }
-}
-
-// 9. Beltrami Pseudosphere (Hyperbolic Geometry H²)
-class PseudosphereManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'pseudosphere',
-            'Beltrami Pseudosphere',
-            'Beltrami Pseudosphere (H²)',
-            '(a sech(v) cos(u), a(v - tanh(v)), a sech(v) sin(u))',
-            'Surface of constant negative Gaussian curvature -1/a², providing a local isometric embedding of the hyperbolic plane H².'
-        );
-        this.a = 3.0;
-    }
-
-    project(u, v) {
-        const vClamped = Math.max(-3.5, Math.min(3.5, v * 0.6));
-        const sech = 1.0 / Math.cosh(vClamped);
-        const tanh = Math.tanh(vClamped);
-
-        return {
-            X: this.a * sech * Math.cos(u),
-            Y: this.a * (vClamped - tanh),
-            Z: this.a * sech * Math.sin(u)
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * Math.PI;
-        const y = (vNorm * 2 - 1) * 3.5;
-        return { re: x, im: y };
-    }
-}
-
-// 10. Scherk Minimal Surface
-class ScherkManifold extends AbstractManifold {
-    constructor() {
-        super(
-            'scherk',
-            'Scherk Minimal',
-            'Scherk Minimal Surface',
-            'Y = ln(cos(a u) / cos(a v)) / a',
-            'Doubly periodic minimal surface discovered by Heinrich Scherk in 1834, forming an infinite checkerboard of saddle towers.'
-        );
-        this.a = 0.5;
-    }
-
-    project(u, v) {
-        const cu = Math.cos(this.a * u);
-        const cv = Math.cos(this.a * v);
-        const safeRatio = Math.max(1e-4, Math.abs(cu)) / Math.max(1e-4, Math.abs(cv));
-        const Y = Math.max(-6.5, Math.min(6.5, (1.0 / this.a) * Math.log(safeRatio)));
-
-        return {
-            X: u,
-            Y: Y,
-            Z: v
-        };
-    }
-
-    morphIntermediate(u, v, eased) {
-        const target = this.project(u, v);
-
-        return {
-            X: u,
-            Y: eased * target.Y,
-            Z: v
-        };
-    }
-
-    getDomainPoint(uNorm, vNorm) {
-        const x = (uNorm * 2 - 1) * 3.5;
-        const y = (vNorm * 2 - 1) * 3.5;
-        return { re: x, im: y };
-    }
-}
-
-// Manifold Registry Table
-const MANIFOLD_INSTANCES = new Map([
-    ['sphere', new SphereManifold()],
-    ['cylinder', new CylinderManifold()],
-    ['torus', new TorusManifold()],
-    ['helicoid', new HelicoidManifold()],
-    ['catenoid', new CatenoidManifold()],
-    ['enneper', new EnneperManifold()],
-    ['bonnet', new BonnetManifold()],
-    ['klein_bottle', new KleinBottleManifold()],
-    ['pseudosphere', new PseudosphereManifold()],
-    ['scherk', new ScherkManifold()]
-]);
+const MANIFOLD_INSTANCES = new Map(MANIFOLD_DEFS.map(def => [def.id, new Manifold(def)]));
+const DOTS_DEFAULT_MANIFOLDS = new Set(['enneper', 'klein_bottle', 'bonnet', 'pseudosphere', 'scherk']);
 
 export const DEFAULT_MANIFOLD_ID = 'sphere';
-
-/**
- * Retrieve a manifold by its ID, defaulting to Riemann Sphere.
- * @param {string} id
- * @returns {AbstractManifold}
- */
-export function getManifold(id) {
-    return MANIFOLD_INSTANCES.get(id) || MANIFOLD_INSTANCES.get(DEFAULT_MANIFOLD_ID);
-}
-
-/**
- * Retrieve all registered manifolds in display order.
- * @returns {AbstractManifold[]}
- */
-export function getAllManifolds() {
-    return Array.from(MANIFOLD_INSTANCES.values());
-}
-
-const DOTS_DEFAULT_MANIFOLDS = new Set([
-    'enneper',
-    'klein_bottle',
-    'bonnet',
-    'pseudosphere',
-    'scherk'
-]);
-
-/**
- * Returns the recommended default input grid shape for a given manifold.
- * For Enneper, Klein Bottle, Bonnet, Pseudosphere, and Scherk: 'grid_dots'.
- * For others (Sphere, Cylinder, Torus, Helicoid, Catenoid): 'grid_logcartesian'.
- * @param {string} manifoldId
- * @returns {string} Input shape key
- */
-export function getDefaultInputShapeForManifold(manifoldId) {
-    return DOTS_DEFAULT_MANIFOLDS.has(manifoldId) ? 'grid_dots' : 'grid_logcartesian';
-}
+export const getManifold = id => MANIFOLD_INSTANCES.get(id) || MANIFOLD_INSTANCES.get(DEFAULT_MANIFOLD_ID);
+export const getAllManifolds = () => Array.from(MANIFOLD_INSTANCES.values());
+export const getDefaultInputShapeForManifold = id => (DOTS_DEFAULT_MANIFOLDS.has(id) ? 'grid_dots' : 'grid_logcartesian');

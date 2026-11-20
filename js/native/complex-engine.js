@@ -1,41 +1,35 @@
 import { collectExpressionDependencies, parseExpression } from '../math/expression/parser.js';
-import {
-    requireFiniteComplex,
-    requireFiniteNumber,
-    requireInteger
-} from '../utils/numeric-contracts.js';
+import { requireFiniteComplex, requireFiniteNumber, requireFiniteRange, requireInteger } from '../utils/numeric-contracts.js';
 
 const wasmUrl = new URL('../../native/build/complex_engine.wasm', import.meta.url);
 
 async function loadBytes() {
     if (wasmUrl.protocol === 'file:') {
-        const nodeFileSystemModule = 'node:fs/promises';
-        const { readFile } = await import(/* @vite-ignore */ nodeFileSystemModule);
-        return readFile(wasmUrl);
+        const mod = 'node:fs/promises';
+        return (await import(/* @vite-ignore */ mod)).readFile(wasmUrl);
     }
-    const response = await fetch(wasmUrl, { cache: 'no-cache' });
-    if (!response.ok) throw new Error(`Native complex engine failed to load: HTTP ${response.status}`);
-    return response.arrayBuffer();
+    const res = await fetch(wasmUrl, { cache: 'no-cache' });
+    if (!res.ok) throw new Error(`Native complex engine failed to load: HTTP ${res.status}`);
+    return res.arrayBuffer();
 }
 
 let wasmMemory = null;
 const wasi = {
-    fd_close() { return 0; },
-    fd_seek(_fd, _offsetLow, _offsetHigh, _whence, newOffset) {
+    fd_close: () => 0,
+    fd_seek(_fd, _lo, _hi, _whence, newOffset) {
         if (wasmMemory && newOffset) new DataView(wasmMemory.buffer).setBigUint64(newOffset, 0n, true);
         return 0;
     },
-    fd_write(_fd, iovecs, iovecCount, written) {
+    fd_write(_fd, iovecs, count, written) {
         if (!wasmMemory) return 8;
         const view = new DataView(wasmMemory.buffer);
-        let byteCount = 0;
-        for (let index = 0; index < iovecCount; index += 1) {
-            byteCount += view.getUint32(iovecs + index * 8 + 4, true);
-        }
-        view.setUint32(written, byteCount, true);
+        let bytes = 0;
+        for (let i = 0; i < count; i++) bytes += view.getUint32(iovecs + i * 8 + 4, true);
+        view.setUint32(written, bytes, true);
         return 0;
     }
 };
+
 const { instance } = await WebAssembly.instantiate(await loadBytes(), {
     env: { emscripten_notify_memory_growth() {} },
     wasi_snapshot_preview1: wasi
@@ -43,82 +37,15 @@ const { instance } = await WebAssembly.instantiate(await loadBytes(), {
 const wasm = instance.exports;
 wasmMemory = wasm.memory;
 wasm._initialize();
-
 if (wasm.ce_abi_version() !== 3) {
     throw new Error(`Unsupported native complex engine ABI ${wasm.ce_abi_version()}.`);
 }
 
-export const NATIVE_FUNCTION_IDS = Object.freeze({
-    c: 0,
-    cos: 1,
-    sin: 2,
-    tan: 3,
-    sec: 4,
-    exp: 5,
-    ln: 6,
-    sinh: 7,
-    tanh: 8,
-    asin: 9,
-    atan: 10,
-    gamma: 11,
-    loggamma: 12,
-    bessel: 13,
-    power: 14,
-    mobius: 15,
-    zeta: 16,
-    polynomial: 17,
-    algebraic_chaining: 18,
-    identity: 19
+const NATIVE_FUNCTION_IDS = Object.freeze({
+    c: 0, cos: 1, sin: 2, tan: 3, sec: 4, exp: 5, ln: 6, sinh: 7, tanh: 8,
+    asin: 9, atan: 10, gamma: 11, loggamma: 12, bessel: 13, power: 14,
+    mobius: 15, zeta: 16, polynomial: 17, algebraic_chaining: 18, identity: 19
 });
-
-const MAP_CONFIG_SIZE = 328;
-const FUNCTION_CONFIG_OFFSET = 16;
-const FUNCTION_POLYNOMIAL_PTR = FUNCTION_CONFIG_OFFSET + 112;
-const FUNCTION_POLYNOMIAL_COUNT = FUNCTION_CONFIG_OFFSET + 116;
-const FUNCTION_FRACTIONAL_POWER = FUNCTION_CONFIG_OFFSET + 120;
-const FUNCTION_BRANCH_ANGLE = FUNCTION_CONFIG_OFFSET + 128;
-const FUNCTION_BRANCH_RAY = FUNCTION_CONFIG_OFFSET + 136;
-const FUNCTION_ZETA_CONTINUATION = FUNCTION_CONFIG_OFFSET + 140;
-const FUNCTION_TERMS_PTR = FUNCTION_CONFIG_OFFSET + 144;
-const FUNCTION_TERMS_COUNT = FUNCTION_CONFIG_OFFSET + 148;
-const FUNCTION_FACTORS_PTR = FUNCTION_CONFIG_OFFSET + 152;
-const FUNCTION_FACTORS_COUNT = FUNCTION_CONFIG_OFFSET + 156;
-const FUNCTION_EXPRESSION_PTR = FUNCTION_CONFIG_OFFSET + 160;
-const FUNCTION_EXPRESSION_COUNT = FUNCTION_CONFIG_OFFSET + 164;
-const MAP_TAYLOR_PTR = 184;
-const MAP_TAYLOR_COUNT = 188;
-const MAP_TAYLOR_CENTER = 192;
-const MAP_TAYLOR_RADIUS_SQ = 208;
-const MAP_USE_TAYLOR = 216;
-const MAP_DYNAMIC_POINT_PTR = 224;
-const MAP_DYNAMIC_POINT_COUNT = 228;
-const MAP_DYNAMIC_TERM_PTR = 232;
-const MAP_DYNAMIC_TERM_COUNT = 236;
-const MAP_DYNAMIC_VARIABLES_PTR = 240;
-const MAP_DYNAMIC_FLAGS_PTR = 244;
-const MAP_DYNAMIC_VARIABLE_COUNT = 248;
-const MAP_DYNAMIC_SOURCE_COUNT = 252;
-const MAP_DYNAMIC_REDUCTION = 256;
-const MAP_DYNAMIC_INVALID_POLICY = 260;
-const MAP_CHAIN_SEED = 312;
-
-const EXPRESSION_OPS = Object.freeze({
-    constant: 0, z: 1, c: 2, add: 3, subtract: 4, multiply: 5, divide: 6,
-    power: 7, negate: 8, call: 9, conjugate: 10, absolute: 11, argument: 12,
-    real: 13, imaginary: 14
-});
-
-const GENERIC_EXPRESSION_OPS = Object.freeze({
-    ...EXPRESSION_OPS,
-    variable: 15, not: 16, factorial: 17,
-    equal: 18, notEqual: 19, less: 20, lessEqual: 21, greater: 22, greaterEqual: 23,
-    truth: 24, jumpFalse: 25, jumpTrue: 26, jump: 27,
-    floor: 28, ceil: 29, round: 30, trunc: 31, sign: 32,
-    min: 33, max: 34, mod: 35, gcd: 36, isPrime: 37,
-    complex: 38, bessel: 39, selected: 40, sqrt: 41
-});
-
-const NATIVE_EXPRESSION_CONSTANTS = new Set(['i', 'pi', 'e', 'true', 'false']);
 
 export const EXPRESSION_ERROR_MESSAGES = Object.freeze({
     1: 'Invalid native expression program',
@@ -132,97 +59,241 @@ export const EXPRESSION_ERROR_MESSAGES = Object.freeze({
     9: 'Expression result is undefined or outside the supported numeric range'
 });
 
-function normalizeExpressionNode(node) {
+// C ABI layout offsets for MapConfig (size 328 bytes)
+const MAP_CONFIG_SIZE = 328;
+const OFF = Object.freeze({
+    fnBase: 16, polyPtr: 128, polyCount: 132, fracPower: 136, branchAngle: 144,
+    branchRay: 152, zetaCont: 156, termsPtr: 160, termsCount: 164, factorsPtr: 168,
+    factorsCount: 172, exprPtr: 176, exprCount: 180, taylorPtr: 184, taylorCount: 188,
+    taylorCenter: 192, taylorRadSq: 208, useTaylor: 216, dynPtPtr: 224, dynPtCount: 228,
+    dynTermPtr: 232, dynTermCount: 236, dynVarPtr: 240, dynFlagsPtr: 244, dynVarCount: 248,
+    dynSrcCount: 252, dynReduction: 256, dynInvalid: 260, chainSeed: 312
+});
+
+const OPS = Object.freeze({
+    constant: 0, z: 1, c: 2, add: 3, subtract: 4, multiply: 5, divide: 6,
+    power: 7, negate: 8, call: 9, conjugate: 10, absolute: 11, argument: 12,
+    real: 13, imaginary: 14, variable: 15, not: 16, factorial: 17,
+    equal: 18, notEqual: 19, less: 20, lessEqual: 21, greater: 22, greaterEqual: 23,
+    truth: 24, jumpFalse: 25, jumpTrue: 26, jump: 27,
+    floor: 28, ceil: 29, round: 30, trunc: 31, sign: 32,
+    min: 33, max: 34, mod: 35, gcd: 36, isPrime: 37,
+    complex: 38, bessel: 39, selected: 40, sqrt: 41
+});
+
+const CONST_VALUES = Object.freeze({
+    i: [0, 1], pi: [Math.PI, 0], e: [Math.E, 0], true: [1, 0], false: [0, 0]
+});
+const NATIVE_CONSTANTS = new Set(Object.keys(CONST_VALUES));
+
+const BINARY_OPS = Object.freeze({
+    '+': OPS.add, '-': OPS.subtract, '*': OPS.multiply, '/': OPS.divide, '^': OPS.power,
+    '==': OPS.equal, '!=': OPS.notEqual, '<': OPS.less, '<=': OPS.lessEqual,
+    '>': OPS.greater, '>=': OPS.greaterEqual
+});
+
+const ALGEBRAIC_CALL_OPS = Object.freeze({
+    conj: OPS.conjugate, abs: OPS.absolute, arg: OPS.argument,
+    re: OPS.real, im: OPS.imaginary, sqrt: OPS.sqrt
+});
+
+const GENERIC_CALL_OPS = Object.freeze({
+    ...ALGEBRAIC_CALL_OPS,
+    floor: OPS.floor, ceil: OPS.ceil, round: OPS.round, trunc: OPS.trunc, sign: OPS.sign,
+    mod: OPS.mod, gcd: OPS.gcd, factorial: OPS.factorial, isPrime: OPS.isPrime,
+    complex: OPS.complex, min: OPS.min, max: OPS.max
+});
+
+const SOURCE_KINDS = Object.freeze({
+    naturals: 0, integers: 0, arithmetic: 0, geometric: 2, harmonic: 3,
+    primes: 4, gaussian_integers: 5, gaussian_primes: 6, expression: 7
+});
+const INPUT_SHAPES = Object.freeze({
+    grid_cartesian: 0, grid_polar: 1, grid_logpolar: 2, grid_logcartesian: 3,
+    grid_dots: 4, line: 7, circle: 8, ellipse: 9
+});
+const CONTOUR_COMPONENTS = Object.freeze({ real: 0, imaginary: 1, imag: 1, magnitude: 2, phase: 3 });
+const SIGNAL_TYPES = Object.freeze({
+    sine: 0, cosine: 1, square: 2, sawtooth: 3, triangle: 4, am: 5, fm: 6, chirp: 7,
+    damped_sine: 8, exponential: 9, gaussian: 10, pulse: 11, harmonics: 12, beat: 13, noise: 14
+});
+const LAPLACE_FUNCTIONS = Object.freeze({
+    step: 0, exponential: 1, sine: 2, cosine: 3, damped_sine: 4, damped_cosine: 5,
+    ramp: 6, impulse: 7, exponential_sine: 8, underdamped: 9, critically_damped: 10, overdamped: 11
+});
+
+// ---------------------------------------------------------------------------
+// Memory & validation primitives
+// ---------------------------------------------------------------------------
+const textEncoder = new TextEncoder();
+let cachedBuf = null;
+let cachedView = null;
+
+function memoryView() {
+    const buf = wasm.memory.buffer;
+    if (buf !== cachedBuf) { cachedBuf = buf; cachedView = new DataView(buf); }
+    return cachedView;
+}
+
+function copyWasm(Type, ptr, len) {
+    return len ? new Type(wasm.memory.buffer, ptr, len).slice() : new Type();
+}
+
+function complexParts(value, defRe, defIm) {
+    const re = typeof value?.re === 'number' ? value.re : Number(value?.re);
+    const im = typeof value?.im === 'number' ? value.im : Number(value?.im);
+    if (Number.isFinite(re) && Number.isFinite(im)) return [re, im];
+    if (defRe !== undefined && defIm !== undefined) return [defRe, defIm];
+    throw new Error('Native complex input requires finite real and imaginary components.');
+}
+
+function writeComplex(view, offset, value, defRe, defIm) {
+    const [re, im] = complexParts(value, defRe, defIm);
+    view.setFloat64(offset, re, true);
+    view.setFloat64(offset + 8, im, true);
+}
+
+function readComplexAt(view, offset) {
+    return { re: view.getFloat64(offset, true), im: view.getFloat64(offset + 8, true) };
+}
+
+function readComplexObjects(ptr, count) {
+    const src = new Float64Array(wasm.memory.buffer, ptr, count * 2);
+    const out = new Array(count);
+    for (let i = 0, j = 0; i < count; i++, j += 2) out[i] = { re: src[j], im: src[j + 1] };
+    return out;
+}
+
+function writePointBuffer(ptr, points, allowNaN = false) {
+    const dst = new Float64Array(wasm.memory.buffer, ptr, points.length * 2);
+    for (let i = 0, j = 0; i < points.length; i++, j += 2) {
+        const p = points[i];
+        const re = typeof p?.re === 'number' ? p.re : Number(p?.re);
+        const im = typeof p?.im === 'number' ? p.im : Number(p?.im);
+        if (Number.isFinite(re) && Number.isFinite(im)) {
+            dst[j] = re; dst[j + 1] = im;
+        } else if (allowNaN) {
+            dst[j] = NaN; dst[j + 1] = NaN;
+        } else {
+            throw new Error('Native complex input requires finite real and imaginary components.');
+        }
+    }
+}
+
+function requireBool(v, label) {
+    if (typeof v !== 'boolean') throw new Error(`${label} must be boolean.`);
+    return v;
+}
+
+const requireRange = (range, label) => requireFiniteRange(range, label);
+
+function requireIntIn(val, min, max, label) {
+    const n = requireInteger(val, label);
+    if (n < min || n > max) throw new Error(`${label} must be between ${min} and ${max}.`);
+    return n;
+}
+
+function requirePosNum(val, label) {
+    const n = requireFiniteNumber(val, label);
+    if (n <= 0) throw new Error(`${label} must be positive.`);
+    return n;
+}
+
+function requirePalette(palette, label) {
+    if (!(palette instanceof Float32Array) || palette.length < 6 || palette.length % 3 ||
+        !palette.every(v => Number.isFinite(v) && v >= 0 && v <= 1)) {
+        throw new Error(`${label} requires a normalized RGB Float32 palette.`);
+    }
+}
+
+function checkStatus(status, label, allowNonNeg = false) {
+    if (allowNonNeg ? status < 0 : status !== 0) {
+        throw new Error(`${label} failed with status ${status}.`);
+    }
+    return status;
+}
+
+function withArena(work) {
+    const ptrs = [];
+    const alloc = size => {
+        const p = wasm.ce_alloc(size);
+        if (!p) throw new Error(`Native complex engine could not allocate ${size} bytes.`);
+        ptrs.push(p);
+        return p;
+    };
+    const arena = {
+        alloc,
+        cstr(str) {
+            const bytes = textEncoder.encode(String(str));
+            const p = alloc(bytes.length + 1);
+            const dst = new Uint8Array(wasm.memory.buffer, p, bytes.length + 1);
+            dst.set(bytes);
+            dst[bytes.length] = 0;
+            return p;
+        },
+        typed(Type, data) {
+            const p = alloc(data.byteLength);
+            new Type(wasm.memory.buffer, p, data.length).set(data);
+            return p;
+        },
+        points(pts, allowNaN = false) {
+            if (!pts.length) return 0;
+            const p = alloc(pts.length * 16);
+            writePointBuffer(p, pts, allowNaN);
+            return p;
+        },
+        instructions(program) {
+            if (!program) return 0;
+            const list = Array.isArray(program) ? program : program.instructions;
+            if (!Array.isArray(list)) throw new Error('Native expression programs require an instruction array.');
+            if (!list.length) return 0;
+            const p = alloc(list.length * 24);
+            const v = memoryView();
+            list.forEach((ins, i) => {
+                const o = p + i * 24;
+                v.setUint32(o, requireInteger(ins.opcode, `Native instruction ${i} opcode`), true);
+                v.setUint32(o + 4, requireInteger(ins.argument, `Native instruction ${i} argument`), true);
+                v.setFloat64(o + 8, requireFiniteNumber(ins.re, `Native instruction ${i} real operand`), true);
+                v.setFloat64(o + 16, requireFiniteNumber(ins.im, `Native instruction ${i} imaginary operand`), true);
+            });
+            return p;
+        },
+        mapConfig(options) {
+            const p = alloc(MAP_CONFIG_SIZE);
+            writeMapConfig(p, options, arena);
+            return p;
+        },
+        optionalMap(options) {
+            return options.mapPoints ? arena.mapConfig(options.mapOptions) : 0;
+        }
+    };
+    try {
+        return work(arena);
+    } finally {
+        for (let i = ptrs.length - 1; i >= 0; i--) wasm.ce_free(ptrs[i]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression compilation (unified AST compiler for algebraic & generic modes)
+// ---------------------------------------------------------------------------
+function normalizeNode(node) {
     if (typeof node === 'number') return { type: 'literal', value: { re: node, im: 0 } };
     if (typeof node === 'string') return { type: 'variable', name: node };
     if (!node || typeof node !== 'object') throw new Error('Invalid native expression node.');
     if (node.type === 'number') return { type: 'literal', value: { re: Number(node.value), im: 0 } };
     if (node.op && node.left !== undefined && node.right !== undefined && !node.type) {
-        return {
-            type: 'binary', op: node.op,
-            left: normalizeExpressionNode(node.left),
-            right: normalizeExpressionNode(node.right)
-        };
+        return { type: 'binary', op: node.op, left: normalizeNode(node.left), right: normalizeNode(node.right) };
     }
     return node;
 }
 
-function nativeLiteral(value, label) {
-    if (typeof value === 'number') return { re: requireFiniteNumber(value, label), im: 0 };
-    return requireFiniteComplex(value, label);
-}
-
-function parseNativeExpression(source) {
-    if (source === 'z') return [];
-    if (source === null || source === undefined || source === '') {
-        throw new Error('Native algebraic evaluation requires an explicit z expression.');
+function functionIdFor(name) {
+    const id = NATIVE_FUNCTION_IDS[name === 'log' ? 'ln' : name];
+    if (id === undefined || id === NATIVE_FUNCTION_IDS.algebraic_chaining) {
+        throw new Error(`Unsupported native expression function: ${name}`);
     }
-    if (typeof source !== 'string') return compileNativeExpression(normalizeExpressionNode(source));
-    return compileNativeExpression(parseExpression(source));
-}
-
-function compileNativeExpression(root) {
-    const instructions = [];
-    const emit = (opcode, argument = 0, re = 0, im = 0) => instructions.push({ opcode, argument, re, im });
-    const visit = rawNode => {
-        const node = normalizeExpressionNode(rawNode);
-        switch (node.type) {
-            case 'literal':
-                {
-                    const value = nativeLiteral(node.value, 'Native expression literal');
-                    emit(EXPRESSION_OPS.constant, 0, value.re, value.im);
-                }
-                return;
-            case 'variable':
-                if (node.name === 'z') emit(EXPRESSION_OPS.z);
-                else if (node.name === 'c') emit(EXPRESSION_OPS.c);
-                else if (node.name === 'i') emit(EXPRESSION_OPS.constant, 0, 0, 1);
-                else if (node.name === 'pi') emit(EXPRESSION_OPS.constant, 0, Math.PI, 0);
-                else if (node.name === 'e') emit(EXPRESSION_OPS.constant, 0, Math.E, 0);
-                else throw new Error(`Unsupported native expression variable: ${node.name}`);
-                return;
-            case 'group':
-                visit(node.expression);
-                return;
-            case 'unary':
-                visit(node.argument);
-                if (node.op === '-') emit(EXPRESSION_OPS.negate);
-                else if (node.op !== '+') throw new Error(`Unsupported native unary operator: ${node.op}`);
-                return;
-            case 'binary': {
-                visit(node.left); visit(node.right);
-                const opcode = ({
-                    '+': EXPRESSION_OPS.add, '-': EXPRESSION_OPS.subtract,
-                    '*': EXPRESSION_OPS.multiply, '/': EXPRESSION_OPS.divide,
-                    '^': EXPRESSION_OPS.power
-                })[node.op];
-                if (opcode === undefined) throw new Error(`Unsupported native binary operator: ${node.op}`);
-                emit(opcode);
-                return;
-            }
-            case 'call': {
-                if (!Array.isArray(node.args) || node.args.length !== 1) {
-                    throw new Error(`Native function ${node.name} requires one argument here.`);
-                }
-                visit(node.args[0]);
-                const special = ({ conj: EXPRESSION_OPS.conjugate, abs: EXPRESSION_OPS.absolute,
-                    arg: EXPRESSION_OPS.argument, re: EXPRESSION_OPS.real, im: EXPRESSION_OPS.imaginary,
-                    sqrt: GENERIC_EXPRESSION_OPS.sqrt })[node.name];
-                if (special !== undefined) emit(special);
-                else {
-                    const functionId = NATIVE_FUNCTION_IDS[node.name === 'log' ? 'ln' : node.name];
-                    if (functionId === undefined || functionId === NATIVE_FUNCTION_IDS.algebraic_chaining) {
-                        throw new Error(`Unsupported native expression function: ${node.name}`);
-                    }
-                    emit(EXPRESSION_OPS.call, functionId);
-                }
-                return;
-            }
-            default: throw new Error(`Unsupported native expression node: ${node.type}`);
-        }
-    };
-    visit(root);
-    return instructions;
+    return id;
 }
 
 function expressionReturnsBoolean(node) {
@@ -238,905 +309,352 @@ function expressionReturnsBoolean(node) {
     return false;
 }
 
-export function compileNativeExpressionProgram(root, variableNames) {
-    if (!Array.isArray(variableNames)) throw new Error('Native expression variable names must be an array.');
-    variableNames.forEach((name, index) => {
-        if (typeof name !== 'string' || !name) throw new Error(`Native expression variable ${index} is invalid.`);
-    });
-    const variables = variableNames.filter(name => !NATIVE_EXPRESSION_CONSTANTS.has(name));
-    if (new Set(variables).size !== variables.length) {
-        throw new Error('Native expression variable names must be unique.');
-    }
-    const slots = new Map(variables.map((name, index) => [name, index]));
+function compileAst(root, slots = null) {
+    const generic = slots !== null;
     const instructions = [];
-    const emit = (opcode, argument = 0, re = 0, im = 0) => {
-        instructions.push({ opcode, argument, re, im });
-        return instructions.length - 1;
-    };
-    const patchJump = (index, target) => { instructions[index].argument = target; };
-    const visit = rawNode => {
-        const node = normalizeExpressionNode(rawNode);
+    const emit = (opcode, argument = 0, re = 0, im = 0) => (instructions.push({ opcode, argument, re, im }), instructions.length - 1);
+
+    const visit = raw => {
+        const node = normalizeNode(raw);
         switch (node.type) {
             case 'literal': {
-                if (typeof node.value === 'boolean') emit(GENERIC_EXPRESSION_OPS.constant, 0, node.value ? 1 : 0, 0);
-                else {
-                    const value = nativeLiteral(node.value, 'Native generic-expression literal');
-                    emit(GENERIC_EXPRESSION_OPS.constant, 0, value.re, value.im);
+                if (generic && typeof node.value === 'boolean') {
+                    emit(OPS.constant, 0, node.value ? 1 : 0, 0);
+                } else {
+                    const v = typeof node.value === 'number'
+                        ? { re: requireFiniteNumber(node.value, 'Native expression literal'), im: 0 }
+                        : requireFiniteComplex(node.value, 'Native expression literal');
+                    emit(OPS.constant, 0, v.re, v.im);
                 }
                 return;
             }
             case 'variable': {
-                if (node.name === 'i') emit(GENERIC_EXPRESSION_OPS.constant, 0, 0, 1);
-                else if (node.name === 'pi') emit(GENERIC_EXPRESSION_OPS.constant, 0, Math.PI, 0);
-                else if (node.name === 'e') emit(GENERIC_EXPRESSION_OPS.constant, 0, Math.E, 0);
-                else if (node.name === 'true') emit(GENERIC_EXPRESSION_OPS.constant, 0, 1, 0);
-                else if (node.name === 'false') emit(GENERIC_EXPRESSION_OPS.constant, 0, 0, 0);
-                else {
+                if (!generic && (node.name === 'z' || node.name === 'c')) {
+                    emit(node.name === 'z' ? OPS.z : OPS.c);
+                    return;
+                }
+                const c = CONST_VALUES[node.name];
+                if (c && (generic || (node.name !== 'true' && node.name !== 'false'))) {
+                    emit(OPS.constant, 0, c[0], c[1]);
+                    return;
+                }
+                if (generic) {
                     const slot = slots.get(node.name);
                     if (slot === undefined) throw new Error(`Unknown native expression variable: ${node.name}`);
-                    emit(GENERIC_EXPRESSION_OPS.variable, slot);
+                    emit(OPS.variable, slot);
+                    return;
                 }
-                return;
+                throw new Error(`Unsupported native expression variable: ${node.name}`);
             }
-            case 'group': visit(node.expression); return;
+            case 'group':
+                visit(node.expression);
+                return;
             case 'unary':
                 visit(node.argument);
-                if (node.op === '-') emit(GENERIC_EXPRESSION_OPS.negate);
-                else if (node.op === '!') emit(GENERIC_EXPRESSION_OPS.not);
+                if (node.op === '-') emit(OPS.negate);
+                else if (generic && node.op === '!') emit(OPS.not);
                 else if (node.op !== '+') throw new Error(`Unsupported native unary operator: ${node.op}`);
                 return;
             case 'postfix':
+                if (!generic) throw new Error(`Unsupported native expression node: ${node.type}`);
                 visit(node.argument);
-                emit(GENERIC_EXPRESSION_OPS.factorial);
+                emit(OPS.factorial);
                 return;
             case 'binary': {
-                if (node.op === '&&' || node.op === '||') {
+                if (generic && (node.op === '&&' || node.op === '||')) {
                     visit(node.left);
-                    const branch = emit(node.op === '&&'
-                        ? GENERIC_EXPRESSION_OPS.jumpFalse
-                        : GENERIC_EXPRESSION_OPS.jumpTrue);
+                    const branch = emit(node.op === '&&' ? OPS.jumpFalse : OPS.jumpTrue);
                     visit(node.right);
-                    emit(GENERIC_EXPRESSION_OPS.truth);
-                    const done = emit(GENERIC_EXPRESSION_OPS.jump);
-                    patchJump(branch, instructions.length);
-                    emit(GENERIC_EXPRESSION_OPS.constant, 0, node.op === '&&' ? 0 : 1, 0);
-                    patchJump(done, instructions.length);
+                    emit(OPS.truth);
+                    const done = emit(OPS.jump);
+                    instructions[branch].argument = instructions.length;
+                    emit(OPS.constant, 0, node.op === '&&' ? 0 : 1, 0);
+                    instructions[done].argument = instructions.length;
                     return;
                 }
-                visit(node.left); visit(node.right);
-                const opcode = ({
-                    '+': GENERIC_EXPRESSION_OPS.add, '-': GENERIC_EXPRESSION_OPS.subtract,
-                    '*': GENERIC_EXPRESSION_OPS.multiply, '/': GENERIC_EXPRESSION_OPS.divide,
-                    '^': GENERIC_EXPRESSION_OPS.power, '==': GENERIC_EXPRESSION_OPS.equal,
-                    '!=': GENERIC_EXPRESSION_OPS.notEqual, '<': GENERIC_EXPRESSION_OPS.less,
-                    '<=': GENERIC_EXPRESSION_OPS.lessEqual, '>': GENERIC_EXPRESSION_OPS.greater,
-                    '>=': GENERIC_EXPRESSION_OPS.greaterEqual
-                })[node.op];
-                if (opcode === undefined) throw new Error(`Unsupported native binary operator: ${node.op}`);
-                emit(opcode);
+                visit(node.left);
+                visit(node.right);
+                const op = BINARY_OPS[node.op];
+                if (op === undefined || (!generic && op > OPS.power)) {
+                    throw new Error(`Unsupported native binary operator: ${node.op}`);
+                }
+                emit(op);
                 return;
             }
             case 'conditional': {
+                if (!generic) throw new Error(`Unsupported native expression node: ${node.type}`);
                 visit(node.test);
-                const alternate = emit(GENERIC_EXPRESSION_OPS.jumpFalse);
+                const alt = emit(OPS.jumpFalse);
                 visit(node.consequent);
-                const done = emit(GENERIC_EXPRESSION_OPS.jump);
-                patchJump(alternate, instructions.length);
+                const done = emit(OPS.jump);
+                instructions[alt].argument = instructions.length;
                 visit(node.alternate);
-                patchJump(done, instructions.length);
+                instructions[done].argument = instructions.length;
                 return;
             }
             case 'call': {
                 if (!Array.isArray(node.args)) throw new Error(`Native function ${node.name} requires an argument array.`);
                 const name = node.name === 'log' ? 'ln' : node.name;
-                if (['selected', 'selectedFunction', 'f'].includes(name)) {
-                    if (node.args.length !== 1) throw new Error(`${node.name} requires one argument.`);
-                    visit(node.args[0]); emit(GENERIC_EXPRESSION_OPS.selected); return;
-                }
-                if (name === 'pow') {
-                    if (node.args.length !== 2) throw new Error('pow requires two arguments.');
-                    visit(node.args[0]); visit(node.args[1]); emit(GENERIC_EXPRESSION_OPS.power); return;
-                }
-                if (name === 'sqrt') {
-                    if (node.args.length !== 1) throw new Error('sqrt requires one argument.');
-                    visit(node.args[0]); emit(GENERIC_EXPRESSION_OPS.sqrt); return;
-                }
-                if (name === 'bessel' && node.args.length === 2) {
-                    visit(node.args[0]); visit(node.args[1]); emit(GENERIC_EXPRESSION_OPS.bessel); return;
-                }
-                const special = ({
-                    conj: GENERIC_EXPRESSION_OPS.conjugate, abs: GENERIC_EXPRESSION_OPS.absolute,
-                    arg: GENERIC_EXPRESSION_OPS.argument, re: GENERIC_EXPRESSION_OPS.real,
-                    im: GENERIC_EXPRESSION_OPS.imaginary, floor: GENERIC_EXPRESSION_OPS.floor,
-                    ceil: GENERIC_EXPRESSION_OPS.ceil, round: GENERIC_EXPRESSION_OPS.round,
-                    trunc: GENERIC_EXPRESSION_OPS.trunc, sign: GENERIC_EXPRESSION_OPS.sign,
-                    mod: GENERIC_EXPRESSION_OPS.mod, gcd: GENERIC_EXPRESSION_OPS.gcd,
-                    factorial: GENERIC_EXPRESSION_OPS.factorial, isPrime: GENERIC_EXPRESSION_OPS.isPrime,
-                    complex: GENERIC_EXPRESSION_OPS.complex, min: GENERIC_EXPRESSION_OPS.min,
-                    max: GENERIC_EXPRESSION_OPS.max
-                })[name];
-                if (special !== undefined) {
-                    for (const argument of node.args) visit(argument);
-                    emit(special, ['complex', 'min', 'max'].includes(name) ? node.args.length : 0);
-                    return;
+                if (generic) {
+                    if (name === 'selected' || name === 'selectedFunction' || name === 'f') {
+                        if (node.args.length !== 1) throw new Error(`${node.name} requires one argument.`);
+                        visit(node.args[0]); emit(OPS.selected); return;
+                    }
+                    if (name === 'pow') {
+                        if (node.args.length !== 2) throw new Error('pow requires two arguments.');
+                        visit(node.args[0]); visit(node.args[1]); emit(OPS.power); return;
+                    }
+                    if (name === 'bessel' && node.args.length === 2) {
+                        visit(node.args[0]); visit(node.args[1]); emit(OPS.bessel); return;
+                    }
+                    const special = GENERIC_CALL_OPS[name];
+                    if (special !== undefined) {
+                        if (name === 'sqrt' && node.args.length !== 1) throw new Error('sqrt requires one argument.');
+                        for (const arg of node.args) visit(arg);
+                        emit(special, name === 'complex' || name === 'min' || name === 'max' ? node.args.length : 0);
+                        return;
+                    }
+                } else {
+                    if (node.args.length !== 1) throw new Error(`Native function ${node.name} requires one argument here.`);
+                    const special = ALGEBRAIC_CALL_OPS[name];
+                    if (special !== undefined) { visit(node.args[0]); emit(special); return; }
                 }
                 if (node.args.length !== 1) throw new Error(`Native function ${node.name} requires one argument.`);
                 visit(node.args[0]);
-                const functionId = NATIVE_FUNCTION_IDS[name];
-                if (functionId === undefined || functionId === NATIVE_FUNCTION_IDS.algebraic_chaining) {
-                    throw new Error(`Unsupported native expression function: ${node.name}`);
-                }
-                emit(GENERIC_EXPRESSION_OPS.call, functionId);
+                emit(OPS.call, functionIdFor(name));
                 return;
             }
-            default: throw new Error(`Unsupported native expression node: ${node.type}`);
+            default:
+                throw new Error(`Unsupported native expression node: ${node.type}`);
         }
     };
     visit(root);
+    return instructions;
+}
+
+export function compileNativeExpressionProgram(root, variableNames) {
+    if (!Array.isArray(variableNames)) throw new Error('Native expression variable names must be an array.');
+    variableNames.forEach((n, i) => {
+        if (typeof n !== 'string' || !n) throw new Error(`Native expression variable ${i} is invalid.`);
+    });
+    const variables = variableNames.filter(n => !NATIVE_CONSTANTS.has(n));
+    if (new Set(variables).size !== variables.length) {
+        throw new Error('Native expression variable names must be unique.');
+    }
+    const instructions = compileAst(root, new Map(variables.map((n, i) => [n, i])));
     return Object.freeze({ instructions, variableNames: variables, resultBoolean: expressionReturnsBoolean(root) });
 }
 
-export function compileNativeDynamicAggregate(aggregate) {
-    if (!aggregate || !Array.isArray(aggregate.sourceRecords)) {
-        throw new Error('Native dynamic aggregate requires source records.');
-    }
-    if (typeof aggregate.pointExpression !== 'string' || !aggregate.pointExpression.trim()) {
+export function compileNativeDynamicAggregate(agg) {
+    if (!agg || !Array.isArray(agg.sourceRecords)) throw new Error('Native dynamic aggregate requires source records.');
+    if (typeof agg.pointExpression !== 'string' || !agg.pointExpression.trim()) {
         throw new Error('Native dynamic aggregate requires a point expression.');
     }
-    if (!aggregate.term || (aggregate.term.kind !== 'expression' && aggregate.term.kind !== 'selected-function')) {
+    if (!agg.term || (agg.term.kind !== 'expression' && agg.term.kind !== 'selected-function')) {
         throw new Error('Native dynamic aggregate requires an explicit term kind.');
     }
-    if (aggregate.term.kind === 'expression' &&
-        (typeof aggregate.term.expression !== 'string' || !aggregate.term.expression.trim())) {
+    if (agg.term.kind === 'expression' && (typeof agg.term.expression !== 'string' || !agg.term.expression.trim())) {
         throw new Error('Native dynamic aggregate requires a term expression.');
     }
-    if (!Array.isArray(aggregate.bindings) || !aggregate.bindingSeries ||
-        typeof aggregate.bindingSeries !== 'object') {
+    if (!Array.isArray(agg.bindings) || !agg.bindingSeries || typeof agg.bindingSeries !== 'object') {
         throw new Error('Native dynamic aggregate requires explicit bindings and series.');
     }
-    if (aggregate.reductionKind !== 'none' && aggregate.reductionKind !== 'sum' && aggregate.reductionKind !== 'product') {
-        throw new Error(`Unsupported native aggregate reduction: ${aggregate.reductionKind}.`);
-    }
-    if (aggregate.invalidPolicy !== 'stop' && aggregate.invalidPolicy !== 'skip') {
-        throw new Error(`Unsupported native aggregate invalid policy: ${aggregate.invalidPolicy}.`);
-    }
-    const pointSource = aggregate.pointExpression;
-    const termSource = aggregate.term?.kind === 'selected-function'
-        ? 'selected(z)'
-        : aggregate.term.expression;
-    const pointAst = parseExpression(pointSource);
-    const termAst = parseExpression(termSource);
-    const names = new Set([
+    const reduction = ({ none: 0, sum: 1, product: 2 })[agg.reductionKind];
+    if (reduction === undefined) throw new Error(`Unsupported native aggregate reduction: ${agg.reductionKind}.`);
+    const invalidPolicy = ({ stop: 0, skip: 1 })[agg.invalidPolicy];
+    if (invalidPolicy === undefined) throw new Error(`Unsupported native aggregate invalid policy: ${agg.invalidPolicy}.`);
+
+    const pointAst = parseExpression(agg.pointExpression);
+    const termAst = parseExpression(agg.term.kind === 'selected-function' ? 'selected(z)' : agg.term.expression);
+    const variableNames = Array.from(new Set([
         ...collectExpressionDependencies(pointAst).variables,
         ...collectExpressionDependencies(termAst).variables
-    ]);
-    const variableNames = Array.from(names)
-        .filter(name => !NATIVE_EXPRESSION_CONSTANTS.has(name));
-    const pointProgram = compileNativeExpressionProgram(pointAst, variableNames);
-    const termProgram = compileNativeExpressionProgram(termAst, variableNames);
-    const bindings = new Map(aggregate.bindings.map((binding, index) => {
-        if (!binding || typeof binding.symbol !== 'string' || !binding.symbol) {
-            throw new Error(`Native aggregate binding ${index} requires a symbol.`);
-        }
-        return [binding.symbol, binding];
+    ])).filter(n => !NATIVE_CONSTANTS.has(n));
+
+    const bindings = new Map(agg.bindings.map((b, i) => {
+        if (!b || typeof b.symbol !== 'string' || !b.symbol) throw new Error(`Native aggregate binding ${i} requires a symbol.`);
+        return [b.symbol, b];
     }));
-    const bindingSeries = aggregate.bindingSeries;
-    const variableFlags = variableNames.map(name => {
-        if (name === 's' || name === 'c') return 1;
-        if (name === 'z') return 3;
-        const kind = bindings.get(name)?.kind;
-        if (kind === 'parameter') return 1;
-        if (kind === 'parameter_real') return 2;
-        return 0;
-    });
-    const variables = aggregate.sourceRecords.map((record, index) => variableNames.map(name => {
-        if (name === 'd') return record.domainValue;
-        if (name === 'j') {
-            if (!Number.isFinite(record.ordinal)) throw new Error(`Native aggregate record ${index} has invalid ordinal.`);
-            return { re: Number(record.ordinal), im: 0 };
+    const variableFlags = variableNames.map(n =>
+        n === 'z' ? 3 : (n === 's' || n === 'c') ? 1 : ({ parameter: 1, parameter_real: 2 })[bindings.get(n)?.kind] ?? 0
+    );
+    const variables = agg.sourceRecords.map((rec, idx) => variableNames.map(n => {
+        if (n === 'd') return rec.domainValue;
+        if (n === 'j') {
+            if (!Number.isFinite(rec.ordinal)) throw new Error(`Native aggregate record ${idx} has invalid ordinal.`);
+            return { re: Number(rec.ordinal), im: 0 };
         }
-        if (name === 's' || name === 'c' || name === 'z') return { re: 0, im: 0 };
-        if (!Array.isArray(bindingSeries[name]) || bindingSeries[name][index] === undefined) {
-            throw new Error(`Native aggregate is missing binding ${name} at source index ${index}.`);
+        if (n === 's' || n === 'c' || n === 'z') return { re: 0, im: 0 };
+        if (!Array.isArray(agg.bindingSeries[n]) || agg.bindingSeries[n][idx] === undefined) {
+            throw new Error(`Native aggregate is missing binding ${n} at source index ${idx}.`);
         }
-        return bindingSeries[name][index];
+        return agg.bindingSeries[n][idx];
     }));
+
     return {
-        pointProgram,
-        termProgram,
-        variableNames,
-        variableFlags,
-        variables,
-        reduction: aggregate.reductionKind === 'none' ? 0 : aggregate.reductionKind === 'sum' ? 1 : 2,
-        invalidPolicy: aggregate.invalidPolicy === 'skip' ? 1 : 0
+        pointProgram: compileNativeExpressionProgram(pointAst, variableNames),
+        termProgram: compileNativeExpressionProgram(termAst, variableNames),
+        variableNames, variableFlags, variables, reduction, invalidPolicy
     };
 }
 
-function functionIdFor(name) {
-    const id = NATIVE_FUNCTION_IDS[name === 'log' ? 'ln' : name];
-    if (id === undefined || id === NATIVE_FUNCTION_IDS.algebraic_chaining) {
-        throw new Error(`Unsupported native algebraic function: ${name}`);
-    }
-    return id;
-}
-
-function writeAlgebraicConfig(view, pointer, options, allocations) {
+// ---------------------------------------------------------------------------
+// MapConfig marshalling
+// ---------------------------------------------------------------------------
+function writeAlgebraicConfig(view, ptr, options, arena) {
     if (!Array.isArray(options.algebraicChainingTerms)) {
         throw new Error('Native algebraic evaluation requires an explicit terms array.');
     }
-    const terms = options.algebraicChainingTerms;
     const packedTerms = [];
     const packedFactors = [];
-    for (const [termIndex, term] of terms.entries()) {
-        if (!Array.isArray(term?.factors)) throw new Error(`Native algebraic term ${termIndex} requires factors.`);
+    for (const [ti, term] of options.algebraicChainingTerms.entries()) {
+        if (!Array.isArray(term?.factors)) throw new Error(`Native algebraic term ${ti} requires factors.`);
         const factorOffset = packedFactors.length;
-        for (const [factorIndex, factor] of term.factors.entries()) {
-            if (!factor) throw new Error(`Native algebraic factor ${termIndex}:${factorIndex} is missing.`);
-            if (factor.func === 'none') break;
-            const power = Number(factor.power);
-            if (!Number.isFinite(power)) throw new Error(`Native algebraic factor ${termIndex}:${factorIndex} requires finite power.`);
+        for (const [fi, f] of term.factors.entries()) {
+            if (!f) throw new Error(`Native algebraic factor ${ti}:${fi} is missing.`);
+            if (f.func === 'none') break;
+            const power = requireFiniteNumber(f.power, `Native algebraic factor ${ti}:${fi} power`);
             packedFactors.push({
-                functionId: functionIdFor(factor.func),
-                chainedId: factor.chainedFunc && factor.chainedFunc !== 'none' ? functionIdFor(factor.chainedFunc) : -1,
-                flags: (factor.reciprocal ? 1 : 0) | (factor.log ? 2 : 0) | (factor.exp ? 4 : 0),
+                functionId: functionIdFor(f.func),
+                chainedId: f.chainedFunc && f.chainedFunc !== 'none' ? functionIdFor(f.chainedFunc) : -1,
+                flags: (f.reciprocal ? 1 : 0) | (f.log ? 2 : 0) | (f.exp ? 4 : 0),
                 power
             });
         }
-        packedTerms.push({ coefficient: term.coeff, factorOffset,
-            factorCount: packedFactors.length - factorOffset });
+        packedTerms.push({ coeff: term.coeff, factorOffset, factorCount: packedFactors.length - factorOffset });
     }
-
     if (packedTerms.length) {
-        const termsPointer = trackAlloc(allocations, packedTerms.length * 24);
-        const termsView = memoryView();
-        packedTerms.forEach((term, index) => {
-            const at = termsPointer + index * 24;
-            writeComplex(termsView, at, requireFiniteComplex(term.coefficient, `Native algebraic coefficient ${index}`));
-            termsView.setUint32(at + 16, term.factorOffset, true);
-            termsView.setUint32(at + 20, term.factorCount, true);
+        const tp = arena.alloc(packedTerms.length * 24);
+        const tv = memoryView();
+        packedTerms.forEach((t, i) => {
+            const at = tp + i * 24;
+            writeComplex(tv, at, requireFiniteComplex(t.coeff, `Native algebraic coefficient ${i}`));
+            tv.setUint32(at + 16, t.factorOffset, true);
+            tv.setUint32(at + 20, t.factorCount, true);
         });
-        view.setUint32(pointer + FUNCTION_TERMS_PTR, termsPointer, true);
-        view.setUint32(pointer + FUNCTION_TERMS_COUNT, packedTerms.length, true);
+        view.setUint32(ptr + OFF.termsPtr, tp, true);
+        view.setUint32(ptr + OFF.termsCount, packedTerms.length, true);
     }
     if (packedFactors.length) {
-        const factorsPointer = trackAlloc(allocations, packedFactors.length * 24);
-        const factorsView = memoryView();
-        packedFactors.forEach((factor, index) => {
-            const at = factorsPointer + index * 24;
-            factorsView.setUint32(at, factor.functionId, true);
-            factorsView.setInt32(at + 4, factor.chainedId, true);
-            factorsView.setUint32(at + 8, factor.flags, true);
-            factorsView.setUint32(at + 12, 0, true);
-            factorsView.setFloat64(at + 16, factor.power, true);
+        const fp = arena.alloc(packedFactors.length * 24);
+        const fv = memoryView();
+        packedFactors.forEach((f, i) => {
+            const at = fp + i * 24;
+            fv.setUint32(at, f.functionId, true);
+            fv.setInt32(at + 4, f.chainedId, true);
+            fv.setUint32(at + 8, f.flags, true);
+            fv.setUint32(at + 12, 0, true);
+            fv.setFloat64(at + 16, f.power, true);
         });
-        view.setUint32(pointer + FUNCTION_FACTORS_PTR, factorsPointer, true);
-        view.setUint32(pointer + FUNCTION_FACTORS_COUNT, packedFactors.length, true);
+        view.setUint32(ptr + OFF.factorsPtr, fp, true);
+        view.setUint32(ptr + OFF.factorsCount, packedFactors.length, true);
     }
-    const instructions = options.algebraicExpressionAst
-        ? compileNativeExpression(options.algebraicExpressionAst)
-        : parseNativeExpression(options.algebraicChainingZExpr);
-    if (instructions.length) {
-        const expressionPointer = trackAlloc(allocations, instructions.length * 24);
-        const expressionView = memoryView();
-        instructions.forEach((instruction, index) => {
-            const at = expressionPointer + index * 24;
-            expressionView.setUint32(at, instruction.opcode, true);
-            expressionView.setUint32(at + 4, instruction.argument, true);
-            expressionView.setFloat64(at + 8, instruction.re, true);
-            expressionView.setFloat64(at + 16, instruction.im, true);
-        });
-        view.setUint32(pointer + FUNCTION_EXPRESSION_PTR, expressionPointer, true);
-        view.setUint32(pointer + FUNCTION_EXPRESSION_COUNT, instructions.length, true);
+    let exprInstructions = [];
+    if (options.algebraicExpressionAst) {
+        exprInstructions = compileAst(options.algebraicExpressionAst);
+    } else if (options.algebraicChainingZExpr !== 'z') {
+        const src = options.algebraicChainingZExpr;
+        if (src === null || src === undefined || src === '') {
+            throw new Error('Native algebraic evaluation requires an explicit z expression.');
+        }
+        exprInstructions = compileAst(typeof src === 'string' ? parseExpression(src) : src);
     }
-}
-
-function complexParts(value, defaultRe, defaultIm) {
-    let re = value?.re;
-    let im = value?.im;
-    if (typeof re !== 'number') re = Number(re);
-    if (typeof im !== 'number') im = Number(im);
-    if (Number.isFinite(re) && Number.isFinite(im)) return [re, im];
-    if (defaultRe !== undefined && defaultIm !== undefined) return [defaultRe, defaultIm];
-    throw new Error('Native complex input requires finite real and imaginary components.');
-}
-
-function alloc(size) {
-    const pointer = wasm.ce_alloc(size);
-    if (!pointer) throw new Error(`Native complex engine could not allocate ${size} bytes.`);
-    return pointer;
-}
-
-function trackAlloc(allocations, size) {
-    const pointer = alloc(size);
-    allocations.push(pointer);
-    return pointer;
-}
-
-function withAllocations(work) {
-    const allocations = [];
-    const allocate = size => trackAlloc(allocations, size);
-    try {
-        return work(allocations, allocate);
-    } finally {
-        for (let index = allocations.length - 1; index >= 0; index -= 1) wasm.ce_free(allocations[index]);
+    if (exprInstructions.length) {
+        const ep = arena.instructions(exprInstructions);
+        memoryView().setUint32(ptr + OFF.exprPtr, ep, true);
+        memoryView().setUint32(ptr + OFF.exprCount, exprInstructions.length, true);
     }
 }
 
-let cachedMemoryBuffer = null;
-let cachedMemoryView = null;
-
-function memoryView() {
-    const buffer = wasm.memory.buffer;
-    if (buffer !== cachedMemoryBuffer) {
-        cachedMemoryBuffer = buffer;
-        cachedMemoryView = new DataView(buffer);
-    }
-    return cachedMemoryView;
-}
-
-function copyWasmArray(Type, pointer, length) {
-    return new Type(wasm.memory.buffer, pointer, length).slice();
-}
-
-function requireBoolean(value, label) {
-    if (typeof value !== 'boolean') throw new Error(`${label} must be boolean.`);
-    return value;
-}
-
-function requireIncreasingRange(range, label) {
-    if (!Array.isArray(range) || range.length !== 2) throw new Error(`${label} requires two endpoints.`);
-    const minimum = requireFiniteNumber(range[0], `${label} minimum`);
-    const maximum = requireFiniteNumber(range[1], `${label} maximum`);
-    if (minimum >= maximum) throw new Error(`${label} must increase.`);
-    return [minimum, maximum];
-}
-
-function requirePlanarRenderOptions(options) {
-    const scaleX = requireFiniteNumber(options.scaleX, 'Native planar x scale');
-    const scaleY = requireFiniteNumber(options.scaleY, 'Native planar y scale');
-    const renderLimit = requireFiniteNumber(options.renderLimit, 'Native planar render limit');
-    const jumpThresholdSq = requireFiniteNumber(options.jumpThresholdSq, 'Native planar jump threshold');
-    const toleranceSq = requireFiniteNumber(options.toleranceSq, 'Native planar simplification tolerance');
-    if (scaleX === 0 || scaleY === 0 || renderLimit <= 0 || jumpThresholdSq < 0 || toleranceSq < 0) {
-        throw new Error('Native planar scale, render limit, and squared tolerances are invalid.');
-    }
-    requireBoolean(options.hasBranchCuts, 'Native planar hasBranchCuts');
-    requireFiniteNumber(options.branchCutAngle, 'Native planar branch-cut angle');
-}
-
-const textEncoder = new TextEncoder();
-
-function writeCString(value, allocations) {
-    const bytes = textEncoder.encode(String(value));
-    const pointer = alloc(bytes.length + 1);
-    allocations.push(pointer);
-    const target = new Uint8Array(wasm.memory.buffer, pointer, bytes.length + 1);
-    target.set(bytes);
-    target[bytes.length] = 0;
-    return pointer;
-}
-
-function writeComplex(view, offset, value, defaultRe, defaultIm) {
-    const [re, im] = complexParts(value, defaultRe, defaultIm);
-    view.setFloat64(offset, re, true);
-    view.setFloat64(offset + 8, im, true);
-}
-
-function writeInstructionBuffer(program, allocations) {
-    if (program === null || program === undefined) return 0;
-    if (!Array.isArray(program.instructions)) {
-        throw new Error('Native expression programs require an instruction array.');
-    }
-    const instructions = program.instructions;
-    if (!instructions.length) return 0;
-    const pointer = alloc(instructions.length * 24);
-    allocations.push(pointer);
-    const view = memoryView();
-    instructions.forEach((instruction, index) => {
-        const offset = pointer + index * 24;
-        view.setUint32(offset, requireInteger(instruction.opcode, `Native instruction ${index} opcode`), true);
-        view.setUint32(offset + 4, requireInteger(instruction.argument, `Native instruction ${index} argument`), true);
-        view.setFloat64(offset + 8, requireFiniteNumber(instruction.re, `Native instruction ${index} real operand`), true);
-        view.setFloat64(offset + 16, requireFiniteNumber(instruction.im, `Native instruction ${index} imaginary operand`), true);
-    });
-    return pointer;
-}
-
-function writeDynamicConfig(view, pointer, dynamic, allocations) {
-    if (!dynamic) return;
-    if (!dynamic?.pointProgram?.instructions?.length || !dynamic?.termProgram?.instructions?.length ||
-        !dynamic.variables?.length || !dynamic.variableNames?.length) {
+function writeDynamicConfig(ptr, dyn, arena) {
+    if (!dyn) return;
+    if (!dyn.pointProgram?.instructions?.length || !dyn.termProgram?.instructions?.length ||
+        !dyn.variables?.length || !dyn.variableNames?.length) {
         throw new Error('Native dynamic aggregate is incomplete.');
     }
-    const pointPointer = writeInstructionBuffer(dynamic.pointProgram, allocations);
-    const termPointer = writeInstructionBuffer(dynamic.termProgram, allocations);
-    const variableCount = dynamic.variableNames.length;
-    const sourceCount = dynamic.variables.length;
-    const variablesPointer = trackAlloc(allocations, sourceCount * variableCount * 16);
-    const variablesView = memoryView();
-    dynamic.variables.forEach((row, source) => row.forEach((value, slot) => writeComplex(
-        variablesView, variablesPointer + (source * variableCount + slot) * 16, value, NaN, NaN
-    )));
-    const flagsPointer = trackAlloc(allocations, variableCount);
-    new Uint8Array(wasm.memory.buffer, flagsPointer, variableCount).set(dynamic.variableFlags);
-    view.setUint32(pointer + MAP_DYNAMIC_POINT_PTR, pointPointer, true);
-    view.setUint32(pointer + MAP_DYNAMIC_POINT_COUNT, dynamic.pointProgram.instructions.length, true);
-    view.setUint32(pointer + MAP_DYNAMIC_TERM_PTR, termPointer, true);
-    view.setUint32(pointer + MAP_DYNAMIC_TERM_COUNT, dynamic.termProgram.instructions.length, true);
-    view.setUint32(pointer + MAP_DYNAMIC_VARIABLES_PTR, variablesPointer, true);
-    view.setUint32(pointer + MAP_DYNAMIC_FLAGS_PTR, flagsPointer, true);
-    view.setUint32(pointer + MAP_DYNAMIC_VARIABLE_COUNT, variableCount, true);
-    view.setUint32(pointer + MAP_DYNAMIC_SOURCE_COUNT, sourceCount, true);
-    view.setUint32(pointer + MAP_DYNAMIC_REDUCTION, dynamic.reduction, true);
-    view.setUint32(pointer + MAP_DYNAMIC_INVALID_POLICY, dynamic.invalidPolicy, true);
+    const ptPtr = arena.instructions(dyn.pointProgram);
+    const tmPtr = arena.instructions(dyn.termProgram);
+    const varCount = dyn.variableNames.length;
+    const srcCount = dyn.variables.length;
+    const varPtr = arena.alloc(srcCount * varCount * 16);
+    const vv = memoryView();
+    dyn.variables.forEach((row, s) => row.forEach((val, slot) =>
+        writeComplex(vv, varPtr + (s * varCount + slot) * 16, val, NaN, NaN)));
+    const flagsPtr = arena.typed(Uint8Array, dyn.variableFlags);
+    const v = memoryView();
+    v.setUint32(ptr + OFF.dynPtPtr, ptPtr, true);
+    v.setUint32(ptr + OFF.dynPtCount, dyn.pointProgram.instructions.length, true);
+    v.setUint32(ptr + OFF.dynTermPtr, tmPtr, true);
+    v.setUint32(ptr + OFF.dynTermCount, dyn.termProgram.instructions.length, true);
+    v.setUint32(ptr + OFF.dynVarPtr, varPtr, true);
+    v.setUint32(ptr + OFF.dynFlagsPtr, flagsPtr, true);
+    v.setUint32(ptr + OFF.dynVarCount, varCount, true);
+    v.setUint32(ptr + OFF.dynSrcCount, srcCount, true);
+    v.setUint32(ptr + OFF.dynReduction, dyn.reduction, true);
+    v.setUint32(ptr + OFF.dynInvalid, dyn.invalidPolicy, true);
 }
 
-function writeMapConfig(pointer, options, allocations) {
+function writeMapConfig(ptr, options, arena) {
     if (!options || typeof options !== 'object') throw new Error('Native map options are required.');
-    const view = memoryView();
-    new Uint8Array(wasm.memory.buffer, pointer, MAP_CONFIG_SIZE).fill(0);
-    const functionKey = options.functionKey;
-    const functionId = NATIVE_FUNCTION_IDS[functionKey];
-    if (functionId === undefined) throw new Error(`Unsupported native function: ${functionKey}`);
-    if (typeof options.chainingEnabled !== 'boolean') {
-        throw new Error('Native map options require an explicit chainingEnabled flag.');
+    new Uint8Array(wasm.memory.buffer, ptr, MAP_CONFIG_SIZE).fill(0);
+    const fnId = NATIVE_FUNCTION_IDS[options.functionKey];
+    if (fnId === undefined) throw new Error(`Unsupported native function: ${options.functionKey}`);
+    requireBool(options.chainingEnabled, 'Native map chainingEnabled');
+    if (options.chainingEnabled) {
+        requireIntIn(options.chainCount, 1, 3000, 'Native map chain count');
+        if (options.chainMode !== 'zero_seed' && options.chainMode !== 'recursion') {
+            throw new Error(`Unsupported native chain mode: ${options.chainMode}`);
+        }
     }
-    view.setUint32(pointer, functionId, true);
-    const requestedChainCount = Number(options.chainCount);
-    if (options.chainingEnabled && (!Number.isInteger(requestedChainCount) || requestedChainCount < 1 || requestedChainCount > 3000)) {
-        throw new Error('Native map options require a chain count from 1 through 3000.');
-    }
-    if (options.chainingEnabled && options.chainMode !== 'zero_seed' && options.chainMode !== 'recursion') {
-        throw new Error(`Unsupported native chain mode: ${options.chainMode}`);
-    }
-    const chainCount = options.chainingEnabled ? requestedChainCount : 1;
-    view.setUint32(pointer + 4, chainCount, true);
-    view.setUint32(pointer + 8, options.chainMode === 'zero_seed' ? 1 : 0, true);
-    writeComplex(
-        view,
-        pointer + MAP_CHAIN_SEED,
-        requireFiniteComplex(options.chainSeed ?? { re: 0, im: 0 }, 'Native chain seed')
-    );
-    const derivativeOrder = Number(options.derivativeOrder);
-    if (!Number.isInteger(derivativeOrder) || derivativeOrder < 0 || derivativeOrder > 2) {
-        throw new Error('Native map derivative order must be 0, 1, or 2.');
-    }
-    view.setUint32(pointer + 12, derivativeOrder, true);
+    const derivOrder = requireIntIn(options.derivativeOrder, 0, 2, 'Native map derivative order');
+    const v = memoryView();
+    v.setUint32(ptr, fnId, true);
+    v.setUint32(ptr + 4, options.chainingEnabled ? Number(options.chainCount) : 1, true);
+    v.setUint32(ptr + 8, options.chainMode === 'zero_seed' ? 1 : 0, true);
+    v.setUint32(ptr + 12, derivOrder, true);
+    writeComplex(v, ptr + OFF.chainSeed, requireFiniteComplex(options.chainSeed ?? { re: 0, im: 0 }, 'Native chain seed'));
 
-    let offset = FUNCTION_CONFIG_OFFSET;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.expBase, 'Native exponential base')); offset += 16;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.logBase, 'Native logarithm base')); offset += 16;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.besselOrder, 'Native Bessel order')); offset += 16;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.mobiusA, 'Native Möbius coefficient a')); offset += 16;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.mobiusB, 'Native Möbius coefficient b')); offset += 16;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.mobiusC, 'Native Möbius coefficient c')); offset += 16;
-    writeComplex(view, pointer + offset, requireFiniteComplex(options.mobiusD, 'Native Möbius coefficient d'));
+    const params = [
+        [options.expBase, 'exponential base'], [options.logBase, 'logarithm base'],
+        [options.besselOrder, 'Bessel order'], [options.mobiusA, 'Möbius a'],
+        [options.mobiusB, 'Möbius b'], [options.mobiusC, 'Möbius c'], [options.mobiusD, 'Möbius d']
+    ];
+    params.forEach(([val, label], i) => writeComplex(v, ptr + OFF.fnBase + i * 16, requireFiniteComplex(val, `Native ${label}`)));
 
-    const requestedDegree = Number(options.polynomialN);
-    if (!Number.isInteger(requestedDegree) || requestedDegree < 0 || requestedDegree > 10 ||
-        !Array.isArray(options.polynomialCoeffs) || options.polynomialCoeffs.length < requestedDegree + 1) {
+    const deg = requireIntIn(options.polynomialN, 0, 10, 'Native polynomial degree');
+    if (!Array.isArray(options.polynomialCoeffs) || options.polynomialCoeffs.length < deg + 1) {
         throw new Error('Native map configuration requires complete polynomial coefficients for degree 0 through 10.');
     }
-    const coefficients = options.polynomialCoeffs.slice(0, requestedDegree + 1);
-    coefficients.forEach((coefficient, index) => requireFiniteComplex(coefficient, `Native polynomial coefficient ${index}`));
-    if (coefficients.length) {
-        const coefficientPointer = alloc(coefficients.length * 16);
-        allocations.push(coefficientPointer);
-        const coefficientView = memoryView();
-        coefficients.forEach((coefficient, index) => writeComplex(coefficientView, coefficientPointer + index * 16, coefficient));
-        view.setUint32(pointer + FUNCTION_POLYNOMIAL_PTR, coefficientPointer, true);
-        view.setUint32(pointer + FUNCTION_POLYNOMIAL_COUNT, coefficients.length, true);
-    } else {
-        view.setUint32(pointer + FUNCTION_POLYNOMIAL_PTR, 0, true);
-        view.setUint32(pointer + FUNCTION_POLYNOMIAL_COUNT, 0, true);
-    }
-    const fractionalPower = Number(options.fractionalPowerN);
-    const branchCutAngle = Number(options.branchCutAngle);
-    if (!Number.isFinite(fractionalPower) || !Number.isFinite(branchCutAngle)) {
-        throw new Error('Native map configuration requires finite power and branch-cut parameters.');
-    }
-    view.setFloat64(pointer + FUNCTION_FRACTIONAL_POWER, fractionalPower, true);
-    view.setFloat64(pointer + FUNCTION_BRANCH_ANGLE, branchCutAngle, true);
-    view.setUint32(pointer + FUNCTION_BRANCH_RAY, 1, true);
-    view.setUint32(pointer + FUNCTION_ZETA_CONTINUATION, options.zetaContinuationEnabled ? 1 : 0, true);
-    if (functionKey === 'algebraic_chaining') writeAlgebraicConfig(view, pointer, options, allocations);
-    const taylor = options.taylor;
-    if (taylor) {
-        const coefficients = Array.isArray(taylor.coefficients) ? taylor.coefficients : [];
-        if (!coefficients.length) throw new Error('Native Taylor map requires coefficients.');
-        const coefficientPointer = alloc(coefficients.length * 16);
-        allocations.push(coefficientPointer);
-        const coefficientView = memoryView();
-        coefficients.forEach((coefficient, index) => writeComplex(
-            coefficientView,
-            coefficientPointer + index * 16,
-            requireFiniteComplex(coefficient, `Native Taylor coefficient ${index}`)
-        ));
-        const configView = memoryView();
-        configView.setUint32(pointer + MAP_TAYLOR_PTR, coefficientPointer, true);
-        configView.setUint32(pointer + MAP_TAYLOR_COUNT, coefficients.length, true);
-        writeComplex(configView, pointer + MAP_TAYLOR_CENTER, requireFiniteComplex(taylor.center, 'Native Taylor center'));
-        const radius = Number(taylor.radius);
+    const coeffs = options.polynomialCoeffs.slice(0, deg + 1);
+    coeffs.forEach((c, i) => requireFiniteComplex(c, `Native polynomial coefficient ${i}`));
+    const polyPtr = arena.points(coeffs);
+    const v2 = memoryView();
+    v2.setUint32(ptr + OFF.polyPtr, polyPtr, true);
+    v2.setUint32(ptr + OFF.polyCount, coeffs.length, true);
+
+    v2.setFloat64(ptr + OFF.fracPower, requireFiniteNumber(options.fractionalPowerN, 'Native fractional power'), true);
+    v2.setFloat64(ptr + OFF.branchAngle, requireFiniteNumber(options.branchCutAngle, 'Native branch-cut angle'), true);
+    v2.setUint32(ptr + OFF.branchRay, 1, true);
+    v2.setUint32(ptr + OFF.zetaCont, options.zetaContinuationEnabled ? 1 : 0, true);
+
+    if (options.functionKey === 'algebraic_chaining') writeAlgebraicConfig(v2, ptr, options, arena);
+
+    if (options.taylor) {
+        const tc = Array.isArray(options.taylor.coefficients) ? options.taylor.coefficients : [];
+        if (!tc.length) throw new Error('Native Taylor map requires coefficients.');
+        tc.forEach((c, i) => requireFiniteComplex(c, `Native Taylor coefficient ${i}`));
+        const tp = arena.points(tc);
+        const radius = Number(options.taylor.radius);
         if (!(radius >= 0) && radius !== Infinity) throw new Error('Native Taylor radius must be non-negative or infinite.');
-        configView.setFloat64(pointer + MAP_TAYLOR_RADIUS_SQ, radius * radius, true);
-        configView.setUint32(pointer + MAP_USE_TAYLOR, 1, true);
+        const tv = memoryView();
+        tv.setUint32(ptr + OFF.taylorPtr, tp, true);
+        tv.setUint32(ptr + OFF.taylorCount, tc.length, true);
+        writeComplex(tv, ptr + OFF.taylorCenter, requireFiniteComplex(options.taylor.center, 'Native Taylor center'));
+        tv.setFloat64(ptr + OFF.taylorRadSq, radius * radius, true);
+        tv.setUint32(ptr + OFF.useTaylor, 1, true);
     }
-    writeDynamicConfig(view, pointer, options.dynamicAggregate, allocations);
-    wasm.ce_prepare_map_config(pointer);
-}
-
-function writePointBuffer(pointer, points) {
-    const target = new Float64Array(wasm.memory.buffer, pointer, points.length * 2);
-    for (let index = 0, at = 0; index < points.length; index += 1, at += 2) {
-        const point = points[index];
-        let re = point?.re;
-        let im = point?.im;
-        if (typeof re !== 'number') re = Number(re);
-        if (typeof im !== 'number') im = Number(im);
-        if (!Number.isFinite(re) || !Number.isFinite(im)) {
-            throw new Error('Native complex input requires finite real and imaginary components.');
-        }
-        target[at] = re;
-        target[at + 1] = im;
-    }
-}
-
-function copyComplexBuffer(pointer, count) {
-    if (!count) return new Float64Array();
-    return copyWasmArray(Float64Array, pointer, count * 2);
-}
-
-function readComplexObjects(pointer, count) {
-    const source = new Float64Array(wasm.memory.buffer, pointer, count * 2);
-    const result = new Array(count);
-    for (let index = 0, at = 0; index < count; index += 1, at += 2) {
-        result[index] = { re: source[at], im: source[at + 1] };
-    }
-    return result;
-}
-
-export function evaluateNativeExpressionProgram(program, environments, mapOptions, settled = false) {
-    if (!program || !Array.isArray(program.instructions) || !Array.isArray(program.variableNames)) {
-        throw new Error('Native expression evaluation requires a compiled program.');
-    }
-    if (!Array.isArray(environments)) throw new Error('Native expression environments must be an array.');
-    if (!environments.length) return [];
-    if (!program.instructions.length) throw new Error('Native expression programs cannot be empty.');
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, mapOptions, allocations);
-        const instructionPointer = writeInstructionBuffer(program, allocations);
-        const variableCount = program.variableNames.length;
-        const variablePointer = variableCount ? alloc(environments.length * variableCount * 16) : 0;
-        if (variablePointer) allocations.push(variablePointer);
-        if (variableCount) {
-            const variableView = memoryView();
-            environments.forEach((environment, job) => {
-                program.variableNames.forEach((name, index) => {
-                    if (!Object.prototype.hasOwnProperty.call(environment, name)) {
-                        throw new Error(`Unknown variable "${name}"`);
-                    }
-                    const raw = environment[name];
-                    const value = typeof raw === 'boolean' ? { re: raw ? 1 : 0, im: 0 }
-                        : typeof raw === 'number' ? { re: raw, im: 0 }
-                            : raw;
-                    writeComplex(variableView, variablePointer + (job * variableCount + index) * 16,
-                        value, NaN, NaN);
-                });
-            });
-        }
-        const outputPointer = trackAlloc(allocations, environments.length * 16);
-        const errorPointer = trackAlloc(allocations, environments.length);
-        const sheetsPointer = trackAlloc(allocations, environments.length * 4);
-        const sheetsView = memoryView();
-        environments.forEach((environment, index) => {
-            const sheet = environment.__sheet === undefined
-                ? 0
-                : requireInteger(environment.__sheet, `Native expression sheet ${index}`);
-            sheetsView.setInt32(sheetsPointer + index * 4, sheet, true);
-        });
-        const status = wasm.ce_evaluate_expression(
-            configPointer, instructionPointer, program.instructions.length,
-            variablePointer, variableCount, sheetsPointer, environments.length, outputPointer, errorPointer
-        );
-        if (status !== 0) throw new Error(`Native expression job failed with status ${status}.`);
-        const resultView = memoryView();
-        const errors = new Uint8Array(wasm.memory.buffer, errorPointer, environments.length);
-        return environments.map((_environment, index) => {
-            const error = errors[index];
-            if (error) {
-                const failure = new Error(EXPRESSION_ERROR_MESSAGES[error] || `Native expression error ${error}`);
-                failure.nativeExpressionError = error;
-                if (settled) return { ok: false, error: failure };
-                throw failure;
-            }
-            const re = resultView.getFloat64(outputPointer + index * 16, true);
-            const im = resultView.getFloat64(outputPointer + index * 16 + 8, true);
-            const value = program.resultBoolean ? re !== 0 : { re, im };
-            return settled ? { ok: true, value } : value;
-        });
-    });
-}
-
-const NATIVE_SOURCE_KINDS = Object.freeze({
-    naturals: 0,
-    integers: 0,
-    arithmetic: 0,
-    geometric: 2,
-    harmonic: 3,
-    primes: 4,
-    gaussian_integers: 5,
-    gaussian_primes: 6,
-    expression: 7
-});
-
-export function generateNativeDiscreteValues(config, runtime = {}) {
-    if (!config || typeof config !== 'object') throw new Error('Native discrete source requires configuration.');
-    const requestedCount = requireInteger(config.count, 'Native discrete source count');
-    if (requestedCount < 0) throw new Error('Native discrete source count must be non-negative.');
-    if (!requestedCount) return { values: [], attempts: 0, invalidCount: 0, attemptErrors: [] };
-    let kind = NATIVE_SOURCE_KINDS[config.kind];
-    if (kind === undefined) throw new Error(`Unknown native discrete source kind "${config.kind}".`);
-    if ((config.kind === 'integers' || config.kind === 'naturals') && config.ordering === 'symmetric') kind = 1;
-    let flags = 0;
-    if (config.includeZero) flags |= 1;
-    if (config.includeNegative) flags |= 2;
-    if ((config.kind === 'gaussian_integers' && config.boundType === 'norm') ||
-        (config.kind === 'gaussian_primes' && config.boundType !== 'square')) flags |= 4;
-    if (config.associatePolicy !== 'representatives') flags |= 8;
-    if (config.includeConjugates !== false) flags |= 16;
-
-    if (!runtime.parameters || typeof runtime.parameters !== 'object' || Array.isArray(runtime.parameters)) {
-        throw new Error('Native discrete source requires an explicit parameter environment.');
-    }
-    const parameterEntries = Object.entries(runtime.parameters);
-    let generatorProgram = null;
-    let predicateProgram = null;
-    if (config.kind === 'expression') {
-        if (typeof config.generatorExpression !== 'string' || !config.generatorExpression.trim()) {
-            throw new Error('Native expression sources require a generator expression.');
-        }
-        generatorProgram = compileNativeExpressionProgram(
-            parseExpression(config.generatorExpression),
-            ['j', ...parameterEntries.map(([name]) => name)]
-        );
-        if (typeof config.filterExpression !== 'string') {
-            throw new Error('Native expression-source filters must be strings.');
-        }
-        const predicateSource = config.filterExpression.trim();
-        if (predicateSource) {
-            predicateProgram = compileNativeExpressionProgram(
-                parseExpression(predicateSource),
-                ['d', 'j', ...parameterEntries.map(([name]) => name)]
-            );
-        }
-    }
-
-    return withAllocations(allocations => {
-        const outputPointer = trackAlloc(allocations, requestedCount * 16);
-        const statsPointer = trackAlloc(allocations, 12);
-        const generatorPointer = writeInstructionBuffer(generatorProgram, allocations);
-        const predicatePointer = writeInstructionBuffer(predicateProgram, allocations);
-        let parametersPointer = 0;
-        if (parameterEntries.length) {
-            parametersPointer = trackAlloc(allocations, parameterEntries.length * 16);
-            const parameterView = memoryView();
-            parameterEntries.forEach(([, value], index) => writeComplex(
-                parameterView, parametersPointer + index * 16, value, NaN, NaN
-            ));
-        }
-        const maxAttempts = config.kind === 'expression'
-            ? requireInteger(config.maxAttempts, 'Native discrete-source attempt limit')
-            : requestedCount;
-        if (maxAttempts < requestedCount) {
-            throw new Error('Native discrete-source attempt limit cannot be smaller than its requested count.');
-        }
-        const start = requireFiniteNumber(config.start, 'Native discrete-source start');
-        const step = requireFiniteNumber(config.step, 'Native discrete-source step');
-        const ratio = requireFiniteNumber(config.ratio, 'Native discrete-source ratio');
-        const minimum = requireFiniteNumber(config.min, 'Native discrete-source minimum');
-        const maximum = requireFiniteNumber(config.max, 'Native discrete-source maximum');
-        const bound = requireInteger(config.bound, 'Native discrete-source bound');
-        if (bound < 1) throw new Error('Native discrete-source bound must be positive.');
-        let errorsPointer = 0;
-        if (config.kind === 'expression') {
-            errorsPointer = trackAlloc(allocations, maxAttempts);
-            new Uint8Array(wasm.memory.buffer, errorsPointer, maxAttempts).fill(0);
-        }
-        const status = wasm.ce_generate_discrete_values(
-            kind, requestedCount,
-            start, step, ratio, minimum, maximum, bound,
-            flags, maxAttempts,
-            generatorPointer, generatorProgram?.instructions.length || 0,
-            predicatePointer, predicateProgram?.instructions.length || 0,
-            parametersPointer, parameterEntries.length,
-            outputPointer, requestedCount, errorsPointer, errorsPointer ? maxAttempts : 0, statsPointer
-        );
-        if (status !== 0) throw new Error(`Native discrete source job failed with status ${status}.`);
-        const view = memoryView();
-        const count = view.getUint32(statsPointer, true);
-        const attempts = view.getUint32(statsPointer + 4, true);
-        const invalidCount = view.getUint32(statsPointer + 8, true);
-        const values = readComplexObjects(outputPointer, count);
-        const attemptErrors = errorsPointer
-            ? copyWasmArray(Uint8Array, errorsPointer, attempts)
-            : new Uint8Array();
-        return { values, attempts, invalidCount, attemptErrors };
-    });
-}
-
-export function evaluateNativePoints(options, points) {
-    if (!Array.isArray(points) || !points.length) return { values: [], valid: new Uint8Array() };
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options, allocations);
-        const inputPointer = trackAlloc(allocations, points.length * 16);
-        const outputPointer = trackAlloc(allocations, points.length * 16);
-        const validPointer = trackAlloc(allocations, points.length);
-        writePointBuffer(inputPointer, points);
-        const status = wasm.ce_evaluate_points(configPointer, inputPointer, points.length, outputPointer, validPointer);
-        if (status !== 0) throw new Error(`Native point evaluation failed with status ${status}.`);
-        const valid = new Uint8Array(points.length);
-        valid.set(new Uint8Array(wasm.memory.buffer, validPointer, points.length));
-        const values = readComplexObjects(outputPointer, points.length);
-        return { values, valid };
-    });
-}
-
-export function evaluateNativeAlgebraic(options, points, parameters = points) {
-    if (!Array.isArray(points) || !Array.isArray(parameters) || parameters.length !== points.length) {
-        throw new Error('Native algebraic evaluation requires equally sized point and parameter arrays.');
-    }
-    if (!points.length) return { values: [], valid: new Uint8Array() };
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, { ...options, functionKey: 'algebraic_chaining' }, allocations);
-        const inputPointer = trackAlloc(allocations, points.length * 16);
-        const parameterPointer = trackAlloc(allocations, points.length * 16);
-        const outputPointer = trackAlloc(allocations, points.length * 16);
-        const validPointer = trackAlloc(allocations, points.length);
-        writePointBuffer(inputPointer, points);
-        writePointBuffer(parameterPointer, parameters);
-        const status = wasm.ce_evaluate_algebraic_points(
-            configPointer, inputPointer, parameterPointer, points.length, outputPointer, validPointer
-        );
-        if (status !== 0) throw new Error(`Native algebraic evaluation failed with status ${status}.`);
-        const valid = copyWasmArray(Uint8Array, validPointer, points.length);
-        const values = readComplexObjects(outputPointer, points.length);
-        return { values, valid };
-    });
-}
-
-export function evaluateNativeSheets(options, points, sheets) {
-    if (!Array.isArray(points) || !Array.isArray(sheets) || sheets.length !== points.length) {
-        throw new Error('Native sheet evaluation requires equally sized point and sheet arrays.');
-    }
-    if (!points.length) {
-        return { values: [], valid: new Uint8Array() };
-    }
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options, allocations);
-        const inputPointer = trackAlloc(allocations, points.length * 16);
-        const sheetsPointer = trackAlloc(allocations, points.length * 4);
-        const outputPointer = trackAlloc(allocations, points.length * 16);
-        const validPointer = trackAlloc(allocations, points.length);
-        writePointBuffer(inputPointer, points);
-        const sheetView = memoryView();
-        sheets.forEach((sheet, index) => sheetView.setInt32(
-            sheetsPointer + index * 4,
-            requireInteger(sheet, `Native sheet ${index}`),
-            true
-        ));
-        const status = wasm.ce_evaluate_sheets(
-            configPointer, inputPointer, sheetsPointer, points.length, outputPointer, validPointer
-        );
-        if (status !== 0) throw new Error(`Native sheet evaluation failed with status ${status}.`);
-        const valid = copyWasmArray(Uint8Array, validPointer, points.length);
-        const values = readComplexObjects(outputPointer, points.length);
-        return { values, valid };
-    });
-}
-
-export function evaluateNativeDynamic(mapOptions, aggregate, parameter) {
-    const dynamic = aggregate;
-    if (!dynamic?.variables?.length) {
-        return {
-            pointValues: [], termValues: [], errors: new Uint8Array(),
-            reductionStatus: new Uint8Array(), partialValues: [],
-            finalValue: dynamic?.reduction === 2 ? { re: 1, im: 0 } : { re: 0, im: 0 },
-            product: null, valid: true
-        };
-    }
-    const count = dynamic.variables.length;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, { ...mapOptions, dynamicAggregate: dynamic }, allocations);
-        const pointPointer = trackAlloc(allocations, count * 16);
-        const termPointer = trackAlloc(allocations, count * 16);
-        const errorsPointer = trackAlloc(allocations, count);
-        const statusPointer = trackAlloc(allocations, count);
-        const partialPointer = trackAlloc(allocations, count * 16);
-        const partialProductPointer = trackAlloc(allocations, count * 48);
-        const finalPointer = trackAlloc(allocations, 16);
-        const productPointer = trackAlloc(allocations, 48);
-        const [parameterRe, parameterIm] = complexParts(parameter);
-        const status = wasm.ce_evaluate_dynamic(
-            configPointer, parameterRe, parameterIm,
-            pointPointer, termPointer, errorsPointer, statusPointer,
-            partialPointer, partialProductPointer, finalPointer, productPointer
-        );
-        if (status < 0) throw new Error(`Native dynamic aggregate failed with status ${status}.`);
-        const view = memoryView();
-        const readValues = pointer => Array.from({ length: count }, (_, index) => ({
-            re: view.getFloat64(pointer + index * 16, true),
-            im: view.getFloat64(pointer + index * 16 + 8, true)
-        }));
-        const finalValue = {
-            re: view.getFloat64(finalPointer, true),
-            im: view.getFloat64(finalPointer + 8, true)
-        };
-        return {
-            pointValues: readValues(pointPointer),
-            termValues: readValues(termPointer),
-            errors: copyWasmArray(Uint8Array, errorsPointer, count),
-            reductionStatus: copyWasmArray(Uint8Array, statusPointer, count),
-            partialValues: readValues(partialPointer),
-            partialProducts: Array.from({ length: count }, (_, index) => ({
-                normalized: {
-                    re: view.getFloat64(partialProductPointer + index * 48, true),
-                    im: view.getFloat64(partialProductPointer + index * 48 + 8, true)
-                },
-                logAbs: view.getFloat64(partialProductPointer + index * 48 + 16, true),
-                argument: view.getFloat64(partialProductPointer + index * 48 + 24, true),
-                zero: view.getFloat64(partialProductPointer + index * 48 + 32, true) !== 0,
-                finite: view.getFloat64(partialProductPointer + index * 48 + 40, true) !== 0
-            })),
-            finalValue,
-            product: dynamic.reduction === 2 ? {
-                value: finalValue,
-                normalized: {
-                    re: view.getFloat64(productPointer, true),
-                    im: view.getFloat64(productPointer + 8, true)
-                },
-                logAbs: view.getFloat64(productPointer + 16, true),
-                argument: view.getFloat64(productPointer + 24, true),
-                zero: view.getFloat64(productPointer + 32, true) !== 0,
-                finite: view.getFloat64(productPointer + 40, true) !== 0
-            } : null,
-            valid: status === 0
-        };
-    });
-}
-
-export function continuationNativeSheet(path, branchCutAngle) {
-    if (!Array.isArray(path) || path.length < 2) return 0;
-    const angle = requireFiniteNumber(branchCutAngle, 'Native continuation branch angle');
-    return withAllocations(allocations => {
-        const pathPointer = trackAlloc(allocations, path.length * 16);
-        writePointBuffer(pathPointer, path);
-        return wasm.ce_continuation_sheets(pathPointer, path.length, angle);
-    });
-}
-
-export function computeNativeTaylorCoefficients(map, center, radius, order) {
-    requireFiniteComplex(center, 'Native Taylor center');
-    const radiusValue = requireFiniteNumber(radius, 'Native Taylor sampling radius');
-    const boundedOrder = requireInteger(order, 'Native Taylor order');
-    if (radiusValue <= 0 || boundedOrder < 0 || boundedOrder > 128) {
-        throw new Error('Native Taylor radius must be positive and order must be between zero and 128.');
-    }
-    const stepCount = Math.max(192, 48 * (boundedOrder + 1));
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, { ...map, taylor: null }, allocations);
-        const outputPointer = trackAlloc(allocations, (boundedOrder + 1) * 16);
-        const status = wasm.ce_compute_taylor_coefficients(
-            configPointer, center.re, center.im, radiusValue, stepCount, boundedOrder, outputPointer
-        );
-        if (status !== 0) throw new Error(`Native Taylor coefficient job failed with status ${status}.`);
-        return readComplexObjects(outputPointer, boundedOrder + 1);
-    });
+    writeDynamicConfig(ptr, options.dynamicAggregate, arena);
+    wasm.ce_prepare_map_config(ptr);
 }
 
 export function nativeMapOptions(runtimeState, overrides = {}) {
@@ -1145,30 +663,17 @@ export function nativeMapOptions(runtimeState, overrides = {}) {
     if (Object.prototype.hasOwnProperty.call(overrides, 'derivativeMode')) {
         throw new Error('Native map options require derivativeOrder; derivativeMode is not supported.');
     }
-    let stage = null;
-    if (overrides.stage !== undefined) {
-        stage = requireInteger(overrides.stage, 'Native map stage');
-        if (stage < 0) throw new Error('Native map stage must be non-negative.');
-    }
+    const stage = overrides.stage === undefined ? null : requireIntIn(overrides.stage, 0, Infinity, 'Native map stage');
     const derivativeOrder = overrides.derivativeOrder === undefined
         ? (runtimeState.mapPresentation === 'derivative' ? 1 : 0)
-        : requireInteger(overrides.derivativeOrder, 'Native map derivative order');
-    if (derivativeOrder < 0 || derivativeOrder > 2) {
-        throw new Error('Native map derivative order must be 0, 1, or 2.');
-    }
-    const chainingEnabled = overrides.chainingEnabled === undefined
-        ? runtimeState.chainingEnabled
-        : overrides.chainingEnabled;
-    if (typeof chainingEnabled !== 'boolean') {
-        throw new Error('Native map chainingEnabled must be boolean.');
-    }
-    const chainMode = overrides.chainMode ?? runtimeState.chainingMode;
+        : requireIntIn(overrides.derivativeOrder, 0, 2, 'Native map derivative order');
+    const chainingEnabled = requireBool(
+        overrides.chainingEnabled === undefined ? runtimeState.chainingEnabled : overrides.chainingEnabled,
+        'Native map chainingEnabled'
+    );
     const chainCount = overrides.chainCount === undefined
-        ? (stage === null
-            ? (chainingEnabled ? runtimeState.chainCount : 1)
-            : (chainingEnabled ? stage + 1 : 1))
+        ? (chainingEnabled ? (stage === null ? runtimeState.chainCount : stage + 1) : 1)
         : requireInteger(overrides.chainCount, 'Native map chain count');
-    const functionKey = overrides.functionKey ?? runtimeState.currentFunction;
     return {
         expBase: runtimeState.expBase,
         logBase: runtimeState.logBase,
@@ -1187,1271 +692,1036 @@ export function nativeMapOptions(runtimeState, overrides = {}) {
         dynamicAggregate: runtimeState.dynamicAggregate,
         chainSeed: runtimeState.chainSeed ?? { re: 0, im: 0 },
         ...overrides,
-        functionKey,
+        functionKey: overrides.functionKey ?? runtimeState.currentFunction,
         chainCount,
         chainingEnabled,
-        chainMode,
+        chainMode: overrides.chainMode ?? runtimeState.chainingMode,
         derivativeOrder
     };
 }
 
-
-
-function readComplexBuffer(pointer, count) {
-    return copyComplexBuffer(pointer, count);
+// ---------------------------------------------------------------------------
+// Core evaluation, expressions, discrete sources, dynamics, Taylor
+// ---------------------------------------------------------------------------
+export function evaluateNativeExpressionProgram(program, environments, mapOptions, settled = false) {
+    if (!program || !Array.isArray(program.instructions) || !Array.isArray(program.variableNames)) {
+        throw new Error('Native expression evaluation requires a compiled program.');
+    }
+    if (!Array.isArray(environments)) throw new Error('Native expression environments must be an array.');
+    if (!environments.length) return [];
+    if (!program.instructions.length) throw new Error('Native expression programs cannot be empty.');
+    return withArena(a => {
+        const cfg = a.mapConfig(mapOptions);
+        const insPtr = a.instructions(program);
+        const varCount = program.variableNames.length;
+        const varPtr = varCount ? a.alloc(environments.length * varCount * 16) : 0;
+        if (varCount) {
+            const vv = memoryView();
+            environments.forEach((env, job) => program.variableNames.forEach((name, i) => {
+                if (!Object.prototype.hasOwnProperty.call(env, name)) throw new Error(`Unknown variable "${name}"`);
+                const raw = env[name];
+                const val = typeof raw === 'boolean' ? { re: raw ? 1 : 0, im: 0 }
+                    : typeof raw === 'number' ? { re: raw, im: 0 } : raw;
+                writeComplex(vv, varPtr + (job * varCount + i) * 16, val, NaN, NaN);
+            }));
+        }
+        const outPtr = a.alloc(environments.length * 16);
+        const errPtr = a.alloc(environments.length);
+        const sheetsPtr = a.typed(Int32Array, Int32Array.from(environments, (e, i) =>
+            e.__sheet === undefined ? 0 : requireInteger(e.__sheet, `Native expression sheet ${i}`)
+        ));
+        checkStatus(wasm.ce_evaluate_expression(
+            cfg, insPtr, program.instructions.length, varPtr, varCount, sheetsPtr,
+            environments.length, outPtr, errPtr
+        ), 'Native expression job');
+        const rv = memoryView();
+        const errs = new Uint8Array(wasm.memory.buffer, errPtr, environments.length);
+        return environments.map((_, i) => {
+            const err = errs[i];
+            if (err) {
+                const failure = new Error(EXPRESSION_ERROR_MESSAGES[err] || `Native expression error ${err}`);
+                failure.nativeExpressionError = err;
+                if (settled) return { ok: false, error: failure };
+                throw failure;
+            }
+            const c = readComplexAt(rv, outPtr + i * 16);
+            const value = program.resultBoolean ? c.re !== 0 : c;
+            return settled ? { ok: true, value } : value;
+        });
+    });
 }
 
-const NATIVE_INPUT_SHAPES = Object.freeze({
-    grid_cartesian: 0,
-    grid_polar: 1,
-    grid_logpolar: 2,
-    grid_logcartesian: 3,
-    grid_dots: 4,
-    line: 7,
-    circle: 8,
-    ellipse: 9
-});
+export function generateNativeDiscreteValues(config, runtime = {}) {
+    if (!config || typeof config !== 'object') throw new Error('Native discrete source requires configuration.');
+    const count = requireIntIn(config.count, 0, Infinity, 'Native discrete source count');
+    if (!count) return { values: [], attempts: 0, invalidCount: 0, attemptErrors: [] };
+    let kind = SOURCE_KINDS[config.kind];
+    if (kind === undefined) throw new Error(`Unknown native discrete source kind "${config.kind}".`);
+    if ((config.kind === 'integers' || config.kind === 'naturals') && config.ordering === 'symmetric') kind = 1;
+    let flags = (config.includeZero ? 1 : 0) | (config.includeNegative ? 2 : 0)
+        | (config.associatePolicy !== 'representatives' ? 8 : 0)
+        | (config.includeConjugates !== false ? 16 : 0);
+    if ((config.kind === 'gaussian_integers' && config.boundType === 'norm') ||
+        (config.kind === 'gaussian_primes' && config.boundType !== 'square')) flags |= 4;
+    if (!runtime.parameters || typeof runtime.parameters !== 'object' || Array.isArray(runtime.parameters)) {
+        throw new Error('Native discrete source requires an explicit parameter environment.');
+    }
+    const paramEntries = Object.entries(runtime.parameters);
+    const paramNames = paramEntries.map(([name]) => name);
+    let genProg = null;
+    let predProg = null;
+    if (config.kind === 'expression') {
+        if (typeof config.generatorExpression !== 'string' || !config.generatorExpression.trim()) {
+            throw new Error('Native expression sources require a generator expression.');
+        }
+        genProg = compileNativeExpressionProgram(parseExpression(config.generatorExpression), ['j', ...paramNames]);
+        if (typeof config.filterExpression !== 'string') {
+            throw new Error('Native expression-source filters must be strings.');
+        }
+        if (config.filterExpression.trim()) {
+            predProg = compileNativeExpressionProgram(parseExpression(config.filterExpression.trim()), ['d', 'j', ...paramNames]);
+        }
+    }
+    const maxAttempts = config.kind === 'expression'
+        ? requireIntIn(config.maxAttempts, count, Infinity, 'Native discrete-source attempt limit')
+        : count;
+    const start = requireFiniteNumber(config.start, 'Native discrete-source start');
+    const step = requireFiniteNumber(config.step, 'Native discrete-source step');
+    const ratio = requireFiniteNumber(config.ratio, 'Native discrete-source ratio');
+    const min = requireFiniteNumber(config.min, 'Native discrete-source minimum');
+    const max = requireFiniteNumber(config.max, 'Native discrete-source maximum');
+    const bound = requireIntIn(config.bound, 1, Infinity, 'Native discrete-source bound');
+
+    return withArena(a => {
+        const outPtr = a.alloc(count * 16);
+        const statsPtr = a.alloc(12);
+        const genPtr = a.instructions(genProg);
+        const predPtr = a.instructions(predProg);
+        const paramsPtr = a.points(paramEntries.map(([, v]) => v), true);
+        const errPtr = config.kind === 'expression' ? a.alloc(maxAttempts) : 0;
+        if (errPtr) new Uint8Array(wasm.memory.buffer, errPtr, maxAttempts).fill(0);
+        checkStatus(wasm.ce_generate_discrete_values(
+            kind, count, start, step, ratio, min, max, bound, flags, maxAttempts,
+            genPtr, genProg?.instructions.length || 0, predPtr, predProg?.instructions.length || 0,
+            paramsPtr, paramEntries.length, outPtr, count, errPtr, errPtr ? maxAttempts : 0, statsPtr
+        ), 'Native discrete source job');
+        const v = memoryView();
+        const actual = v.getUint32(statsPtr, true);
+        const attempts = v.getUint32(statsPtr + 4, true);
+        const invalidCount = v.getUint32(statsPtr + 8, true);
+        return {
+            values: readComplexObjects(outPtr, actual),
+            attempts,
+            invalidCount,
+            attemptErrors: errPtr ? copyWasm(Uint8Array, errPtr, attempts) : new Uint8Array()
+        };
+    });
+}
+
+export function evaluateNativePoints(options, points) {
+    if (!Array.isArray(points) || !points.length) return { values: [], valid: new Uint8Array() };
+    return withArena(a => {
+        const cfg = a.mapConfig(options);
+        const inPtr = a.points(points);
+        const outPtr = a.alloc(points.length * 16);
+        const validPtr = a.alloc(points.length);
+        checkStatus(wasm.ce_evaluate_points(cfg, inPtr, points.length, outPtr, validPtr), 'Native point evaluation');
+        return { values: readComplexObjects(outPtr, points.length), valid: copyWasm(Uint8Array, validPtr, points.length) };
+    });
+}
+
+export function evaluateNativeAlgebraic(options, points, parameters = points) {
+    if (!Array.isArray(points) || !Array.isArray(parameters) || parameters.length !== points.length) {
+        throw new Error('Native algebraic evaluation requires equally sized point and parameter arrays.');
+    }
+    if (!points.length) return { values: [], valid: new Uint8Array() };
+    return withArena(a => {
+        const cfg = a.mapConfig({ ...options, functionKey: 'algebraic_chaining' });
+        const inPtr = a.points(points);
+        const paramPtr = a.points(parameters);
+        const outPtr = a.alloc(points.length * 16);
+        const validPtr = a.alloc(points.length);
+        checkStatus(wasm.ce_evaluate_algebraic_points(cfg, inPtr, paramPtr, points.length, outPtr, validPtr), 'Native algebraic evaluation');
+        return { values: readComplexObjects(outPtr, points.length), valid: copyWasm(Uint8Array, validPtr, points.length) };
+    });
+}
+
+export function evaluateNativeSheets(options, points, sheets) {
+    if (!Array.isArray(points) || !Array.isArray(sheets) || sheets.length !== points.length) {
+        throw new Error('Native sheet evaluation requires equally sized point and sheet arrays.');
+    }
+    if (!points.length) return { values: [], valid: new Uint8Array() };
+    return withArena(a => {
+        const cfg = a.mapConfig(options);
+        const inPtr = a.points(points);
+        const sheetsPtr = a.typed(Int32Array, Int32Array.from(sheets, (s, i) => requireInteger(s, `Native sheet ${i}`)));
+        const outPtr = a.alloc(points.length * 16);
+        const validPtr = a.alloc(points.length);
+        checkStatus(wasm.ce_evaluate_sheets(cfg, inPtr, sheetsPtr, points.length, outPtr, validPtr), 'Native sheet evaluation');
+        return { values: readComplexObjects(outPtr, points.length), valid: copyWasm(Uint8Array, validPtr, points.length) };
+    });
+}
+
+export function evaluateNativeDynamic(mapOptions, dynamic, parameter) {
+    if (!dynamic?.variables?.length) {
+        return {
+            pointValues: [], termValues: [], errors: new Uint8Array(), reductionStatus: new Uint8Array(),
+            partialValues: [], finalValue: dynamic?.reduction === 2 ? { re: 1, im: 0 } : { re: 0, im: 0 },
+            product: null, valid: true
+        };
+    }
+    const count = dynamic.variables.length;
+    return withArena(a => {
+        const cfg = a.mapConfig({ ...mapOptions, dynamicAggregate: dynamic });
+        const ptPtr = a.alloc(count * 16);
+        const tmPtr = a.alloc(count * 16);
+        const errPtr = a.alloc(count);
+        const stPtr = a.alloc(count);
+        const partPtr = a.alloc(count * 16);
+        const partProdPtr = a.alloc(count * 48);
+        const finPtr = a.alloc(16);
+        const prodPtr = a.alloc(48);
+        const [pRe, pIm] = complexParts(parameter);
+        const status = checkStatus(wasm.ce_evaluate_dynamic(
+            cfg, pRe, pIm, ptPtr, tmPtr, errPtr, stPtr, partPtr, partProdPtr, finPtr, prodPtr
+        ), 'Native dynamic aggregate', true);
+        const v = memoryView();
+        const readProd = off => ({
+            normalized: readComplexAt(v, off),
+            logAbs: v.getFloat64(off + 16, true),
+            argument: v.getFloat64(off + 24, true),
+            zero: v.getFloat64(off + 32, true) !== 0,
+            finite: v.getFloat64(off + 40, true) !== 0
+        });
+        const finalValue = readComplexAt(v, finPtr);
+        return {
+            pointValues: readComplexObjects(ptPtr, count),
+            termValues: readComplexObjects(tmPtr, count),
+            errors: copyWasm(Uint8Array, errPtr, count),
+            reductionStatus: copyWasm(Uint8Array, stPtr, count),
+            partialValues: readComplexObjects(partPtr, count),
+            partialProducts: Array.from({ length: count }, (_, i) => readProd(partProdPtr + i * 48)),
+            finalValue,
+            product: dynamic.reduction === 2 ? { value: finalValue, ...readProd(prodPtr) } : null,
+            valid: status === 0
+        };
+    });
+}
+
+export function computeNativeTaylorCoefficients(map, center, radius, order) {
+    requireFiniteComplex(center, 'Native Taylor center');
+    const r = requirePosNum(radius, 'Native Taylor sampling radius');
+    const n = requireIntIn(order, 0, 128, 'Native Taylor order');
+    const steps = Math.max(192, 48 * (n + 1));
+    return withArena(a => {
+        const cfg = a.mapConfig({ ...map, taylor: null });
+        const outPtr = a.alloc((n + 1) * 16);
+        checkStatus(wasm.ce_compute_taylor_coefficients(cfg, center.re, center.im, r, steps, n, outPtr), 'Native Taylor coefficient job');
+        return readComplexObjects(outPtr, n + 1);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Input shapes, planar geometry, streamlines, vector fields, Tissot
+// ---------------------------------------------------------------------------
+function requirePlanarOpts(o) {
+    const sx = requireFiniteNumber(o.scaleX, 'Native planar x scale');
+    const sy = requireFiniteNumber(o.scaleY, 'Native planar y scale');
+    const lim = requirePosNum(o.renderLimit, 'Native planar render limit');
+    const jump = requireFiniteNumber(o.jumpThresholdSq, 'Native planar jump threshold');
+    const tol = requireFiniteNumber(o.toleranceSq, 'Native planar simplification tolerance');
+    if (sx === 0 || sy === 0 || lim <= 0 || jump < 0 || tol < 0) {
+        throw new Error('Native planar scale, render limit, and squared tolerances are invalid.');
+    }
+    requireBool(o.hasBranchCuts, 'Native planar hasBranchCuts');
+    requireFiniteNumber(o.branchCutAngle, 'Native planar branch-cut angle');
+}
 
 export function generateNativeInputShape(config, mapOptions) {
-    const density = requireInteger(config.gridDensity, 'Native input-shape density');
-    const curvePoints = requireInteger(config.curvePoints, 'Native input-shape curve-point count');
-    if (density < 1 || curvePoints < 2) {
-        throw new Error('Native input-shape density must be positive and curve-point count must be at least two.');
-    }
-    let shape = NATIVE_INPUT_SHAPES[config.currentInputShape];
-    let expressionProgram = null;
+    const density = requireIntIn(config.gridDensity, 1, Infinity, 'Native input-shape density');
+    const curvePoints = requireIntIn(config.curvePoints, 2, Infinity, 'Native input-shape curve-point count');
+    let shape = INPUT_SHAPES[config.currentInputShape];
+    let exprProg = null;
     const drawPoints = [];
     if (config.currentInputShape === 'arbitrary') {
         if (config.arbitraryShapeMode === 'draw') {
             shape = 6;
-            if (!Array.isArray(config.arbitraryShapePoints)) {
-                throw new Error('Drawn arbitrary shapes require a points array.');
-            }
-            for (const point of config.arbitraryShapePoints) {
-                drawPoints.push(point && Number.isFinite(point.re) && Number.isFinite(point.im)
-                    ? point : { re: NaN, im: NaN });
+            if (!Array.isArray(config.arbitraryShapePoints)) throw new Error('Drawn arbitrary shapes require a points array.');
+            for (const p of config.arbitraryShapePoints) {
+                drawPoints.push(p && Number.isFinite(p.re) && Number.isFinite(p.im) ? p : { re: NaN, im: NaN });
             }
         } else {
             shape = 5;
-            const source = String(config.arbitraryShapeExpression ?? '').trim();
-            if (!source) throw new Error('Parametric arbitrary shapes require an expression.');
-            expressionProgram = compileNativeExpressionProgram(parseExpression(source), ['t']);
-            const minimum = requireFiniteNumber(config.arbitraryShapeTMin, 'Arbitrary-shape parameter minimum');
-            const maximum = requireFiniteNumber(config.arbitraryShapeTMax, 'Arbitrary-shape parameter maximum');
-            if (minimum === maximum) throw new Error('Arbitrary-shape parameter range must be nonzero.');
+            const src = String(config.arbitraryShapeExpression ?? '').trim();
+            if (!src) throw new Error('Parametric arbitrary shapes require an expression.');
+            exprProg = compileNativeExpressionProgram(parseExpression(src), ['t']);
+            const tMin = requireFiniteNumber(config.arbitraryShapeTMin, 'Arbitrary-shape parameter minimum');
+            const tMax = requireFiniteNumber(config.arbitraryShapeTMax, 'Arbitrary-shape parameter maximum');
+            if (tMin === tMax) throw new Error('Arbitrary-shape parameter range must be nonzero.');
         }
     }
     if (shape === undefined) throw new Error(`Unsupported native input shape: ${config.currentInputShape}.`);
 
-    const linearSamples = Math.max(2, Math.floor(curvePoints / 2));
-    const angularLines = Math.max(4, density);
-    let lineCapacity = 1;
-    let pointCapacity = curvePoints + 1;
-    if (shape === 0) {
-        lineCapacity = 2 * (density + 1); pointCapacity = lineCapacity * (linearSamples + 1);
-    } else if (shape === 1) {
-        lineCapacity = angularLines + density; pointCapacity = lineCapacity * (curvePoints + 1);
-    } else if (shape === 2) {
-        lineCapacity = angularLines + density + 1; pointCapacity = lineCapacity * (curvePoints + 1);
-    } else if (shape === 3) {
-        lineCapacity = 4 * (density + 1); pointCapacity = lineCapacity * (linearSamples + 1);
-    } else if (shape === 4) {
-        pointCapacity = (density + 1) * (density + 1);
-    } else if (shape === 5) {
-        const count = Math.max(32, curvePoints, density * 16) + 1;
-        lineCapacity = count; pointCapacity = count * 2;
-    } else if (shape === 6) {
-        lineCapacity = Math.max(1, drawPoints.length); pointCapacity = Math.max(1, drawPoints.length * 2 + 2);
-    } else if (shape === 7) {
-        lineCapacity = 2; pointCapacity = 2 * (curvePoints + 1);
-    }
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, mapOptions, allocations);
-        const expressionPointer = writeInstructionBuffer(expressionProgram, allocations);
-        let drawPointer = 0;
-        if (drawPoints.length) {
-            drawPointer = trackAlloc(allocations, drawPoints.length * 16);
-            const drawView = memoryView();
-            drawPoints.forEach((point, index) => writeComplex(
-                drawView, drawPointer + index * 16, point, NaN, NaN
-            ));
-        }
-        const outputPointer = trackAlloc(allocations, pointCapacity * 16);
-        const offsetsPointer = trackAlloc(allocations, (lineCapacity + 1) * 4);
-        const rolesPointer = trackAlloc(allocations, lineCapacity * 4);
-        const statsPointer = trackAlloc(allocations, 8);
-        const status = wasm.ce_generate_input_shape(
-            configPointer, shape,
+    const lin = Math.max(2, Math.floor(curvePoints / 2));
+    const ang = Math.max(4, density);
+    const caps = {
+        0: [2 * (density + 1), 2 * (density + 1) * (lin + 1)],
+        1: [ang + density, (ang + density) * (curvePoints + 1)],
+        2: [ang + density + 1, (ang + density + 1) * (curvePoints + 1)],
+        3: [4 * (density + 1), 4 * (density + 1) * (lin + 1)],
+        4: [1, (density + 1) ** 2],
+        5: (() => { const c = Math.max(32, curvePoints, density * 16) + 1; return [c, c * 2]; })(),
+        6: [Math.max(1, drawPoints.length), Math.max(1, drawPoints.length * 2 + 2)],
+        7: [2, 2 * (curvePoints + 1)]
+    };
+    const [lineCap, ptCap] = caps[shape] ?? [1, curvePoints + 1];
+
+    return withArena(a => {
+        const cfg = a.mapConfig(mapOptions);
+        const exprPtr = a.instructions(exprProg);
+        const drawPtr = a.points(drawPoints, true);
+        const outPtr = a.alloc(ptCap * 16);
+        const offPtr = a.alloc((lineCap + 1) * 4);
+        const rolesPtr = a.alloc(lineCap * 4);
+        const statsPtr = a.alloc(8);
+        checkStatus(wasm.ce_generate_input_shape(
+            cfg, shape,
             Number(config.xRange?.[0]), Number(config.xRange?.[1]),
             Number(config.yRange?.[0]), Number(config.yRange?.[1]),
             density, curvePoints,
             Number(config.a0), Number(config.b0), Number(config.circleR),
             Number(config.ellipseA), Number(config.ellipseB),
             config.currentFunction === 'zeta' && !config.zetaContinuationEnabled ? 1 : 0,
-            expressionPointer, expressionProgram?.instructions.length || 0,
+            exprPtr, exprProg?.instructions.length || 0,
             Number(config.arbitraryShapeTMin), Number(config.arbitraryShapeTMax),
-            drawPointer, drawPoints.length, config.arbitraryShapeClosed ? 1 : 0,
-            outputPointer, pointCapacity, offsetsPointer, rolesPointer, lineCapacity, statsPointer
-        );
-        if (status !== 0) throw new Error(`Native input-shape job failed with status ${status}.`);
-        const view = memoryView();
-        const pointCount = view.getUint32(statsPointer, true);
-        const lineCount = view.getUint32(statsPointer + 4, true);
-        const result = new Array(lineCount);
-        for (let line = 0; line < lineCount; ++line) {
-            const start = view.getUint32(offsetsPointer + line * 4, true);
-            const end = view.getUint32(offsetsPointer + (line + 1) * 4, true);
-            const points = new Array(end - start);
-            for (let index = start; index < end; ++index) {
-                points[index - start] = {
-                    re: view.getFloat64(outputPointer + index * 16, true),
-                    im: view.getFloat64(outputPointer + index * 16 + 8, true)
-                };
-            }
-            result[line] = { role: view.getUint32(rolesPointer + line * 4, true), points };
-        }
-        if (pointCount > pointCapacity) throw new Error('Native input-shape job exceeded its output capacity.');
-        return result;
+            drawPtr, drawPoints.length, config.arbitraryShapeClosed ? 1 : 0,
+            outPtr, ptCap, offPtr, rolesPtr, lineCap, statsPtr
+        ), 'Native input-shape job');
+        const v = memoryView();
+        const ptCount = v.getUint32(statsPtr, true);
+        const lineCount = v.getUint32(statsPtr + 4, true);
+        if (ptCount > ptCap) throw new Error('Native input-shape job exceeded its output capacity.');
+        return Array.from({ length: lineCount }, (_, l) => {
+            const s = v.getUint32(offPtr + l * 4, true);
+            const e = v.getUint32(offPtr + (l + 1) * 4, true);
+            return { role: v.getUint32(rolesPtr + l * 4, true), points: readComplexObjects(outPtr + s * 16, e - s) };
+        });
     });
 }
 
 export function generateNativeViewportGridPixels(config) {
-    const shape = config.currentInputShape === 'grid_cartesian' ? 0
-        : config.currentInputShape === 'grid_dots' ? 4 : -1;
+    const shape = config.currentInputShape === 'grid_cartesian' ? 0 : config.currentInputShape === 'grid_dots' ? 4 : -1;
     if (shape < 0) throw new Error(`Unsupported native viewport-grid shape: ${config.currentInputShape}.`);
-    const density = requireInteger(config.gridDensity, 'Native viewport-grid density');
-    const curvePoints = requireInteger(config.curvePoints, 'Native viewport-grid curve points');
-    const viewportWidth = requireInteger(config.preciseViewport?.width, 'Native viewport-grid width');
-    const viewportHeight = requireInteger(config.preciseViewport?.height, 'Native viewport-grid height');
-    if (density < 1 || curvePoints < 2 || viewportWidth < 1 || viewportHeight < 1) {
-        throw new Error('Native viewport-grid dimensions and density must be positive.');
-    }
+    const density = requireIntIn(config.gridDensity, 1, Infinity, 'Native viewport-grid density');
+    const curvePoints = requireIntIn(config.curvePoints, 2, Infinity, 'Native viewport-grid curve points');
+    const w = requireIntIn(config.preciseViewport?.width, 1, Infinity, 'Native viewport-grid width');
+    const h = requireIntIn(config.preciseViewport?.height, 1, Infinity, 'Native viewport-grid height');
     const samples = Math.max(2, Math.floor(curvePoints / 2));
-    const lineCapacity = shape === 0 ? 2 * (density + 1) : 1;
-    const pointCapacity = shape === 0
-        ? lineCapacity * (samples + 1)
-        : (density + 1) * (density + 1);
-    return withAllocations(allocations => {
-        const outputPointer = trackAlloc(allocations, pointCapacity * 8);
-        const offsetsPointer = trackAlloc(allocations, (lineCapacity + 1) * 4);
-        const rolesPointer = trackAlloc(allocations, lineCapacity * 4);
-        const statsPointer = trackAlloc(allocations, 8);
-        const status = wasm.ce_generate_viewport_grid_pixels(
-            shape, density, curvePoints,
-            viewportWidth, viewportHeight,
-            outputPointer, pointCapacity, offsetsPointer, rolesPointer, lineCapacity, statsPointer
-        );
-        if (status !== 0) throw new Error(`Native precise grid job failed with status ${status}.`);
-        const view = memoryView();
-        const lineCount = view.getUint32(statsPointer + 4, true);
-        return Array.from({ length: lineCount }, (_, line) => {
-            const start = view.getUint32(offsetsPointer + line * 4, true);
-            const end = view.getUint32(offsetsPointer + (line + 1) * 4, true);
-            return {
-                role: view.getUint32(rolesPointer + line * 4, true),
-                canvasPoints: new Float32Array(
-                    new Float32Array(wasm.memory.buffer, outputPointer + start * 8, (end - start) * 2)
-                )
-            };
+    const lineCap = shape === 0 ? 2 * (density + 1) : 1;
+    const ptCap = shape === 0 ? lineCap * (samples + 1) : (density + 1) ** 2;
+    return withArena(a => {
+        const outPtr = a.alloc(ptCap * 8);
+        const offPtr = a.alloc((lineCap + 1) * 4);
+        const rolesPtr = a.alloc(lineCap * 4);
+        const statsPtr = a.alloc(8);
+        checkStatus(wasm.ce_generate_viewport_grid_pixels(
+            shape, density, curvePoints, w, h, outPtr, ptCap, offPtr, rolesPtr, lineCap, statsPtr
+        ), 'Native precise grid job');
+        const v = memoryView();
+        const lineCount = v.getUint32(statsPtr + 4, true);
+        return Array.from({ length: lineCount }, (_, l) => {
+            const s = v.getUint32(offPtr + l * 4, true);
+            const e = v.getUint32(offPtr + (l + 1) * 4, true);
+            return { role: v.getUint32(rolesPtr + l * 4, true), canvasPoints: copyWasm(Float32Array, outPtr + s * 8, (e - s) * 2) };
         });
     });
 }
 
 export function generateNativeRadialSteps(mapOptions, domain, stepCount, curvePoints) {
-    const steps = requireInteger(stepCount, 'Native radial-step count');
-    if (steps < 0) throw new Error('Native radial-step count must be non-negative.');
+    const steps = requireIntIn(stepCount, 0, Infinity, 'Native radial-step count');
     if (steps < 2) return [];
-    const curvePointCount = requireInteger(curvePoints, 'Native radial curve points');
-    if (curvePointCount < 24) throw new Error('Native radial curves require at least 24 points.');
-    const domainMin = requireFiniteNumber(domain?.min, 'Native radial domain minimum');
-    const domainMax = requireFiniteNumber(domain?.max, 'Native radial domain maximum');
-    if (domainMin >= domainMax) throw new Error('Native radial domain must increase.');
-    const pointsPerCircle = curvePointCount + 1;
-    const pointCapacity = steps * pointsPerCircle;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, mapOptions, allocations);
-        const outputPointer = trackAlloc(allocations, pointCapacity * 16);
-        const offsetsPointer = trackAlloc(allocations, (steps + 1) * 4);
-        const statsPointer = trackAlloc(allocations, 8);
-        const status = wasm.ce_generate_radial_steps(
-            configPointer, domainMin, domainMax, steps, pointsPerCircle - 1,
-            outputPointer, pointCapacity, offsetsPointer, steps, statsPointer
-        );
-        if (status !== 0) throw new Error(`Native radial-step job failed with status ${status}.`);
-        const view = memoryView();
-        const lineCount = view.getUint32(statsPointer + 4, true);
-        return Array.from({ length: lineCount }, (_, line) => {
-            const start = view.getUint32(offsetsPointer + line * 4, true);
-            const end = view.getUint32(offsetsPointer + (line + 1) * 4, true);
-            return Array.from({ length: end - start }, (_unused, offset) => ({
-                re: view.getFloat64(outputPointer + (start + offset) * 16, true),
-                im: view.getFloat64(outputPointer + (start + offset) * 16 + 8, true)
-            }));
+    const cp = requireIntIn(curvePoints, 24, Infinity, 'Native radial curve points');
+    const [dMin, dMax] = requireRange([domain?.min, domain?.max], 'Native radial domain');
+    const ptCap = steps * (cp + 1);
+    return withArena(a => {
+        const cfg = a.mapConfig(mapOptions);
+        const outPtr = a.alloc(ptCap * 16);
+        const offPtr = a.alloc((steps + 1) * 4);
+        const statsPtr = a.alloc(8);
+        checkStatus(wasm.ce_generate_radial_steps(cfg, dMin, dMax, steps, cp, outPtr, ptCap, offPtr, steps, statsPtr), 'Native radial-step job');
+        const v = memoryView();
+        const lineCount = v.getUint32(statsPtr + 4, true);
+        return Array.from({ length: lineCount }, (_, l) => {
+            const s = v.getUint32(offPtr + l * 4, true);
+            const e = v.getUint32(offPtr + (l + 1) * 4, true);
+            return readComplexObjects(outPtr + s * 16, e - s);
         });
     });
 }
 
-export function buildNativePlanarLine(options) {
-    const sampleCount = requireInteger(options.sampleCount, 'Native planar-line sample count');
-    if (sampleCount < 1 || sampleCount > 1_000_000) {
-        throw new Error('Native planar-line sample count must be from one through 1,000,000.');
-    }
-    requireFiniteComplex(options.start, 'Native planar-line start');
-    requireFiniteComplex(options.end, 'Native planar-line end');
-    requirePlanarRenderOptions(options);
-    const outputCapacity = (sampleCount + 1) * 2 + 2;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const outputPointer = trackAlloc(allocations, outputCapacity * 16);
-        const count = wasm.ce_build_planar_line(
-            configPointer,
-            options.start.re, options.start.im, options.end.re, options.end.im, sampleCount,
-            options.scaleX, options.scaleY, options.renderLimit,
-            options.jumpThresholdSq, options.toleranceSq,
-            options.hasBranchCuts ? 1 : 0, options.branchCutAngle,
-            outputPointer, outputCapacity
-        );
-        if (count < 0) throw new Error(`Native planar line job failed with status ${count}.`);
-        return readComplexBuffer(outputPointer, count);
-    });
-}
 
 export function buildNativePlanarLines(options) {
     if (!Array.isArray(options.lines) || !options.lines.length) return [];
-    requirePlanarRenderOptions(options);
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const lineCount = options.lines.length;
-        const startsPointer = trackAlloc(allocations, lineCount * 16);
-        const endsPointer = trackAlloc(allocations, lineCount * 16);
-        const countsPointer = trackAlloc(allocations, lineCount * 4);
-        const offsetsPointer = trackAlloc(allocations, (lineCount + 1) * 4);
-        const lineView = memoryView();
-        let outputCapacity = 0;
-        options.lines.forEach((line, index) => {
-            const sampleCount = requireInteger(line.sampleCount, `Native planar line ${index} sample count`);
-            if (sampleCount < 1 || sampleCount > 1_000_000) {
-                throw new Error(`Native planar line ${index} sample count is outside one through 1,000,000.`);
-            }
-            requireFiniteComplex(line.start, `Native planar line ${index} start`);
-            requireFiniteComplex(line.end, `Native planar line ${index} end`);
-            writeComplex(lineView, startsPointer + index * 16, line.start);
-            writeComplex(lineView, endsPointer + index * 16, line.end);
-            lineView.setUint32(countsPointer + index * 4, sampleCount, true);
-            outputCapacity += (sampleCount + 1) * 2 + 2;
+    requirePlanarOpts(options);
+    return withArena(a => {
+        const cfg = a.mapConfig(options.map);
+        const n = options.lines.length;
+        const starts = [];
+        const ends = [];
+        const counts = new Uint32Array(n);
+        let outCap = 0;
+        options.lines.forEach((line, i) => {
+            const sc = requireIntIn(line.sampleCount, 1, 1_000_000, `Native planar line ${i} sample count`);
+            starts.push(requireFiniteComplex(line.start, `Native planar line ${i} start`));
+            ends.push(requireFiniteComplex(line.end, `Native planar line ${i} end`));
+            counts[i] = sc;
+            outCap += (sc + 1) * 2 + 2;
         });
-        const outputPointer = trackAlloc(allocations, outputCapacity * 16);
-        const total = wasm.ce_build_planar_lines(
-            configPointer, startsPointer, endsPointer, countsPointer, lineCount,
-            options.scaleX, options.scaleY, options.renderLimit,
-            options.jumpThresholdSq, options.toleranceSq,
-            options.hasBranchCuts ? 1 : 0, options.branchCutAngle,
-            outputPointer, outputCapacity, offsetsPointer
-        );
-        if (total < 0) throw new Error(`Native planar lines job failed with status ${total}.`);
-        const offsets = copyWasmArray(Uint32Array, offsetsPointer, lineCount + 1);
-        const packed = readComplexBuffer(outputPointer, total);
-        return options.lines.map((_line, index) => packed.slice(offsets[index] * 2, offsets[index + 1] * 2));
+        const startsPtr = a.points(starts);
+        const endsPtr = a.points(ends);
+        const countsPtr = a.typed(Uint32Array, counts);
+        const offPtr = a.alloc((n + 1) * 4);
+        const outPtr = a.alloc(outCap * 16);
+        const total = checkStatus(wasm.ce_build_planar_lines(
+            cfg, startsPtr, endsPtr, countsPtr, n,
+            options.scaleX, options.scaleY, options.renderLimit, options.jumpThresholdSq,
+            options.toleranceSq, options.hasBranchCuts ? 1 : 0, options.branchCutAngle,
+            outPtr, outCap, offPtr
+        ), 'Native planar lines job', true);
+        const offsets = copyWasm(Uint32Array, offPtr, n + 1);
+        const packed = copyWasm(Float64Array, outPtr, total * 2);
+        return options.lines.map((_, i) => packed.slice(offsets[i] * 2, offsets[i + 1] * 2));
     });
 }
 
 export function buildNativePlanarPolyline(options) {
     if (!Array.isArray(options.points) || !options.points.length) return new Float64Array();
-    const maxDepth = requireInteger(options.maxDepth, 'Native planar-polyline subdivision depth');
-    if (maxDepth < 0 || maxDepth > 20) {
-        throw new Error('Native planar-polyline subdivision depth must be from zero through 20.');
-    }
-    requirePlanarRenderOptions(options);
+    const maxDepth = requireIntIn(options.maxDepth, 0, 20, 'Native planar-polyline subdivision depth');
+    requirePlanarOpts(options);
     requireFiniteNumber(options.originX, 'Native planar-polyline x origin');
     requireFiniteNumber(options.originY, 'Native planar-polyline y origin');
-    const maxSegmentSq = requireFiniteNumber(options.maxSegmentSq, 'Native planar-polyline segment limit');
-    if (maxSegmentSq <= 0) throw new Error('Native planar-polyline segment limit must be positive.');
-    const inputCount = options.points.length;
-    const outputLimit = 1_000_000;
-    if (inputCount * 2 - 1 > outputLimit) {
-        throw new Error('Native planar polyline input exceeds the one-million-point output budget.');
-    }
-    const safeSubdivisions = Math.max(1, Math.floor((outputLimit - inputCount * 2) / Math.max(1, inputCount - 1)));
-    const safeDepth = Math.max(0, Math.floor(Math.log2(safeSubdivisions)));
-    const effectiveMaxDepth = Math.min(maxDepth, safeDepth);
-    const theoretical = inputCount * 2 + Math.max(0, inputCount - 1) * 2 ** effectiveMaxDepth;
-    const outputCapacity = Math.min(outputLimit, Math.max(4096, theoretical));
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const inputPointer = trackAlloc(allocations, options.points.length * 16);
-        const inputView = memoryView();
-        options.points.forEach((point, index) => {
-            const offset = inputPointer + index * 16;
-            inputView.setFloat64(offset, Number.isFinite(point?.re) ? point.re : NaN, true);
-            inputView.setFloat64(offset + 8, Number.isFinite(point?.im) ? point.im : NaN, true);
-        });
-        const outputPointer = trackAlloc(allocations, outputCapacity * 16);
-        const count = wasm.ce_build_planar_polyline(
-            configPointer, inputPointer, options.points.length,
-            options.originX, options.originY, options.scaleX, options.scaleY,
+    requirePosNum(options.maxSegmentSq, 'Native planar-polyline segment limit');
+    const n = options.points.length;
+    const limit = 1_000_000;
+    if (n * 2 - 1 > limit) throw new Error('Native planar polyline input exceeds the one-million-point output budget.');
+    const safeSub = Math.max(1, Math.floor((limit - n * 2) / Math.max(1, n - 1)));
+    const effDepth = Math.min(maxDepth, Math.max(0, Math.floor(Math.log2(safeSub))));
+    const outCap = Math.min(limit, Math.max(4096, n * 2 + Math.max(0, n - 1) * 2 ** effDepth));
+    return withArena(a => {
+        const cfg = a.mapConfig(options.map);
+        const inPtr = a.points(options.points, true);
+        const outPtr = a.alloc(outCap * 16);
+        const count = checkStatus(wasm.ce_build_planar_polyline(
+            cfg, inPtr, n, options.originX, options.originY, options.scaleX, options.scaleY,
             options.renderLimit, options.jumpThresholdSq, options.toleranceSq,
-            options.maxSegmentSq, effectiveMaxDepth,
-            options.hasBranchCuts ? 1 : 0, options.branchCutAngle,
-            outputPointer, outputCapacity
-        );
-        if (count < 0) throw new Error(`Native planar polyline job failed with status ${count}.`);
-        return readComplexBuffer(outputPointer, count);
+            options.maxSegmentSq, effDepth, options.hasBranchCuts ? 1 : 0, options.branchCutAngle,
+            outPtr, outCap
+        ), 'Native planar polyline job', true);
+        return copyWasm(Float64Array, outPtr, count * 2);
     });
 }
 
 export function traceNativeStreamlines(options) {
     if (!Array.isArray(options.seeds)) throw new Error('Native streamline seeds must be an array.');
-    const seeds = options.seeds;
-    const maxSteps = requireInteger(options.maxSteps, 'Native streamline step limit');
-    if (maxSteps < 1 || maxSteps > 10000) {
-        throw new Error('Native streamline step limit must be from one through 10,000.');
-    }
-    if (!seeds.length) return [];
-    seeds.forEach((seed, index) => requireFiniteComplex(
-        { re: seed?.x ?? seed?.re, im: seed?.y ?? seed?.im },
-        `Native streamline seed ${index}`
-    ));
-    const xRange = requireIncreasingRange(options.xRange, 'Native streamline x range');
-    const yRange = requireIncreasingRange(options.yRange, 'Native streamline y range');
-    const stepSize = requireFiniteNumber(options.stepSize, 'Native streamline step size');
-    if (stepSize <= 0) throw new Error('Native streamline step size must be positive.');
-    requireBoolean(options.inverse, 'Native streamline inverse');
-    const capacity = seeds.length * maxSteps;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const seedsPointer = trackAlloc(allocations, seeds.length * 16);
-        writePointBuffer(seedsPointer, seeds.map(seed => ({ re: seed.x ?? seed.re, im: seed.y ?? seed.im })));
-        const positionsPointer = trackAlloc(allocations, capacity * 16);
-        const magnitudesPointer = trackAlloc(allocations, capacity * 8);
-        const offsetsPointer = trackAlloc(allocations, (seeds.length + 1) * 4);
-        const count = wasm.ce_trace_streamlines(
-            configPointer, seedsPointer, seeds.length,
-            xRange[0], xRange[1], yRange[0], yRange[1], stepSize,
-            maxSteps, options.inverse ? 1 : 0,
-            positionsPointer, magnitudesPointer, capacity, offsetsPointer
-        );
-        if (count < 0) throw new Error(`Native streamline job failed with status ${count}.`);
-        const view = memoryView();
-        const offsets = new Uint32Array(wasm.memory.buffer, offsetsPointer, seeds.length + 1);
-        return seeds.map((_seed, seedIndex) => Array.from(
-            { length: offsets[seedIndex + 1] - offsets[seedIndex] },
-            (_, localIndex) => {
-                const index = offsets[seedIndex] + localIndex;
-                return {
-                    x: view.getFloat64(positionsPointer + index * 16, true),
-                    y: view.getFloat64(positionsPointer + index * 16 + 8, true),
-                    magnitude: view.getFloat64(magnitudesPointer + index * 8, true)
-                };
-            }
-        ));
-    });
-}
-
-export function buildNativeVectorField(options) {
-    const density = requireInteger(options.density, 'Native vector-field density');
-    if (density < 1 || density > 256) {
-        throw new Error('Native vector-field density must be from one through 256.');
-    }
-    const xRange = requireIncreasingRange(options.xRange, 'Native vector-field x range');
-    const yRange = requireIncreasingRange(options.yRange, 'Native vector-field y range');
-    requireBoolean(options.inverse, 'Native vector-field inverse');
-    const count = (density + 1) ** 2;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const positionsPointer = trackAlloc(allocations, count * 16);
-        const vectorsPointer = trackAlloc(allocations, count * 16);
-        const magnitudesPointer = trackAlloc(allocations, count * 8);
-        const validPointer = trackAlloc(allocations, count);
-        const status = wasm.ce_build_vector_field(
-            configPointer, xRange[0], xRange[1], yRange[0], yRange[1],
-            density, options.inverse ? 1 : 0,
-            positionsPointer, vectorsPointer, magnitudesPointer, validPointer
-        );
-        if (status !== count) throw new Error(`Native vector-field job failed with status ${status}.`);
-        const view = memoryView();
-        const valid = new Uint8Array(wasm.memory.buffer, validPointer, count);
-        const result = [];
-        for (let index = 0; index < count; index += 1) {
-            if (!valid[index]) continue;
-            result.push({
-                x: view.getFloat64(positionsPointer + index * 16, true),
-                y: view.getFloat64(positionsPointer + index * 16 + 8, true),
-                re: view.getFloat64(vectorsPointer + index * 16, true),
-                im: view.getFloat64(vectorsPointer + index * 16 + 8, true),
-                magnitude: view.getFloat64(magnitudesPointer + index * 8, true)
-            });
-        }
-        return result;
-    });
-}
-
-export function buildNativeTissot(options) {
-    const density = requireInteger(options.density, 'Native Tissot density');
-    const segments = requireInteger(options.segments, 'Native Tissot segment count');
-    if (density < 1 || segments < 3) throw new Error('Native Tissot density and segment count are invalid.');
-    const columns = Math.max(4, Math.min(10, Math.round(density * 0.48)));
-    const capacity = (columns - 1) ** 2;
-    const circlePoints = segments + 1;
-    return withAllocations((allocations, allocate) => {
-        const configPointer = allocate(MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const sourceCenters = allocate(capacity * 16);
-        const mappedCenters = allocate(capacity * 16);
-        const inputRadii = allocate(capacity * 8);
-        const outputRadii = allocate(capacity * 8);
-        const critical = allocate(capacity);
-        const sourceCircles = allocate(capacity * circlePoints * 16);
-        const mappedCircles = allocate(capacity * circlePoints * 16);
-        const sourceSpokes = allocate(capacity * 2 * 16);
-        const mappedSpokes = allocate(capacity * 2 * 16);
-        const sourceArrows = allocate(capacity * 3 * 16);
-        const mappedArrows = allocate(capacity * 3 * 16);
-        const count = wasm.ce_build_tissot(
-            configPointer, options.xRange[0], options.xRange[1], options.yRange[0], options.yRange[1],
-            density, segments, sourceCenters, mappedCenters, inputRadii, outputRadii, critical,
-            sourceCircles, mappedCircles, sourceSpokes, mappedSpokes, sourceArrows, mappedArrows, capacity
-        );
-        if (count < 0) throw new Error(`Native Tissot job failed with status ${count}.`);
-        const view = memoryView();
-        const point = (pointer, index) => ({
-            re: view.getFloat64(pointer + index * 16, true),
-            im: view.getFloat64(pointer + index * 16 + 8, true)
-        });
-        const points = (pointer, offset, length) => Array.from({ length }, (_, index) => point(pointer, offset + index));
-        const criticalValues = new Uint8Array(wasm.memory.buffer, critical, count);
-        return Array.from({ length: count }, (_, index) => ({
-            sourceCenter: point(sourceCenters, index),
-            mappedCenter: point(mappedCenters, index),
-            inputRadius: view.getFloat64(inputRadii + index * 8, true),
-            outputRadius: view.getFloat64(outputRadii + index * 8, true),
-            sourceCircle: points(sourceCircles, index * circlePoints, circlePoints),
-            mappedCircle: points(mappedCircles, index * circlePoints, circlePoints),
-            sourceSpoke: points(sourceSpokes, index * 2, 2),
-            mappedSpoke: points(mappedSpokes, index * 2, 2),
-            sourceArrowhead: points(sourceArrows, index * 3, 3).filter(value => Number.isFinite(value.re)),
-            mappedArrowhead: points(mappedArrows, index * 3, 3).filter(value => Number.isFinite(value.re)),
-            isCritical: criticalValues[index] !== 0
+    const maxSteps = requireIntIn(options.maxSteps, 1, 10000, 'Native streamline step limit');
+    if (!options.seeds.length) return [];
+    const seeds = options.seeds.map((s, i) => requireFiniteComplex({ re: s?.x ?? s?.re, im: s?.y ?? s?.im }, `Native streamline seed ${i}`));
+    const xr = requireRange(options.xRange, 'Native streamline x range');
+    const yr = requireRange(options.yRange, 'Native streamline y range');
+    const stepSize = requirePosNum(options.stepSize, 'Native streamline step size');
+    requireBool(options.inverse, 'Native streamline inverse');
+    const cap = seeds.length * maxSteps;
+    return withArena(a => {
+        const cfg = a.mapConfig(options.map);
+        const seedsPtr = a.points(seeds);
+        const posPtr = a.alloc(cap * 16);
+        const magPtr = a.alloc(cap * 8);
+        const offPtr = a.alloc((seeds.length + 1) * 4);
+        checkStatus(wasm.ce_trace_streamlines(
+            cfg, seedsPtr, seeds.length, xr[0], xr[1], yr[0], yr[1],
+            stepSize, maxSteps, options.inverse ? 1 : 0, posPtr, magPtr, cap, offPtr
+        ), 'Native streamline job', true);
+        const v = memoryView();
+        const offs = new Uint32Array(wasm.memory.buffer, offPtr, seeds.length + 1);
+        return seeds.map((_, si) => Array.from({ length: offs[si + 1] - offs[si] }, (_, li) => {
+            const idx = offs[si] + li;
+            return {
+                x: v.getFloat64(posPtr + idx * 16, true),
+                y: v.getFloat64(posPtr + idx * 16 + 8, true),
+                magnitude: v.getFloat64(magPtr + idx * 8, true)
+            };
         }));
     });
 }
 
-export function findNativePreimages(options) {
-    if (!options || !Array.isArray(options.xRange) || !Array.isArray(options.yRange) ||
-        options.xRange.length !== 2 || options.yRange.length !== 2) {
-        throw new Error('Native preimage search requires viewport ranges.');
-    }
-    requireFiniteComplex(options.target, 'Native preimage target');
-    const xMin = requireFiniteNumber(options.xRange[0], 'Native preimage x minimum');
-    const xMax = requireFiniteNumber(options.xRange[1], 'Native preimage x maximum');
-    const yMin = requireFiniteNumber(options.yRange[0], 'Native preimage y minimum');
-    const yMax = requireFiniteNumber(options.yRange[1], 'Native preimage y maximum');
-    if (xMin >= xMax || yMin >= yMax) throw new Error('Native preimage ranges must increase.');
-    const requestedDensity = requireInteger(options.density, 'Native preimage density');
-    if (requestedDensity < 8 || requestedDensity > 64) {
-        throw new Error('Native preimage density must be between eight and 64.');
-    }
-    const density = requestedDensity;
-    const capacity = Math.max(16, (density + 1) ** 2);
-    const span = Math.max(xMax - xMin, yMax - yMin);
-    const tolerance = options.tolerance === undefined
-        ? Math.max(1e-8, span * 2e-6)
-        : requireFiniteNumber(options.tolerance, 'Native preimage tolerance');
-    const derivativeStep = options.derivativeStep === undefined
-        ? Math.max(1e-7, span * 2e-6)
-        : requireFiniteNumber(options.derivativeStep, 'Native preimage derivative step');
-    const mergeDistance = options.mergeDistance === undefined
-        ? Math.max(tolerance * 12, span / (density * 120))
-        : requireFiniteNumber(options.mergeDistance, 'Native preimage merge distance');
-    const maxIterations = requireInteger(options.maxIterations, 'Native preimage iteration limit');
-    if (tolerance <= 0 || derivativeStep <= 0 || mergeDistance <= 0 || maxIterations < 1) {
-        throw new Error('Native preimage search tolerances and iteration limit must be positive.');
-    }
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.map, allocations);
-        const rootsPointer = trackAlloc(allocations, capacity * 16);
-        const count = wasm.ce_find_preimages(
-            configPointer, options.target.re, options.target.im,
-            xMin, xMax, yMin, yMax,
-            density, maxIterations,
-            tolerance, derivativeStep, mergeDistance, options.inverseOutput ? 1 : 0,
-            rootsPointer, capacity
+export function buildNativeVectorField(options) {
+    const density = requireIntIn(options.density, 1, 256, 'Native vector-field density');
+    const xr = requireRange(options.xRange, 'Native vector-field x range');
+    const yr = requireRange(options.yRange, 'Native vector-field y range');
+    requireBool(options.inverse, 'Native vector-field inverse');
+    const count = (density + 1) ** 2;
+    return withArena(a => {
+        const cfg = a.mapConfig(options.map);
+        const posPtr = a.alloc(count * 16);
+        const vecPtr = a.alloc(count * 16);
+        const magPtr = a.alloc(count * 8);
+        const valPtr = a.alloc(count);
+        const st = wasm.ce_build_vector_field(
+            cfg, xr[0], xr[1], yr[0], yr[1], density, options.inverse ? 1 : 0,
+            posPtr, vecPtr, magPtr, valPtr
         );
-        if (count < 0) throw new Error(`Native preimage job failed with status ${count}.`);
-        return readComplexObjects(rootsPointer, count);
+        if (st !== count) throw new Error(`Native vector-field job failed with status ${st}.`);
+        const v = memoryView();
+        const valid = new Uint8Array(wasm.memory.buffer, valPtr, count);
+        const res = [];
+        for (let i = 0; i < count; i++) {
+            if (!valid[i]) continue;
+            res.push({
+                x: v.getFloat64(posPtr + i * 16, true),
+                y: v.getFloat64(posPtr + i * 16 + 8, true),
+                re: v.getFloat64(vecPtr + i * 16, true),
+                im: v.getFloat64(vecPtr + i * 16 + 8, true),
+                magnitude: v.getFloat64(magPtr + i * 8, true)
+            });
+        }
+        return res;
+    });
+}
+
+export function buildNativeTissot(options) {
+    const density = requireIntIn(options.density, 1, Infinity, 'Native Tissot density');
+    const segments = requireIntIn(options.segments, 3, Infinity, 'Native Tissot segment count');
+    const cols = Math.max(4, Math.min(10, Math.round(density * 0.48)));
+    const cap = (cols - 1) ** 2;
+    const cp = segments + 1;
+    return withArena(a => {
+        const cfg = a.mapConfig(options.map);
+        const srcC = a.alloc(cap * 16), mapC = a.alloc(cap * 16);
+        const inR = a.alloc(cap * 8), outR = a.alloc(cap * 8), crit = a.alloc(cap);
+        const srcCirc = a.alloc(cap * cp * 16), mapCirc = a.alloc(cap * cp * 16);
+        const srcSpoke = a.alloc(cap * 32), mapSpoke = a.alloc(cap * 32);
+        const srcArr = a.alloc(cap * 48), mapArr = a.alloc(cap * 48);
+        const count = checkStatus(wasm.ce_build_tissot(
+            cfg, options.xRange[0], options.xRange[1], options.yRange[0], options.yRange[1],
+            density, segments, srcC, mapC, inR, outR, crit,
+            srcCirc, mapCirc, srcSpoke, mapSpoke, srcArr, mapArr, cap
+        ), 'Native Tissot job', true);
+        const v = memoryView();
+        const critBuf = new Uint8Array(wasm.memory.buffer, crit, count);
+        return Array.from({ length: count }, (_, i) => ({
+            sourceCenter: readComplexAt(v, srcC + i * 16),
+            mappedCenter: readComplexAt(v, mapC + i * 16),
+            inputRadius: v.getFloat64(inR + i * 8, true),
+            outputRadius: v.getFloat64(outR + i * 8, true),
+            sourceCircle: readComplexObjects(srcCirc + i * cp * 16, cp),
+            mappedCircle: readComplexObjects(mapCirc + i * cp * 16, cp),
+            sourceSpoke: readComplexObjects(srcSpoke + i * 32, 2),
+            mappedSpoke: readComplexObjects(mapSpoke + i * 32, 2),
+            sourceArrowhead: readComplexObjects(srcArr + i * 48, 3).filter(p => Number.isFinite(p.re)),
+            mappedArrowhead: readComplexObjects(mapArr + i * 48, 3).filter(p => Number.isFinite(p.re)),
+            isCritical: critBuf[i] !== 0
+        }));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Roots, preimages, Cauchy contours, domain contours
+// ---------------------------------------------------------------------------
+export function findNativePreimages(options) {
+    requireFiniteComplex(options?.target, 'Native preimage target');
+    const xr = requireRange(options?.xRange, 'Native preimage x range');
+    const yr = requireRange(options?.yRange, 'Native preimage y range');
+    const density = requireIntIn(options.density, 8, 64, 'Native preimage density');
+    const span = Math.max(xr[1] - xr[0], yr[1] - yr[0]);
+    const tol = requirePosNum(options.tolerance ?? Math.max(1e-8, span * 2e-6), 'Native preimage tolerance');
+    const dStep = requirePosNum(options.derivativeStep ?? Math.max(1e-7, span * 2e-6), 'Native preimage derivative step');
+    const merge = requirePosNum(options.mergeDistance ?? Math.max(tol * 12, span / (density * 120)), 'Native preimage merge distance');
+    const maxIter = requireIntIn(options.maxIterations, 1, Infinity, 'Native preimage iteration limit');
+    const cap = Math.max(16, (density + 1) ** 2);
+    return withArena(a => {
+        const cfg = a.mapConfig(options.map);
+        const rootsPtr = a.alloc(cap * 16);
+        const count = checkStatus(wasm.ce_find_preimages(
+            cfg, options.target.re, options.target.im, xr[0], xr[1], yr[0], yr[1],
+            density, maxIter, tol, dStep, merge, options.inverseOutput ? 1 : 0, rootsPtr, cap
+        ), 'Native preimage job', true);
+        return readComplexObjects(rootsPtr, count);
     });
 }
 
 export function findNativePolynomialRoots(coefficients, options) {
     if (!Array.isArray(coefficients) || coefficients.length < 2) return [];
-    const maxIterations = requireInteger(options?.maxIterations, 'Native polynomial-root iteration limit');
-    const tolerance = requireFiniteNumber(options?.tolerance, 'Native polynomial-root tolerance');
-    if (maxIterations < 1 || tolerance <= 0) {
-        throw new Error('Native polynomial-root iterations and tolerance must be positive.');
-    }
-    return withAllocations(allocations => {
-        const coefficientsPointer = trackAlloc(allocations, coefficients.length * 16);
-        writePointBuffer(coefficientsPointer, coefficients.map(value => typeof value === 'number' ? { re: value, im: 0 } : value));
-        const rootsPointer = trackAlloc(allocations, (coefficients.length - 1) * 16);
-        const count = wasm.ce_find_polynomial_roots(
-            coefficientsPointer, coefficients.length,
-            maxIterations, tolerance, rootsPointer
-        );
-        if (count < 0) throw new Error(`Native polynomial-root job failed with status ${count}.`);
-        return readComplexObjects(rootsPointer, count);
+    const maxIter = requireIntIn(options?.maxIterations, 1, Infinity, 'Native polynomial-root iteration limit');
+    const tol = requirePosNum(options?.tolerance, 'Native polynomial-root tolerance');
+    return withArena(a => {
+        const coeffPtr = a.points(coefficients.map(c => typeof c === 'number' ? { re: c, im: 0 } : c));
+        const rootsPtr = a.alloc((coefficients.length - 1) * 16);
+        const count = checkStatus(wasm.ce_find_polynomial_roots(
+            coeffPtr, coefficients.length, maxIter, tol, rootsPtr
+        ), 'Native polynomial-root job', true);
+        return readComplexObjects(rootsPtr, count);
     });
 }
 
 export function analyzeNativeContour(map, points) {
     if (!Array.isArray(points) || points.length < 2) return null;
-    points.forEach((point, index) => requireFiniteComplex(point, `Native contour point ${index}`));
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, map, allocations);
-        const pointsPointer = trackAlloc(allocations, points.length * 16);
-        const pointsView = memoryView();
-        points.forEach((point, index) => writeComplex(pointsView, pointsPointer + index * 16, point));
-        const integralPointer = trackAlloc(allocations, 16);
-        const windingPointer = trackAlloc(allocations, 8);
-        const statusPointer = trackAlloc(allocations, 4);
-        const result = wasm.ce_analyze_contour(
-            configPointer, pointsPointer, points.length, integralPointer, windingPointer, statusPointer
-        );
-        if (result !== 0) throw new Error(`Native contour job failed with status ${result}.`);
-        const view = memoryView();
-        return {
-            integral: {
-                re: view.getFloat64(integralPointer, true),
-                im: view.getFloat64(integralPointer + 8, true)
-            },
-            winding: view.getFloat64(windingPointer, true),
-            status: view.getUint32(statusPointer, true)
-        };
+    points.forEach((p, i) => requireFiniteComplex(p, `Native contour point ${i}`));
+    return withArena(a => {
+        const cfg = a.mapConfig(map);
+        const ptsPtr = a.points(points);
+        const intPtr = a.alloc(16), windPtr = a.alloc(8), stPtr = a.alloc(4);
+        checkStatus(wasm.ce_analyze_contour(cfg, ptsPtr, points.length, intPtr, windPtr, stPtr), 'Native contour job');
+        const v = memoryView();
+        return { integral: readComplexAt(v, intPtr), winding: v.getFloat64(windPtr, true), status: v.getUint32(stPtr, true) };
     });
 }
 
 export function estimateNativeResidue(map, pole, radius, samples) {
     requireFiniteComplex(pole, 'Native residue pole');
-    const radiusValue = requireFiniteNumber(radius, 'Native residue radius');
-    const sampleCount = requireInteger(samples, 'Native residue sample count');
-    if (radiusValue <= 0 || sampleCount < 8) {
-        throw new Error('Native residue radius must be positive and sample count must be at least eight.');
-    }
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, map, allocations);
-        const outputPointer = trackAlloc(allocations, 16);
-        const status = wasm.ce_estimate_residue(
-            configPointer, pole.re, pole.im, radiusValue, sampleCount, outputPointer
-        );
-        if (status !== 0) throw new Error(`Native residue estimation failed with status ${status}.`);
-        const view = memoryView();
-        return { re: view.getFloat64(outputPointer, true), im: view.getFloat64(outputPointer + 8, true) };
+    const r = requirePosNum(radius, 'Native residue radius');
+    const n = requireIntIn(samples, 8, Infinity, 'Native residue sample count');
+    return withArena(a => {
+        const cfg = a.mapConfig(map);
+        const outPtr = a.alloc(16);
+        checkStatus(wasm.ce_estimate_residue(cfg, pole.re, pole.im, r, n, outPtr), 'Native residue estimation');
+        return readComplexAt(memoryView(), outPtr);
     });
 }
 
 export function generateNativeContourPoints(type, params, stepCount) {
-    const count = requireInteger(stepCount, 'Native contour step count');
-    if (count < 1) throw new Error('Native contour step count must be positive.');
-    const typeId = type === 'circle' ? 1 : (type === 'ellipse' ? 2 : 0);
+    const count = requireIntIn(stepCount, 1, Infinity, 'Native contour step count');
+    const typeId = type === 'circle' ? 1 : type === 'ellipse' ? 2 : 0;
     if (!typeId) throw new Error(`Unsupported native contour type: ${type}.`);
-    const centerX = requireFiniteNumber(params?.cx, 'Native contour center x');
-    const centerY = requireFiniteNumber(params?.cy, 'Native contour center y');
-    const paramA = requireFiniteNumber(typeId === 1 ? params?.r : params?.a, 'Native contour first radius');
-    const paramB = typeId === 1 ? 0 : requireFiniteNumber(params?.b, 'Native contour second radius');
-    if (paramA <= 0 || (typeId === 2 && paramB <= 0)) throw new Error('Native contour radii must be positive.');
-    return withAllocations(allocations => {
-        const outputPointer = trackAlloc(allocations, (count + 1) * 16);
-        const total = wasm.ce_generate_contour_points(
-            typeId, centerX, centerY, paramA, paramB, count, outputPointer
-        );
-        if (total < 0) throw new Error(`Native contour generation failed with status ${total}.`);
-        return readComplexObjects(outputPointer, total);
+    const cx = requireFiniteNumber(params?.cx, 'Native contour center x');
+    const cy = requireFiniteNumber(params?.cy, 'Native contour center y');
+    const pA = requirePosNum(typeId === 1 ? params?.r : params?.a, 'Native contour first radius');
+    const pB = typeId === 1 ? 0 : requirePosNum(params?.b, 'Native contour second radius');
+    return withArena(a => {
+        const outPtr = a.alloc((count + 1) * 16);
+        const total = checkStatus(wasm.ce_generate_contour_points(typeId, cx, cy, pA, pB, count, outPtr), 'Native contour generation', true);
+        return readComplexObjects(outPtr, total);
     });
 }
 
 export function classifyNativeContourSingularities(contourType, params, polygonContours, epsilon, singularities) {
     if (!Array.isArray(singularities) || !singularities.length) return [];
-    const typeId = contourType === 'circle' ? 1 : (contourType === 'ellipse' ? 2 : (contourType === 'contour' || contourType === 'contours' ? 3 : 0));
+    const typeId = contourType === 'circle' ? 1 : contourType === 'ellipse' ? 2
+        : (contourType === 'contour' || contourType === 'contours') ? 3 : 0;
     if (!typeId) throw new Error(`Unsupported native contour type: ${contourType}.`);
     const cx = typeId === 3 ? 0 : requireFiniteNumber(params?.cx, 'Native contour center x');
     const cy = typeId === 3 ? 0 : requireFiniteNumber(params?.cy, 'Native contour center y');
-    const paramA = typeId === 1 ? requireFiniteNumber(params?.r, 'Native contour radius')
+    const pA = typeId === 1 ? requireFiniteNumber(params?.r, 'Native contour radius')
         : typeId === 2 ? requireFiniteNumber(params?.a, 'Native contour first radius') : 0;
-    const paramB = typeId === 2 ? requireFiniteNumber(params?.b, 'Native contour second radius') : 0;
-    const epsilonValue = requireFiniteNumber(epsilon, 'Native contour epsilon');
-    if (epsilonValue < 0) throw new Error('Native contour epsilon must be non-negative.');
-    singularities.forEach((singularity, index) =>
-        requireFiniteComplex(singularity, `Native contour singularity ${index}`));
-    return withAllocations(allocations => {
-        let polygonPointsPointer = 0;
-        let polygonOffsetsPointer = 0;
-        let polygonCount = 0;
+    const pB = typeId === 2 ? requireFiniteNumber(params?.b, 'Native contour second radius') : 0;
+    const eps = requireFiniteNumber(epsilon, 'Native contour epsilon');
+    if (eps < 0) throw new Error('Native contour epsilon must be non-negative.');
+    singularities.forEach((s, i) => requireFiniteComplex(s, `Native contour singularity ${i}`));
+    return withArena(a => {
+        let polyPtsPtr = 0, polyOffPtr = 0, polyCount = 0;
         if (typeId === 3) {
             if (!Array.isArray(polygonContours) || !polygonContours.length ||
-                polygonContours.some(points => !Array.isArray(points) || !points.length)) {
+                polygonContours.some(pts => !Array.isArray(pts) || !pts.length)) {
                 throw new Error('Native polygon contour classification requires non-empty contours.');
             }
-            polygonCount = polygonContours.length;
-            const totalPoints = polygonContours.reduce((sum, points) => sum + points.length, 0);
-            polygonPointsPointer = trackAlloc(allocations, totalPoints * 16);
-            polygonOffsetsPointer = trackAlloc(allocations, (polygonCount + 1) * 4);
-            const view = memoryView();
-            let currentOffset = 0;
-            polygonContours.forEach((points, pIndex) => {
-                view.setUint32(polygonOffsetsPointer + pIndex * 4, currentOffset, true);
-                points.forEach((point, pointIndex) => {
-                    requireFiniteComplex(point, `Native polygon ${pIndex} point ${pointIndex}`);
-                    writeComplex(view, polygonPointsPointer + currentOffset * 16, point);
-                    currentOffset += 1;
-                });
+            polyCount = polygonContours.length;
+            const flat = [];
+            const offs = new Uint32Array(polyCount + 1);
+            polygonContours.forEach((pts, pi) => {
+                offs[pi] = flat.length;
+                pts.forEach((pt, idx) => flat.push(requireFiniteComplex(pt, `Native polygon ${pi} point ${idx}`)));
             });
-            view.setUint32(polygonOffsetsPointer + polygonCount * 4, currentOffset, true);
+            offs[polyCount] = flat.length;
+            polyPtsPtr = a.points(flat);
+            polyOffPtr = a.typed(Uint32Array, offs);
         }
-
-        const singPointer = trackAlloc(allocations, singularities.length * 16);
-        const insidePointer = trackAlloc(allocations, singularities.length);
-        const safePointer = trackAlloc(allocations, singularities.length);
-        const singView = memoryView();
-        singularities.forEach((sing, index) => writeComplex(singView, singPointer + index * 16, sing));
-
-        const status = wasm.ce_classify_contour_singularities(
-            typeId, cx, cy, paramA, paramB,
-            polygonPointsPointer, polygonOffsetsPointer, polygonCount,
-            epsilonValue, singPointer, singularities.length,
-            insidePointer, safePointer
-        );
-        if (status !== 0) throw new Error(`Native singularity classification failed with status ${status}.`);
-        const insideBuf = new Uint8Array(wasm.memory.buffer, insidePointer, singularities.length);
-        const safeBuf = new Uint8Array(wasm.memory.buffer, safePointer, singularities.length);
-        return Array.from({ length: singularities.length }, (_, index) => ({
-            inside: insideBuf[index] !== 0,
-            safeForResidue: safeBuf[index] !== 0
+        const singPtr = a.points(singularities);
+        const inPtr = a.alloc(singularities.length);
+        const safePtr = a.alloc(singularities.length);
+        checkStatus(wasm.ce_classify_contour_singularities(
+            typeId, cx, cy, pA, pB, polyPtsPtr, polyOffPtr, polyCount, eps,
+            singPtr, singularities.length, inPtr, safePtr
+        ), 'Native singularity classification');
+        const inBuf = new Uint8Array(wasm.memory.buffer, inPtr, singularities.length);
+        const safeBuf = new Uint8Array(wasm.memory.buffer, safePtr, singularities.length);
+        return Array.from({ length: singularities.length }, (_, i) => ({
+            inside: inBuf[i] !== 0, safeForResidue: safeBuf[i] !== 0
         }));
     });
 }
 
-function writeDomainPalette(palette, allocations) {
-    if (!Array.isArray(palette) || palette.length < 2) {
-        throw new Error('Native domain rendering requires at least two palette stops.');
-    }
-    const paletteRgPointer = trackAlloc(allocations, palette.length * 16);
-    const paletteBPointer = trackAlloc(allocations, palette.length * 8);
-    const paletteView = memoryView();
-    palette.forEach((stop, index) => {
-        if (!Array.isArray(stop) || stop.length < 3 || !stop.slice(0, 3).every(Number.isFinite)) {
-            throw new Error(`Invalid native domain palette stop at index ${index}.`);
-        }
-        paletteView.setFloat64(paletteRgPointer + index * 16, stop[0], true);
-        paletteView.setFloat64(paletteRgPointer + index * 16 + 8, stop[1], true);
-        paletteView.setFloat64(paletteBPointer + index * 8, stop[2], true);
-    });
-    return { paletteRgPointer, paletteBPointer, paletteCount: palette.length };
-}
-
-const CONTOUR_COMPONENT_IDS = Object.freeze({ real: 0, imaginary: 1, imag: 1, magnitude: 2, phase: 3 });
-
 export function renderNativeMapContour(options) {
-    const width = requireInteger(options.width, 'Native contour width');
-    const height = requireInteger(options.height, 'Native contour height');
-    const component = CONTOUR_COMPONENT_IDS[options.component];
-    if (width < 1 || height < 1 || width * height > 0x3fffffff) {
-        throw new Error('Native contour rendering requires positive integer dimensions.');
-    }
+    const w = requireIntIn(options.width, 1, Infinity, 'Native contour width');
+    const h = requireIntIn(options.height, 1, Infinity, 'Native contour height');
+    if (w * h > 0x3fffffff) throw new Error('Native contour dimensions overflow.');
+    const component = CONTOUR_COMPONENTS[options.component];
     if (component === undefined) throw new Error(`Unsupported native contour component: ${options.component}`);
-    if (typeof options.contoursEnabled !== 'boolean') {
-        throw new Error('Native contour rendering requires an explicit contoursEnabled flag.');
-    }
-    if (!Array.isArray(options.xRange) || !Array.isArray(options.yRange) ||
-        options.xRange.length !== 2 || options.yRange.length !== 2 ||
-        ![...options.xRange, ...options.yRange].every(Number.isFinite) ||
-        options.xRange[0] >= options.xRange[1] || options.yRange[0] >= options.yRange[1]) {
-        throw new Error('Native contour rendering requires finite viewport ranges.');
-    }
-    const contourInterval = requireFiniteNumber(options.contourInterval, 'Native contour interval');
-    const contourThickness = requireFiniteNumber(options.contourThickness, 'Native contour thickness');
-    if (contourInterval <= 0 || contourThickness <= 0) {
-        throw new Error('Native contour interval and thickness must be positive.');
-    }
-    const style = options.style;
-    if (!style || ![style.brightness, style.contrast, style.saturation, style.lightnessCycles].every(Number.isFinite)) {
+    requireBool(options.contoursEnabled, 'Native contour contoursEnabled');
+    const xr = requireRange(options.xRange, 'Native contour x range');
+    const yr = requireRange(options.yRange, 'Native contour y range');
+    const interval = requirePosNum(options.contourInterval, 'Native contour interval');
+    const thickness = requirePosNum(options.contourThickness, 'Native contour thickness');
+    const st = options.style;
+    if (!st || ![st.brightness, st.contrast, st.saturation, st.lightnessCycles].every(Number.isFinite)) {
         throw new Error('Native contour rendering requires finite style parameters.');
     }
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.mapOptions, allocations);
-        const { paletteRgPointer, paletteBPointer, paletteCount } = writeDomainPalette(options.paletteStops, allocations);
-        const outputLength = width * height * 4;
-        const outputPointer = trackAlloc(allocations, outputLength);
-        const status = wasm.ce_render_map_contour(
-            configPointer,
-            options.xRange[0], options.xRange[1], options.yRange[0], options.yRange[1],
-            width, height, component, options.contoursEnabled ? 1 : 0,
-            contourInterval, contourThickness,
-            paletteRgPointer, paletteBPointer, paletteCount,
-            style.brightness, style.contrast, style.saturation, style.lightnessCycles,
-            outputPointer
-        );
-        if (status !== 0) throw new Error(`Native contour rendering failed with status ${status}.`);
-        return copyWasmArray(Uint8ClampedArray, outputPointer, outputLength);
+    const stops = options.paletteStops;
+    if (!Array.isArray(stops) || stops.length < 2) throw new Error('Native domain rendering requires at least two palette stops.');
+    const rg = new Float64Array(stops.length * 2);
+    const b = new Float64Array(stops.length);
+    stops.forEach((stop, i) => {
+        if (!Array.isArray(stop) || stop.length < 3 || !stop.slice(0, 3).every(Number.isFinite)) {
+            throw new Error(`Invalid native domain palette stop at index ${i}.`);
+        }
+        rg[i * 2] = stop[0]; rg[i * 2 + 1] = stop[1]; b[i] = stop[2];
+    });
+    return withArena(a => {
+        const cfg = a.mapConfig(options.mapOptions);
+        const rgPtr = a.typed(Float64Array, rg);
+        const bPtr = a.typed(Float64Array, b);
+        const outLen = w * h * 4;
+        const outPtr = a.alloc(outLen);
+        checkStatus(wasm.ce_render_map_contour(
+            cfg, xr[0], xr[1], yr[0], yr[1], w, h, component, options.contoursEnabled ? 1 : 0,
+            interval, thickness, rgPtr, bPtr, stops.length,
+            st.brightness, st.contrast, st.saturation, st.lightnessCycles, outPtr
+        ), 'Native contour rendering');
+        return copyWasm(Uint8ClampedArray, outPtr, outLen);
     });
 }
 
-function preciseViewportArguments(viewport) {
-    const width = requireInteger(viewport?.width, 'Precise viewport width');
-    const height = requireInteger(viewport?.height, 'Precise viewport height');
-    const zoomPower = Number(viewport?.zoomPower);
-    const precisionBits = requireInteger(viewport?.precisionBits, 'Precise viewport precision');
-    if (typeof viewport?.centerRe !== 'string' || typeof viewport?.centerIm !== 'string' ||
-        width < 1 || height < 1 || precisionBits < 128 || precisionBits > 4096 ||
-        !Number.isFinite(zoomPower)) throw new Error('Native precise geometry requires a precise viewport.');
+// ---------------------------------------------------------------------------
+// Arbitrary-precision viewport projections
+// ---------------------------------------------------------------------------
+function preciseViewportArgs(vp) {
+    const width = requireIntIn(vp?.width, 1, Infinity, 'Precise viewport width');
+    const height = requireIntIn(vp?.height, 1, Infinity, 'Precise viewport height');
+    const precisionBits = requireIntIn(vp?.precisionBits, 128, 4096, 'Precise viewport precision');
+    const zoomPower = requireFiniteNumber(vp?.zoomPower, 'Precise viewport zoomPower');
+    if (typeof vp?.centerRe !== 'string' || typeof vp?.centerIm !== 'string') {
+        throw new Error('Native precise geometry requires a precise viewport.');
+    }
     return { width, height, zoomPower, precisionBits };
 }
 
-function packPrecisePixelPairs(pixels, label) {
-    if (pixels instanceof Float32Array) return pixels;
+function packPixelPairs(pixels, label) {
+    if (pixels instanceof Float32Array) {
+        if (pixels.length % 2) throw new Error(`${label} requires x/y pairs.`);
+        return pixels;
+    }
     if (!Array.isArray(pixels)) throw new Error(`${label} requires pixel pairs.`);
     const packed = new Float32Array(pixels.length * 2);
-    pixels.forEach((point, index) => {
-        packed[index * 2] = requireFiniteNumber(point?.x, `${label} point ${index} x`);
-        packed[index * 2 + 1] = requireFiniteNumber(point?.y, `${label} point ${index} y`);
+    pixels.forEach((p, i) => {
+        packed[i * 2] = requireFiniteNumber(p?.x, `${label} point ${i} x`);
+        packed[i * 2 + 1] = requireFiniteNumber(p?.y, `${label} point ${i} y`);
     });
     return packed;
 }
 
-function optionalMapPointer(options, allocations) {
-    if (!options.mapPoints) return 0;
-    const pointer = alloc(MAP_CONFIG_SIZE);
-    allocations.push(pointer);
-    writeMapConfig(pointer, options.mapOptions, allocations);
-    return pointer;
-}
-
 export function projectNativePrecisePixels(options, pixels) {
-    const input = preciseViewportArguments(options.inputViewport);
-    const output = preciseViewportArguments(options.outputViewport);
-    const packed = packPrecisePixelPairs(pixels, 'Native precise pixel geometry');
-    if (packed.length % 2) throw new Error('Native precise pixel geometry requires x/y pairs.');
-    const pointCount = packed.length / 2;
-    if (!pointCount) return new Float32Array();
-    return withAllocations(allocations => {
-        const mapPointer = optionalMapPointer(options, allocations);
-        const inputRePointer = writeCString(options.inputViewport.centerRe, allocations);
-        const inputImPointer = writeCString(options.inputViewport.centerIm, allocations);
-        const outputRePointer = writeCString(options.outputViewport.centerRe, allocations);
-        const outputImPointer = writeCString(options.outputViewport.centerIm, allocations);
-        const pixelsPointer = trackAlloc(allocations, packed.byteLength);
-        const resultPointer = trackAlloc(allocations, packed.byteLength);
-        const validPointer = trackAlloc(allocations, pointCount);
-        new Float32Array(wasm.memory.buffer, pixelsPointer, packed.length).set(packed);
-        const status = wasm.ce_project_precise_pixels(
-            mapPointer, inputRePointer, inputImPointer, input.zoomPower, input.precisionBits,
-            input.width, input.height, pixelsPointer, pointCount, options.mapPoints ? 1 : 0,
-            outputRePointer, outputImPointer, output.zoomPower, output.width, output.height,
-            resultPointer, validPointer
-        );
-        if (status !== 0) throw new Error(`Native precise pixel geometry failed with status ${status}.`);
-        return copyWasmArray(Float32Array, resultPointer, packed.length);
+    const input = preciseViewportArgs(options.inputViewport);
+    const output = preciseViewportArgs(options.outputViewport);
+    const packed = packPixelPairs(pixels, 'Native precise pixel geometry');
+    const n = packed.length / 2;
+    if (!n) return new Float32Array();
+    return withArena(a => {
+        const mapPtr = a.optionalMap(options);
+        const inRe = a.cstr(options.inputViewport.centerRe), inIm = a.cstr(options.inputViewport.centerIm);
+        const outRe = a.cstr(options.outputViewport.centerRe), outIm = a.cstr(options.outputViewport.centerIm);
+        const pxPtr = a.typed(Float32Array, packed);
+        const resPtr = a.alloc(packed.byteLength);
+        const valPtr = a.alloc(n);
+        checkStatus(wasm.ce_project_precise_pixels(
+            mapPtr, inRe, inIm, input.zoomPower, input.precisionBits, input.width, input.height,
+            pxPtr, n, options.mapPoints ? 1 : 0, outRe, outIm, output.zoomPower, output.width, output.height,
+            resPtr, valPtr
+        ), 'Native precise pixel geometry');
+        return copyWasm(Float32Array, resPtr, packed.length);
     });
 }
 
 export function projectNativePrecisePixelsToCanvas(options, pixels) {
-    const input = preciseViewportArguments(options.inputViewport);
-    const packed = packPrecisePixelPairs(pixels, 'Native precise canvas geometry');
-    if (packed.length % 2) throw new Error('Native precise canvas geometry requires x/y pairs.');
-    const pointCount = packed.length / 2;
-    if (!pointCount) return new Float32Array();
-    return withAllocations(allocations => {
-        const mapPointer = optionalMapPointer(options, allocations);
-        const inputRePointer = writeCString(options.inputViewport.centerRe, allocations);
-        const inputImPointer = writeCString(options.inputViewport.centerIm, allocations);
-        const pixelsPointer = trackAlloc(allocations, packed.byteLength);
-        const resultPointer = trackAlloc(allocations, packed.byteLength);
-        const validPointer = trackAlloc(allocations, pointCount);
-        new Float32Array(wasm.memory.buffer, pixelsPointer, packed.length).set(packed);
-        const status = wasm.ce_project_precise_pixels_to_canvas(
-            mapPointer, inputRePointer, inputImPointer, input.zoomPower, input.precisionBits,
-            input.width, input.height, pixelsPointer, pointCount, options.mapPoints ? 1 : 0,
-            requireFiniteNumber(options.outputOrigin?.x, 'Precise canvas origin x'),
-            requireFiniteNumber(options.outputOrigin?.y, 'Precise canvas origin y'),
-            requireFiniteNumber(options.outputScale?.x, 'Precise canvas scale x'),
-            requireFiniteNumber(options.outputScale?.y, 'Precise canvas scale y'),
-            resultPointer, validPointer
-        );
-        if (status !== 0) throw new Error(`Native precise-to-canvas geometry failed with status ${status}.`);
-        return copyWasmArray(Float32Array, resultPointer, packed.length);
+    const input = preciseViewportArgs(options.inputViewport);
+    const packed = packPixelPairs(pixels, 'Native precise canvas geometry');
+    const n = packed.length / 2;
+    if (!n) return new Float32Array();
+    const ox = requireFiniteNumber(options.outputOrigin?.x, 'Precise canvas origin x');
+    const oy = requireFiniteNumber(options.outputOrigin?.y, 'Precise canvas origin y');
+    const sx = requireFiniteNumber(options.outputScale?.x, 'Precise canvas scale x');
+    const sy = requireFiniteNumber(options.outputScale?.y, 'Precise canvas scale y');
+    return withArena(a => {
+        const mapPtr = a.optionalMap(options);
+        const inRe = a.cstr(options.inputViewport.centerRe), inIm = a.cstr(options.inputViewport.centerIm);
+        const pxPtr = a.typed(Float32Array, packed);
+        const resPtr = a.alloc(packed.byteLength);
+        const valPtr = a.alloc(n);
+        checkStatus(wasm.ce_project_precise_pixels_to_canvas(
+            mapPtr, inRe, inIm, input.zoomPower, input.precisionBits, input.width, input.height,
+            pxPtr, n, options.mapPoints ? 1 : 0, ox, oy, sx, sy, resPtr, valPtr
+        ), 'Native precise-to-canvas geometry');
+        return copyWasm(Float32Array, resPtr, packed.length);
     });
 }
 
 export function projectNativeValuesToPrecise(options, points) {
     if (!Array.isArray(points) || !points.length) return new Float32Array();
-    const output = preciseViewportArguments(options.outputViewport);
-    return withAllocations(allocations => {
-        const mapPointer = optionalMapPointer(options, allocations);
-        const outputRePointer = writeCString(options.outputViewport.centerRe, allocations);
-        const outputImPointer = writeCString(options.outputViewport.centerIm, allocations);
-        const pointsPointer = trackAlloc(allocations, points.length * 16);
-        const resultPointer = trackAlloc(allocations, points.length * 8);
-        const validPointer = trackAlloc(allocations, points.length);
-        const view = memoryView();
-        points.forEach((point, index) => writeComplex(view, pointsPointer + index * 16, point, NaN, NaN));
-        const status = wasm.ce_project_values_to_precise(
-            mapPointer, pointsPointer, points.length, options.mapPoints ? 1 : 0,
-            outputRePointer, outputImPointer, output.zoomPower, output.precisionBits,
-            output.width, output.height, resultPointer, validPointer
-        );
-        if (status !== 0) throw new Error(`Native precise value geometry failed with status ${status}.`);
-        return copyWasmArray(Float32Array, resultPointer, points.length * 2);
+    const output = preciseViewportArgs(options.outputViewport);
+    return withArena(a => {
+        const mapPtr = a.optionalMap(options);
+        const outRe = a.cstr(options.outputViewport.centerRe), outIm = a.cstr(options.outputViewport.centerIm);
+        const ptsPtr = a.points(points, true);
+        const resPtr = a.alloc(points.length * 8);
+        const valPtr = a.alloc(points.length);
+        checkStatus(wasm.ce_project_values_to_precise(
+            mapPtr, ptsPtr, points.length, options.mapPoints ? 1 : 0,
+            outRe, outIm, output.zoomPower, output.precisionBits, output.width, output.height,
+            resPtr, valPtr
+        ), 'Native precise value geometry');
+        return copyWasm(Float32Array, resPtr, points.length * 2);
     });
 }
 
-const TRANSFORM_SIGNAL_TYPES = Object.freeze({
-    sine: 0,
-    cosine: 1,
-    square: 2,
-    sawtooth: 3,
-    triangle: 4,
-    am: 5,
-    fm: 6,
-    chirp: 7,
-    damped_sine: 8,
-    exponential: 9,
-    gaussian: 10,
-    pulse: 11,
-    harmonics: 12,
-    beat: 13,
-    noise: 14
-});
+// ---------------------------------------------------------------------------
+// Fourier / Laplace transforms
+// ---------------------------------------------------------------------------
+function laplaceFnId(name) {
+    const id = LAPLACE_FUNCTIONS[name];
+    if (id === undefined) throw new Error(`Unsupported native Laplace function: ${name}`);
+    return id;
+}
 
 export function generateNativeTransformSignal(funcType, frequency, amplitude, timeWindow, sampleCount, randomSeed) {
-    const samples = requireInteger(sampleCount, 'Transform sample count');
-    if (samples < 1) throw new Error('Transform sample count must be positive.');
-    const signalType = TRANSFORM_SIGNAL_TYPES[funcType];
-    if (signalType === undefined) throw new Error(`Unsupported transform signal type: ${funcType}.`);
-    const frequencyValue = requireFiniteNumber(frequency, 'Transform frequency');
-    const amplitudeValue = requireFiniteNumber(amplitude, 'Transform amplitude');
-    const window = requireFiniteNumber(timeWindow, 'Transform time window');
-    if (window <= 0) throw new Error('Transform time window must be positive.');
-    const seed = requireInteger(randomSeed, 'Transform random seed');
-    if (seed < 0 || seed > 0xffffffff) throw new Error('Transform random seed must be an unsigned 32-bit integer.');
-    return withAllocations(allocations => {
-        const timesPointer = trackAlloc(allocations, samples * 8);
-        const valuesPointer = trackAlloc(allocations, samples * 8);
-        const status = wasm.ce_generate_transform_signal(
-            signalType, frequencyValue, amplitudeValue, window, samples, seed,
-            timesPointer, valuesPointer
-        );
-        if (status !== 0) throw new Error(`Native transform signal generation failed with status ${status}.`);
-        const timesBuf = new Float64Array(wasm.memory.buffer, timesPointer, samples);
-        const valuesBuf = new Float64Array(wasm.memory.buffer, valuesPointer, samples);
-        return Array.from({ length: samples }, (_, index) => ({
-            t: timesBuf[index],
-            value: valuesBuf[index]
-        }));
+    const samples = requireIntIn(sampleCount, 1, Infinity, 'Transform sample count');
+    const sigType = SIGNAL_TYPES[funcType];
+    if (sigType === undefined) throw new Error(`Unsupported transform signal type: ${funcType}.`);
+    const freq = requireFiniteNumber(frequency, 'Transform frequency');
+    const amp = requireFiniteNumber(amplitude, 'Transform amplitude');
+    const win = requirePosNum(timeWindow, 'Transform time window');
+    const seed = requireIntIn(randomSeed, 0, 0xffffffff, 'Transform random seed');
+    return withArena(a => {
+        const tPtr = a.alloc(samples * 8), vPtr = a.alloc(samples * 8);
+        checkStatus(wasm.ce_generate_transform_signal(sigType, freq, amp, win, samples, seed, tPtr, vPtr), 'Native transform signal generation');
+        const ts = new Float64Array(wasm.memory.buffer, tPtr, samples);
+        const vs = new Float64Array(wasm.memory.buffer, vPtr, samples);
+        return Array.from({ length: samples }, (_, i) => ({ t: ts[i], value: vs[i] }));
     });
 }
 
 export function computeNativeSpectrum(values) {
     if (!Array.isArray(values) || !values.length) return [];
-    const count = values.length;
-    return withAllocations(allocations => {
-        const valuesPointer = trackAlloc(allocations, count * 8);
-        const freqPointer = trackAlloc(allocations, count * 8);
-        const realPointer = trackAlloc(allocations, count * 8);
-        const imagPointer = trackAlloc(allocations, count * 8);
-        const magPointer = trackAlloc(allocations, count * 8);
-        const phasePointer = trackAlloc(allocations, count * 8);
-
-        const valBuf = new Float64Array(wasm.memory.buffer, valuesPointer, count);
-        for (let i = 0; i < count; i++) {
-            valBuf[i] = requireFiniteNumber(values[i], `Transform sample ${i}`);
-        }
-
-        const status = wasm.ce_compute_spectrum(
-            valuesPointer, count, freqPointer, realPointer, imagPointer, magPointer, phasePointer
-        );
-        if (status !== 0) throw new Error(`Native spectrum computation failed with status ${status}.`);
-
-        const freqBuf = new Float64Array(wasm.memory.buffer, freqPointer, count);
-        const realBuf = new Float64Array(wasm.memory.buffer, realPointer, count);
-        const imagBuf = new Float64Array(wasm.memory.buffer, imagPointer, count);
-        const magBuf = new Float64Array(wasm.memory.buffer, magPointer, count);
-        const phaseBuf = new Float64Array(wasm.memory.buffer, phasePointer, count);
-
-        return Array.from({ length: count }, (_, index) => ({
-            k: index,
-            frequency: freqBuf[index],
-            real: realBuf[index],
-            imag: imagBuf[index],
-            magnitude: magBuf[index],
-            phase: phaseBuf[index]
-        }));
+    const n = values.length;
+    const input = Float64Array.from(values, (v, i) => requireFiniteNumber(v, `Transform sample ${i}`));
+    return withArena(a => {
+        const valPtr = a.typed(Float64Array, input);
+        const fPtr = a.alloc(n * 8), rPtr = a.alloc(n * 8), iPtr = a.alloc(n * 8), mPtr = a.alloc(n * 8), pPtr = a.alloc(n * 8);
+        checkStatus(wasm.ce_compute_spectrum(valPtr, n, fPtr, rPtr, iPtr, mPtr, pPtr), 'Native spectrum computation');
+        const f = new Float64Array(wasm.memory.buffer, fPtr, n);
+        const re = new Float64Array(wasm.memory.buffer, rPtr, n);
+        const im = new Float64Array(wasm.memory.buffer, iPtr, n);
+        const mag = new Float64Array(wasm.memory.buffer, mPtr, n);
+        const ph = new Float64Array(wasm.memory.buffer, pPtr, n);
+        return Array.from({ length: n }, (_, k) => ({ k, frequency: f[k], real: re[k], imag: im[k], magnitude: mag[k], phase: ph[k] }));
     });
 }
 
 export function buildNativeLaplaceWinding(signal, sigma, omega, progress = 1) {
-    if (!Array.isArray(signal) || signal.length < 2) {
-        throw new Error('Native Laplace winding requires at least two signal samples.');
-    }
-    const count = signal.length;
-    const sigmaValue = requireFiniteNumber(sigma, 'Laplace sigma');
-    const omegaValue = requireFiniteNumber(omega, 'Laplace omega');
-    const progressValue = requireFiniteNumber(progress, 'Laplace animation progress');
-    if (progressValue < 0 || progressValue > 1) {
-        throw new Error('Laplace animation progress must be between zero and one.');
-    }
-
-    return withAllocations(allocations => {
-        const timesPointer = trackAlloc(allocations, count * 8);
-        const valuesPointer = trackAlloc(allocations, count * 8);
-        const woundPointer = trackAlloc(allocations, count * 16);
-        const weightedPointer = trackAlloc(allocations, count * 8);
-        const envelopePointer = trackAlloc(allocations, count * 8);
-        const integralPointer = trackAlloc(allocations, 16);
-        const maxRadiusPointer = trackAlloc(allocations, 8);
-        const maxAmplitudePointer = trackAlloc(allocations, 8);
-
-        const times = new Float64Array(wasm.memory.buffer, timesPointer, count);
-        const values = new Float64Array(wasm.memory.buffer, valuesPointer, count);
-        signal.forEach((sample, index) => {
-            times[index] = requireFiniteNumber(sample?.t, `Laplace sample ${index} time`);
-            values[index] = requireFiniteNumber(sample?.value, `Laplace sample ${index} value`);
-        });
-
-        const visible = wasm.ce_build_laplace_winding(
-            timesPointer, valuesPointer, count, sigmaValue, omegaValue, progressValue,
-            woundPointer, weightedPointer, envelopePointer, integralPointer, maxRadiusPointer,
-            maxAmplitudePointer
-        );
-        if (visible < 0) throw new Error(`Native Laplace winding failed with status ${visible}.`);
-
-        const view = memoryView();
-        const points = Array.from({ length: visible }, (_, index) => ({
-            t: times[index],
-            real: view.getFloat64(woundPointer + index * 16, true),
-            imag: view.getFloat64(woundPointer + index * 16 + 8, true)
-        }));
+    if (!Array.isArray(signal) || signal.length < 2) throw new Error('Native Laplace winding requires at least two signal samples.');
+    const n = signal.length;
+    const s = requireFiniteNumber(sigma, 'Laplace sigma');
+    const w = requireFiniteNumber(omega, 'Laplace omega');
+    const prog = requireFiniteNumber(progress, 'Laplace animation progress');
+    if (prog < 0 || prog > 1) throw new Error('Laplace animation progress must be between zero and one.');
+    const ts = Float64Array.from(signal, (x, i) => requireFiniteNumber(x?.t, `Laplace sample ${i} time`));
+    const vs = Float64Array.from(signal, (x, i) => requireFiniteNumber(x?.value, `Laplace sample ${i} value`));
+    return withArena(a => {
+        const tPtr = a.typed(Float64Array, ts), vPtr = a.typed(Float64Array, vs);
+        const woundPtr = a.alloc(n * 16), wtdPtr = a.alloc(n * 8), envPtr = a.alloc(n * 8);
+        const intPtr = a.alloc(16), maxRPtr = a.alloc(8), maxAPtr = a.alloc(8);
+        const visible = checkStatus(wasm.ce_build_laplace_winding(
+            tPtr, vPtr, n, s, w, prog, woundPtr, wtdPtr, envPtr, intPtr, maxRPtr, maxAPtr
+        ), 'Native Laplace winding', true);
+        const v = memoryView();
         return {
-            points,
-            weighted: new Float64Array(wasm.memory.buffer, weightedPointer, count).slice(),
-            envelope: new Float64Array(wasm.memory.buffer, envelopePointer, count).slice(),
-            integral: {
-                real: view.getFloat64(integralPointer, true),
-                imag: view.getFloat64(integralPointer + 8, true)
-            },
-            maxRadius: view.getFloat64(maxRadiusPointer, true),
-            maxAmplitude: view.getFloat64(maxAmplitudePointer, true),
-            sigma: sigmaValue,
-            omega: omegaValue,
-            animTime: progressValue
+            points: Array.from({ length: visible }, (_, i) => ({
+                t: ts[i], real: v.getFloat64(woundPtr + i * 16, true), imag: v.getFloat64(woundPtr + i * 16 + 8, true)
+            })),
+            weighted: copyWasm(Float64Array, wtdPtr, n),
+            envelope: copyWasm(Float64Array, envPtr, n),
+            integral: { real: v.getFloat64(intPtr, true), imag: v.getFloat64(intPtr + 8, true) },
+            maxRadius: v.getFloat64(maxRPtr, true),
+            maxAmplitude: v.getFloat64(maxAPtr, true),
+            sigma: s, omega: w, animTime: prog
         };
     });
-}
-
-const NATIVE_LAPLACE_FUNCTION_IDS = Object.freeze({
-    step: 0,
-    exponential: 1,
-    sine: 2,
-    cosine: 3,
-    damped_sine: 4,
-    damped_cosine: 5,
-    ramp: 6,
-    impulse: 7,
-    exponential_sine: 8,
-    underdamped: 9,
-    critically_damped: 10,
-    overdamped: 11
-});
-
-function laplaceFunctionId(name) {
-    const id = NATIVE_LAPLACE_FUNCTION_IDS[name];
-    if (id === undefined) throw new Error(`Unsupported native Laplace function: ${name}`);
-    return id;
 }
 
 export function buildNativeLaplaceAnalysis(options) {
-    const sampleCount = requireInteger(options.sampleCount, 'Laplace sample count');
-    if (sampleCount < 1) throw new Error('Laplace sample count must be positive.');
-    const frequency = requireFiniteNumber(options.frequency, 'Laplace frequency');
-    const damping = requireFiniteNumber(options.damping, 'Laplace damping');
-    const amplitude = requireFiniteNumber(options.amplitude, 'Laplace amplitude');
-    const timeWindow = requireFiniteNumber(options.timeWindow, 'Laplace time window');
-    if (timeWindow <= 0) throw new Error('Laplace time window must be positive.');
-    return withAllocations(allocations => {
-        const timesPointer = trackAlloc(allocations, sampleCount * 8);
-        const signalPointer = trackAlloc(allocations, sampleCount * 8);
-        const polesPointer = trackAlloc(allocations, 2 * 16);
-        const poleOrdersPointer = trackAlloc(allocations, 2 * 4);
-        const zerosPointer = trackAlloc(allocations, 2 * 16);
-        const poleCountPointer = trackAlloc(allocations, 4);
-        const zeroCountPointer = trackAlloc(allocations, 4);
-        const rocPointer = trackAlloc(allocations, 8);
-        const status = wasm.ce_generate_laplace_analysis(
-            laplaceFunctionId(options.functionKey), frequency,
-            damping, amplitude, timeWindow,
-            sampleCount, timesPointer, signalPointer, polesPointer, poleOrdersPointer,
-            zerosPointer, poleCountPointer, zeroCountPointer, rocPointer
-        );
-        if (status !== 0) throw new Error(`Native Laplace analysis failed with status ${status}.`);
-        const view = memoryView();
-        const poleCount = view.getUint32(poleCountPointer, true);
-        const zeroCount = view.getUint32(zeroCountPointer, true);
-        const samples = Array.from({ length: sampleCount }, (_, index) => ({
-            t: view.getFloat64(timesPointer + index * 8, true),
-            value: view.getFloat64(signalPointer + index * 8, true)
-        }));
-        const readFeature = (pointer, index) => ({
-            sigma: view.getFloat64(pointer + index * 16, true),
-            omega: view.getFloat64(pointer + index * 16 + 8, true)
-        });
+    const n = requireIntIn(options.sampleCount, 1, Infinity, 'Laplace sample count');
+    const freq = requireFiniteNumber(options.frequency, 'Laplace frequency');
+    const damp = requireFiniteNumber(options.damping, 'Laplace damping');
+    const amp = requireFiniteNumber(options.amplitude, 'Laplace amplitude');
+    const win = requirePosNum(options.timeWindow, 'Laplace time window');
+    return withArena(a => {
+        const tPtr = a.alloc(n * 8), sPtr = a.alloc(n * 8);
+        const pPtr = a.alloc(32), pOrdPtr = a.alloc(8), zPtr = a.alloc(32);
+        const pCntPtr = a.alloc(4), zCntPtr = a.alloc(4), rocPtr = a.alloc(8);
+        checkStatus(wasm.ce_generate_laplace_analysis(
+            laplaceFnId(options.functionKey), freq, damp, amp, win, n,
+            tPtr, sPtr, pPtr, pOrdPtr, zPtr, pCntPtr, zCntPtr, rocPtr
+        ), 'Native Laplace analysis');
+        const v = memoryView();
+        const pCnt = v.getUint32(pCntPtr, true), zCnt = v.getUint32(zCntPtr, true);
+        const feat = (p, i) => ({ sigma: v.getFloat64(p + i * 16, true), omega: v.getFloat64(p + i * 16 + 8, true) });
         return {
-            samples,
-            poles: Array.from({ length: poleCount }, (_, index) => ({
-                ...readFeature(polesPointer, index),
-                order: view.getUint32(poleOrdersPointer + index * 4, true)
-            })),
-            zeros: Array.from({ length: zeroCount }, (_, index) => readFeature(zerosPointer, index)),
-            rocBoundary: view.getFloat64(rocPointer, true)
+            samples: Array.from({ length: n }, (_, i) => ({ t: v.getFloat64(tPtr + i * 8, true), value: v.getFloat64(sPtr + i * 8, true) })),
+            poles: Array.from({ length: pCnt }, (_, i) => ({ ...feat(pPtr, i), order: v.getUint32(pOrdPtr + i * 4, true) })),
+            zeros: Array.from({ length: zCnt }, (_, i) => feat(zPtr, i)),
+            rocBoundary: v.getFloat64(rocPtr, true)
         };
     });
 }
 
-export function buildNativeLaplaceSurface(specification, options) {
-    const sigmaSteps = requireInteger(specification.sigmaSteps, 'Laplace sigma steps');
-    const omegaSteps = requireInteger(specification.omegaSteps, 'Laplace omega steps');
-    if (sigmaSteps < 1 || omegaSteps < 1) throw new Error('Laplace surface steps must be positive.');
-    if (!Array.isArray(specification.sigmaRange) || !Array.isArray(specification.omegaRange) ||
-        specification.sigmaRange.length !== 2 || specification.omegaRange.length !== 2) {
-        throw new Error('Laplace surface requires sigma and omega ranges.');
-    }
-    const sigmaMin = requireFiniteNumber(specification.sigmaRange[0], 'Laplace sigma minimum');
-    const sigmaMax = requireFiniteNumber(specification.sigmaRange[1], 'Laplace sigma maximum');
-    const omegaMin = requireFiniteNumber(specification.omegaRange[0], 'Laplace omega minimum');
-    const omegaMax = requireFiniteNumber(specification.omegaRange[1], 'Laplace omega maximum');
-    if (sigmaMin >= sigmaMax || omegaMin >= omegaMax) throw new Error('Laplace surface ranges must increase.');
-    const frequency = requireFiniteNumber(specification.frequency, 'Laplace frequency');
-    const damping = requireFiniteNumber(specification.damping, 'Laplace damping');
-    const amplitude = requireFiniteNumber(specification.amplitude, 'Laplace amplitude');
-    const clipHeight = requireFiniteNumber(options.clipHeight, 'Laplace clip height');
-    if (clipHeight <= 0) throw new Error('Laplace clip height must be positive.');
-    const vertexCount = (sigmaSteps + 1) * (omegaSteps + 1);
-    const indexCapacity = sigmaSteps * omegaSteps * 6;
-    const mode = options.mode === 'magnitude' ? 0 : options.mode === 'phase' ? 1
-        : options.mode === 'combined' ? 2 : -1;
-    if (mode < 0) throw new Error(`Unsupported Laplace surface mode: ${options.mode}.`);
-    return withAllocations(allocations => {
-        const positionsPointer = trackAlloc(allocations, vertexCount * 12);
-        const normalsPointer = trackAlloc(allocations, vertexCount * 12);
-        const magnitudesPointer = trackAlloc(allocations, vertexCount * 4);
-        const phasesPointer = trackAlloc(allocations, vertexCount * 4);
-        const indicesPointer = trackAlloc(allocations, indexCapacity * 4);
-        const indexCount = wasm.ce_build_laplace_surface(
-            laplaceFunctionId(specification.functionKey), frequency,
-            damping, amplitude,
-            sigmaMin, sigmaMax, omegaMin, omegaMax,
-            sigmaSteps, omegaSteps, mode, clipHeight,
-            positionsPointer, normalsPointer, magnitudesPointer, phasesPointer, indicesPointer
-        );
-        if (indexCount < 0) throw new Error(`Native Laplace surface failed with status ${indexCount}.`);
+export function buildNativeLaplaceSurface(spec, options) {
+    const sSteps = requireIntIn(spec.sigmaSteps, 1, Infinity, 'Laplace sigma steps');
+    const wSteps = requireIntIn(spec.omegaSteps, 1, Infinity, 'Laplace omega steps');
+    const [sMin, sMax] = requireRange(spec.sigmaRange, 'Laplace sigma range');
+    const [wMin, wMax] = requireRange(spec.omegaRange, 'Laplace omega range');
+    const freq = requireFiniteNumber(spec.frequency, 'Laplace frequency');
+    const damp = requireFiniteNumber(spec.damping, 'Laplace damping');
+    const amp = requireFiniteNumber(spec.amplitude, 'Laplace amplitude');
+    const clip = requirePosNum(options.clipHeight, 'Laplace clip height');
+    const mode = ({ magnitude: 0, phase: 1, combined: 2 })[options.mode];
+    if (mode === undefined) throw new Error(`Unsupported Laplace surface mode: ${options.mode}.`);
+    const vCount = (sSteps + 1) * (wSteps + 1);
+    const iCap = sSteps * wSteps * 6;
+    return withArena(a => {
+        const pos = a.alloc(vCount * 12), norm = a.alloc(vCount * 12);
+        const mag = a.alloc(vCount * 4), ph = a.alloc(vCount * 4), idx = a.alloc(iCap * 4);
+        const iCount = checkStatus(wasm.ce_build_laplace_surface(
+            laplaceFnId(spec.functionKey), freq, damp, amp, sMin, sMax, wMin, wMax,
+            sSteps, wSteps, mode, clip, pos, norm, mag, ph, idx
+        ), 'Native Laplace surface', true);
         return {
-            positions: copyWasmArray(Float32Array, positionsPointer, vertexCount * 3),
-            normals: copyWasmArray(Float32Array, normalsPointer, vertexCount * 3),
-            magnitudeValues: copyWasmArray(Float32Array, magnitudesPointer, vertexCount),
-            phaseValues: copyWasmArray(Float32Array, phasesPointer, vertexCount),
-            indices: copyWasmArray(Uint32Array, indicesPointer, indexCount),
-            minSigma: sigmaMin,
-            maxSigma: sigmaMax,
-            minOmega: omegaMin,
-            maxOmega: omegaMax
+            positions: copyWasm(Float32Array, pos, vCount * 3),
+            normals: copyWasm(Float32Array, norm, vCount * 3),
+            magnitudeValues: copyWasm(Float32Array, mag, vCount),
+            phaseValues: copyWasm(Float32Array, ph, vCount),
+            indices: copyWasm(Uint32Array, idx, iCount),
+            minSigma: sMin, maxSigma: sMax, minOmega: wMin, maxOmega: wMax
         };
     });
 }
 
+// ---------------------------------------------------------------------------
+// Image meshes, 3D grid folds, real surfaces & real contours
+// ---------------------------------------------------------------------------
 export function buildNativeImageMesh(options) {
-    const baseResolution = requireInteger(options.baseResolution, 'Native image-mesh base resolution');
-    const maxDepth = requireInteger(options.maxDepth, 'Native image-mesh depth');
-    const maxCells = requireInteger(options.maxCells, 'Native image-mesh cell budget');
-    const maxVertices = requireInteger(options.maxVertices, 'Native image-mesh vertex budget');
-    const maxSamples = requireInteger(options.maxSamples, 'Native image-mesh sample budget');
-    const pixelWidth = requireInteger(options.pixelWidth, 'Native image-mesh pixel width');
-    const pixelHeight = requireInteger(options.pixelHeight, 'Native image-mesh pixel height');
-    const sourceCenter = requireFiniteComplex(options.sourceCenter, 'Native image-mesh source center');
-    const sourceWidth = requireFiniteNumber(options.sourceSize?.width, 'Native image-mesh source width');
-    const sourceHeight = requireFiniteNumber(options.sourceSize?.height, 'Native image-mesh source height');
-    if (baseResolution < 1 || baseResolution > 127 || maxDepth < 0 || maxDepth > 12 ||
-        maxCells < baseResolution ** 2 || maxCells > 16383 ||
-        maxVertices < 1 || maxVertices > 65535 || maxSamples < 1 ||
-        pixelWidth < 1 || pixelHeight < 1 || sourceWidth <= 0 || sourceHeight <= 0) {
-        throw new Error('Native image-mesh dimensions and work budgets are invalid.');
-    }
+    const baseRes = requireIntIn(options.baseResolution, 1, 127, 'Native image-mesh base resolution');
+    const maxDepth = requireIntIn(options.maxDepth, 0, 12, 'Native image-mesh depth');
+    const maxCells = requireIntIn(options.maxCells, baseRes ** 2, 16383, 'Native image-mesh cell budget');
+    const maxVerts = requireIntIn(options.maxVertices, 1, 65535, 'Native image-mesh vertex budget');
+    const maxSamples = requireIntIn(options.maxSamples, 1, Infinity, 'Native image-mesh sample budget');
+    const pw = requireIntIn(options.pixelWidth, 1, Infinity, 'Native image-mesh pixel width');
+    const ph = requireIntIn(options.pixelHeight, 1, Infinity, 'Native image-mesh pixel height');
+    const srcC = requireFiniteComplex(options.sourceCenter, 'Native image-mesh source center');
+    const srcW = requirePosNum(options.sourceSize?.width, 'Native image-mesh source width');
+    const srcH = requirePosNum(options.sourceSize?.height, 'Native image-mesh source height');
     const buildFold = options.buildFold === true;
-    const foldHeightScale = requireFiniteNumber(options.foldHeightScale, 'Native image-fold height scale');
-    if (foldHeightScale <= 0) throw new Error('Native image-fold height scale must be positive.');
-    let bounds = null;
+    const foldScale = requirePosNum(options.foldHeightScale, 'Native image-fold height scale');
+    let bx = null, by = null;
     if (!options.preciseViewport) {
-        bounds = {
-            x0: requireFiniteNumber(options.bounds?.x0, 'Native image-mesh x minimum'),
-            x1: requireFiniteNumber(options.bounds?.x1, 'Native image-mesh x maximum'),
-            y0: requireFiniteNumber(options.bounds?.y0, 'Native image-mesh y minimum'),
-            y1: requireFiniteNumber(options.bounds?.y1, 'Native image-mesh y maximum')
-        };
-        if (bounds.x0 >= bounds.x1 || bounds.y0 >= bounds.y1) {
-            throw new Error('Native image-mesh bounds must increase.');
-        }
+        bx = requireRange([options.bounds?.x0, options.bounds?.x1], 'Native image-mesh x bounds');
+        by = requireRange([options.bounds?.y0, options.bounds?.y1], 'Native image-mesh y bounds');
     }
-    const indexCapacity = maxCells * 24;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.mapOptions, allocations);
-        const texturePointer = trackAlloc(allocations, maxVertices * 8);
-        const mappedPointer = trackAlloc(allocations, maxVertices * 8);
-        const indicesPointer = trackAlloc(allocations, indexCapacity * 2);
-        const statsPointer = trackAlloc(allocations, 16);
-        const foldPositionsPointer = buildFold ? alloc(maxVertices * 12) : 0;
-        const foldUvsPointer = buildFold ? alloc(maxVertices * 8) : 0;
-        const foldMappingPointer = buildFold ? alloc(32) : 0;
-        for (const pointer of [foldPositionsPointer, foldUvsPointer, foldMappingPointer]) {
-            if (pointer) allocations.push(pointer);
-        }
-        let status;
+    const iCap = maxCells * 24;
+    return withArena(a => {
+        const cfg = a.mapConfig(options.mapOptions);
+        const texPtr = a.alloc(maxVerts * 8), mapPtr = a.alloc(maxVerts * 8);
+        const idxPtr = a.alloc(iCap * 2), stPtr = a.alloc(16);
+        const fPos = buildFold ? a.alloc(maxVerts * 12) : 0;
+        const fUvs = buildFold ? a.alloc(maxVerts * 8) : 0;
+        const fMap = buildFold ? a.alloc(32) : 0;
         if (options.preciseViewport) {
             if (buildFold) throw new Error('Arbitrary-precision raster folds are not supported.');
-            const viewport = preciseViewportArguments(options.preciseViewport);
-            const centerRePointer = writeCString(options.preciseViewport.centerRe, allocations);
-            const centerImPointer = writeCString(options.preciseViewport.centerIm, allocations);
-            status = wasm.ce_build_image_mesh_precise(
-                configPointer,
-                sourceCenter.re, sourceCenter.im, sourceWidth, sourceHeight,
-                centerRePointer, centerImPointer, viewport.zoomPower, viewport.precisionBits,
-                pixelWidth, pixelHeight,
-                baseResolution, maxDepth, maxCells, maxVertices, maxSamples,
-                texturePointer, mappedPointer, indicesPointer, indexCapacity, statsPointer
-            );
+            const vp = preciseViewportArgs(options.preciseViewport);
+            checkStatus(wasm.ce_build_image_mesh_precise(
+                cfg, srcC.re, srcC.im, srcW, srcH,
+                a.cstr(options.preciseViewport.centerRe), a.cstr(options.preciseViewport.centerIm),
+                vp.zoomPower, vp.precisionBits, pw, ph, baseRes, maxDepth, maxCells, maxVerts, maxSamples,
+                texPtr, mapPtr, idxPtr, iCap, stPtr
+            ), 'Native image mesh');
         } else {
-            status = wasm.ce_build_image_mesh(
-                configPointer,
-                sourceCenter.re, sourceCenter.im, sourceWidth, sourceHeight,
-                bounds.x0, bounds.x1, bounds.y0, bounds.y1,
-                pixelWidth, pixelHeight,
-                baseResolution, maxDepth, maxCells, maxVertices, maxSamples,
-                texturePointer, mappedPointer, indicesPointer, indexCapacity, statsPointer,
-                buildFold ? 1 : 0, foldHeightScale,
-                foldPositionsPointer, foldUvsPointer, foldMappingPointer
-            );
+            checkStatus(wasm.ce_build_image_mesh(
+                cfg, srcC.re, srcC.im, srcW, srcH, bx[0], bx[1], by[0], by[1],
+                pw, ph, baseRes, maxDepth, maxCells, maxVerts, maxSamples,
+                texPtr, mapPtr, idxPtr, iCap, stPtr, buildFold ? 1 : 0, foldScale, fPos, fUvs, fMap
+            ), 'Native image mesh');
         }
-        if (status !== 0) throw new Error(`Native image mesh failed with status ${status}.`);
-        const view = memoryView();
-        const vertexCount = view.getUint32(statsPointer, true);
-        const indexCount = view.getUint32(statsPointer + 4, true);
-        const result = {
-            vertices: copyWasmArray(Float32Array, texturePointer, vertexCount * 2),
-            mappedPositions: copyWasmArray(Float32Array, mappedPointer, vertexCount * 2),
-            indices: copyWasmArray(Uint16Array, indicesPointer, indexCount),
-            cellCount: view.getUint32(statsPointer + 8, true),
-            sampleCount: view.getUint32(statsPointer + 12, true)
+        const v = memoryView();
+        const vCnt = v.getUint32(stPtr, true), iCnt = v.getUint32(stPtr + 4, true);
+        const res = {
+            vertices: copyWasm(Float32Array, texPtr, vCnt * 2),
+            mappedPositions: copyWasm(Float32Array, mapPtr, vCnt * 2),
+            indices: copyWasm(Uint16Array, idxPtr, iCnt),
+            cellCount: v.getUint32(stPtr + 8, true),
+            sampleCount: v.getUint32(stPtr + 12, true)
         };
-        if (!buildFold) return result;
-        return Object.assign(result, {
-            foldPositions: copyWasmArray(Float32Array, foldPositionsPointer, vertexCount * 3),
-            foldUvs: copyWasmArray(Float32Array, foldUvsPointer, vertexCount * 2),
+        if (!buildFold) return res;
+        return Object.assign(res, {
+            foldPositions: copyWasm(Float32Array, fPos, vCnt * 3),
+            foldUvs: copyWasm(Float32Array, fUvs, vCnt * 2),
             foldMapping: {
-                mappedCenterX: view.getFloat64(foldMappingPointer, true),
-                mappedCenterY: view.getFloat64(foldMappingPointer + 8, true),
-                sourceCenter: view.getFloat64(foldMappingPointer + 16, true),
-                scale: view.getFloat64(foldMappingPointer + 24, true)
+                mappedCenterX: v.getFloat64(fMap, true), mappedCenterY: v.getFloat64(fMap + 8, true),
+                sourceCenter: v.getFloat64(fMap + 16, true), scale: v.getFloat64(fMap + 24, true)
             }
         });
     });
 }
 
 export function buildNativeGridFold(options, pointSets) {
-    if (!Array.isArray(pointSets) || !pointSets.length) {
-        throw new Error('Native grid-fold rendering requires at least one point set.');
-    }
-    const sourceXMin = requireFiniteNumber(options.sourceXRange?.[0], 'Native grid-fold source minimum');
-    const sourceXMax = requireFiniteNumber(options.sourceXRange?.[1], 'Native grid-fold source maximum');
-    const outputXMin = requireFiniteNumber(options.outputXRange?.[0], 'Native grid-fold output x minimum');
-    const outputXMax = requireFiniteNumber(options.outputXRange?.[1], 'Native grid-fold output x maximum');
-    const outputYMin = requireFiniteNumber(options.outputYRange?.[0], 'Native grid-fold output y minimum');
-    const outputYMax = requireFiniteNumber(options.outputYRange?.[1], 'Native grid-fold output y maximum');
-    const heightScale = requireFiniteNumber(options.heightScale, 'Native grid-fold height scale');
-    if (sourceXMin >= sourceXMax || outputXMin >= outputXMax || outputYMin >= outputYMax || heightScale <= 0) {
-        throw new Error('Native grid-fold ranges must increase and height scale must be positive.');
-    }
+    if (!Array.isArray(pointSets) || !pointSets.length) throw new Error('Native grid-fold rendering requires at least one point set.');
+    const sx = requireRange(options.sourceXRange, 'Native grid-fold source x');
+    const ox = requireRange(options.outputXRange, 'Native grid-fold output x');
+    const oy = requireRange(options.outputYRange, 'Native grid-fold output y');
+    const hScale = requirePosNum(options.heightScale, 'Native grid-fold height scale');
     const offsets = new Uint32Array(pointSets.length + 1);
-    let sourceCount = 0;
-    pointSets.forEach((set, index) => {
-        if (!Array.isArray(set?.points)) throw new Error(`Native grid-fold set ${index} requires points.`);
-        if (set.color === undefined || set.color === null) {
-            throw new Error(`Native grid-fold set ${index} requires a color.`);
-        }
-        offsets[index] = sourceCount;
-        sourceCount += set.points.length;
+    const flattened = [];
+    pointSets.forEach((set, i) => {
+        if (!Array.isArray(set?.points)) throw new Error(`Native grid-fold set ${i} requires points.`);
+        if (set.color === undefined || set.color === null) throw new Error(`Native grid-fold set ${i} requires a color.`);
+        offsets[i] = flattened.length;
+        for (const p of set.points) flattened.push(p);
     });
-    offsets[pointSets.length] = sourceCount;
-    if (!sourceCount) throw new Error('Native grid-fold rendering requires source points.');
-    const lineCapacity = sourceCount + pointSets.length * 4096 + 8;
-    const pointCapacity = sourceCount;
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.mapOptions, allocations);
-        const sourcePointer = trackAlloc(allocations, sourceCount * 16);
-        const offsetsPointer = trackAlloc(allocations, offsets.byteLength);
-        const rolesPointer = trackAlloc(allocations, pointSets.length);
-        const flattened = pointSets.flatMap(set => set.points);
-        writePointBuffer(sourcePointer, flattened);
-        new Uint32Array(wasm.memory.buffer, offsetsPointer, offsets.length).set(offsets);
-        new Uint8Array(wasm.memory.buffer, rolesPointer, pointSets.length).set(
-            pointSets.map(set => set?.role === 'grid-dots' ? 1 : 0)
-        );
-        const linePositionsPointer = trackAlloc(allocations, lineCapacity * 12);
-        const lineOffsetsPointer = trackAlloc(allocations, (lineCapacity + 1) * 4);
-        const lineSetsPointer = trackAlloc(allocations, (lineCapacity + 1) * 4);
-        const pointPositionsPointer = trackAlloc(allocations, Math.max(1, pointCapacity) * 12);
-        const pointOffsetsPointer = trackAlloc(allocations, (pointSets.length + 1) * 4);
-        const pointSetsPointer = trackAlloc(allocations, (pointSets.length + 1) * 4);
-        const statsPointer = trackAlloc(allocations, 16);
-        const mappingPointer = trackAlloc(allocations, 32);
-        const status = wasm.ce_build_grid_fold(
-            configPointer, sourcePointer, offsetsPointer, rolesPointer, pointSets.length,
-            sourceXMin, sourceXMax, outputXMin, outputXMax, outputYMin, outputYMax,
-            heightScale,
-            linePositionsPointer, lineCapacity, lineOffsetsPointer, lineSetsPointer,
-            pointPositionsPointer, pointCapacity, pointOffsetsPointer, pointSetsPointer,
-            statsPointer, mappingPointer
-        );
-        if (status !== 0) throw new Error(`Native grid fold failed with status ${status}.`);
-        const view = memoryView();
-        const lineCount = view.getUint32(statsPointer, true);
-        const lineVertexCount = view.getUint32(statsPointer + 4, true);
-        const pointGroupCount = view.getUint32(statsPointer + 8, true);
-        const pointVertexCount = view.getUint32(statsPointer + 12, true);
-        const linePositions = new Float32Array(wasm.memory.buffer, linePositionsPointer, lineVertexCount * 3);
-        const pointPositions = new Float32Array(wasm.memory.buffer, pointPositionsPointer, pointVertexCount * 3);
-        const readGroups = (count, offsetsAt, setsAt, positionsAt) => Array.from({ length: count }, (_, index) => {
-            const start = view.getUint32(offsetsAt + index * 4, true);
-            const end = view.getUint32(offsetsAt + (index + 1) * 4, true);
-            const setIndex = view.getUint32(setsAt + index * 4, true);
-            return {
-                positions: new Float32Array(positionsAt.subarray(start * 3, end * 3)),
-                color: pointSets[setIndex].color
-            };
-        });
+    offsets[pointSets.length] = flattened.length;
+    if (!flattened.length) throw new Error('Native grid-fold rendering requires source points.');
+    const lineCap = flattened.length + pointSets.length * 4096 + 8;
+    const ptCap = flattened.length;
+    return withArena(a => {
+        const cfg = a.mapConfig(options.mapOptions);
+        const srcPtr = a.points(flattened);
+        const offPtr = a.typed(Uint32Array, offsets);
+        const rolesPtr = a.typed(Uint8Array, Uint8Array.from(pointSets, s => s?.role === 'grid-dots' ? 1 : 0));
+        const lPos = a.alloc(lineCap * 12), lOff = a.alloc((lineCap + 1) * 4), lSets = a.alloc((lineCap + 1) * 4);
+        const pPos = a.alloc(Math.max(1, ptCap) * 12), pOff = a.alloc((pointSets.length + 1) * 4), pSets = a.alloc((pointSets.length + 1) * 4);
+        const stPtr = a.alloc(16), mapPtr = a.alloc(32);
+        checkStatus(wasm.ce_build_grid_fold(
+            cfg, srcPtr, offPtr, rolesPtr, pointSets.length, sx[0], sx[1], ox[0], ox[1], oy[0], oy[1],
+            hScale, lPos, lineCap, lOff, lSets, pPos, ptCap, pOff, pSets, stPtr, mapPtr
+        ), 'Native grid fold');
+        const v = memoryView();
+        const lCnt = v.getUint32(stPtr, true), lVerts = v.getUint32(stPtr + 4, true);
+        const pCnt = v.getUint32(stPtr + 8, true), pVerts = v.getUint32(stPtr + 12, true);
+        const lBuf = new Float32Array(wasm.memory.buffer, lPos, lVerts * 3);
+        const pBuf = new Float32Array(wasm.memory.buffer, pPos, pVerts * 3);
+        const readGroups = (cnt, oPtr, sPtr, buf) => Array.from({ length: cnt }, (_, i) => ({
+            positions: new Float32Array(buf.subarray(v.getUint32(oPtr + i * 4, true) * 3, v.getUint32(oPtr + (i + 1) * 4, true) * 3)),
+            color: pointSets[v.getUint32(sPtr + i * 4, true)].color
+        }));
         return {
-            lines: readGroups(lineCount, lineOffsetsPointer, lineSetsPointer, linePositions),
-            points: readGroups(pointGroupCount, pointOffsetsPointer, pointSetsPointer, pointPositions),
+            lines: readGroups(lCnt, lOff, lSets, lBuf),
+            points: readGroups(pCnt, pOff, pSets, pBuf),
             mapping: {
-                mappedCenterX: view.getFloat64(mappingPointer, true),
-                mappedCenterY: view.getFloat64(mappingPointer + 8, true),
-                sourceCenter: view.getFloat64(mappingPointer + 16, true),
-                scale: view.getFloat64(mappingPointer + 24, true)
+                mappedCenterX: v.getFloat64(mapPtr, true), mappedCenterY: v.getFloat64(mapPtr + 8, true),
+                sourceCenter: v.getFloat64(mapPtr + 16, true), scale: v.getFloat64(mapPtr + 24, true)
             }
         };
     });
@@ -2459,106 +1729,76 @@ export function buildNativeGridFold(options, pointSets) {
 
 export function buildNativeFoldPreimageMarkers(options, roots) {
     if (!Array.isArray(roots) || !roots.length) return new Float32Array();
-    return withAllocations(allocations => {
-        const mapPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(mapPointer, options.mapOptions, allocations);
-        const rootsPointer = trackAlloc(allocations, roots.length * 16);
-        const positionsPointer = trackAlloc(allocations, roots.length * 12);
-        writePointBuffer(rootsPointer, roots);
-        const count = wasm.ce_build_fold_preimage_markers(
-            mapPointer, rootsPointer, roots.length,
+    return withArena(a => {
+        const cfg = a.mapConfig(options.mapOptions);
+        const rPtr = a.points(roots);
+        const posPtr = a.alloc(roots.length * 12);
+        const cnt = checkStatus(wasm.ce_build_fold_preimage_markers(
+            cfg, rPtr, roots.length,
             Number(options.mapping.mappedCenterX), Number(options.mapping.mappedCenterY),
             Number(options.mapping.sourceCenter), Number(options.mapping.scale), Number(options.heightScale),
-            positionsPointer
-        );
-        if (count < 0) throw new Error(`Native fold preimage geometry failed with status ${count}.`);
-        return copyWasmArray(Float32Array, positionsPointer, count * 3);
+            posPtr
+        ), 'Native fold preimage geometry', true);
+        return copyWasm(Float32Array, posPtr, cnt * 3);
     });
 }
 
+function validateRealInputs(o, label) {
+    const xr = requireRange(o.xRange, `${label} x range`);
+    const yr = requireRange(o.yRange, `${label} y range`);
+    const uP = requireIntIn(o.inputUPreset, 0, 9, `${label} u input preset`);
+    const vP = requireIntIn(o.inputVPreset, 0, 9, `${label} v input preset`);
+    const comp = requireIntIn(o.component, 0, 2, `${label} component`);
+    if ((uP === 0) !== Boolean(o.inputUProgram?.instructions?.length) ||
+        (vP === 0) !== Boolean(o.inputVProgram?.instructions?.length)) {
+        throw new Error(`Generic ${label} inputs require exactly one expression program.`);
+    }
+    return { xr, yr, uP, vP, comp };
+}
+
 export function buildNativeRealSurface(options) {
-    const segments = requireInteger(options.segments, 'Native real-surface segment count');
-    if (segments < 1) throw new Error('Native real-surface segment count must be positive.');
-    if (!Array.isArray(options.xRange) || !Array.isArray(options.yRange) ||
-        options.xRange.length !== 2 || options.yRange.length !== 2) {
-        throw new Error('Native real surface requires x and y ranges.');
-    }
-    const xMin = requireFiniteNumber(options.xRange[0], 'Native real-surface x minimum');
-    const xMax = requireFiniteNumber(options.xRange[1], 'Native real-surface x maximum');
-    const yMin = requireFiniteNumber(options.yRange[0], 'Native real-surface y minimum');
-    const yMax = requireFiniteNumber(options.yRange[1], 'Native real-surface y maximum');
-    if (xMin >= xMax || yMin >= yMax) throw new Error('Native real-surface ranges must increase.');
-    const inputUPreset = requireInteger(options.inputUPreset, 'Native real-surface u input preset');
-    const inputVPreset = requireInteger(options.inputVPreset, 'Native real-surface v input preset');
-    const component = requireInteger(options.component, 'Native real-surface component');
-    const heightScale = requireFiniteNumber(options.heightScale, 'Native real-surface height scale');
-    if (inputUPreset < 0 || inputUPreset > 9 || inputVPreset < 0 || inputVPreset > 9 ||
-        component < 0 || component > 2 || heightScale <= 0) {
-        throw new Error('Native real-surface presets, component, or height scale are invalid.');
-    }
-    if ((inputUPreset === 0) !== Boolean(options.inputUProgram?.instructions?.length) ||
-        (inputVPreset === 0) !== Boolean(options.inputVProgram?.instructions?.length)) {
-        throw new Error('Generic native real-surface inputs require exactly one expression program.');
-    }
-    const stride = segments + 1;
-    const vertexCount = stride * stride;
-    const maxIndexCount = segments * segments * 6;
+    const segments = requireIntIn(options.segments, 1, Infinity, 'Native real-surface segment count');
+    const { xr, yr, uP, vP, comp } = validateRealInputs(options, 'Native real-surface');
+    const hScale = requirePosNum(options.heightScale, 'Native real-surface height scale');
     const valuesOnly = options.valuesOnly === true;
-    const palette = options.palette;
-    if (!valuesOnly && (!(palette instanceof Float32Array) || palette.length < 6 || palette.length % 3 ||
-        !palette.every(value => Number.isFinite(value) && value >= 0 && value <= 1))) {
-        throw new Error('Native real surface requires a normalized RGB Float32 palette.');
-    }
-    return withAllocations(allocations => {
-        const configPointer = trackAlloc(allocations, MAP_CONFIG_SIZE);
-        writeMapConfig(configPointer, options.mapOptions, allocations);
-        const inputUPointer = writeInstructionBuffer(options.inputUProgram, allocations);
-        const inputVPointer = writeInstructionBuffer(options.inputVProgram, allocations);
-        const palettePointer = valuesOnly ? 0 : alloc(palette.byteLength);
-        if (palettePointer) {
-            allocations.push(palettePointer);
-            new Float32Array(wasm.memory.buffer, palettePointer, palette.length).set(palette);
-        }
-        const positionsPointer = valuesOnly ? 0 : alloc(vertexCount * 12);
-        const normalsPointer = valuesOnly ? 0 : alloc(vertexCount * 12);
-        const colorsPointer = valuesOnly ? 0 : alloc(vertexCount * 12);
-        const rawValuesPointer = valuesOnly ? 0 : alloc(vertexCount * 4);
-        const phasesPointer = valuesOnly ? 0 : alloc(vertexCount * 4);
-        const indicesPointer = valuesOnly ? 0 : alloc(maxIndexCount * 4);
-        for (const pointer of [positionsPointer, normalsPointer, colorsPointer, rawValuesPointer,
-            phasesPointer, indicesPointer]) if (pointer) allocations.push(pointer);
-        const valuesPointer = trackAlloc(allocations, vertexCount * 8);
-        const minimumPointer = trackAlloc(allocations, 8);
-        const maximumPointer = trackAlloc(allocations, 8);
-        const finitePointer = trackAlloc(allocations, 4);
-        const indexCount = wasm.ce_build_real_surface(
-            configPointer, xMin, xMax, yMin, yMax,
-            segments,
-            inputUPreset, inputUPointer, options.inputUProgram?.instructions?.length ?? 0,
-            inputVPreset, inputVPointer, options.inputVProgram?.instructions?.length ?? 0,
-            component, heightScale, options.phaseColor ? 1 : 0,
-            palettePointer, valuesOnly ? 0 : palette.length / 3, valuesOnly ? 1 : 0,
-            positionsPointer, normalsPointer, colorsPointer, rawValuesPointer,
-            valuesPointer, phasesPointer, indicesPointer,
-            minimumPointer, maximumPointer, finitePointer
-        );
-        if (indexCount < 0) throw new Error(`Native real surface failed with status ${indexCount}.`);
-        const view = memoryView();
-        const result = {
-            segments, vertexCount,
-            values: copyWasmArray(Float64Array, valuesPointer, vertexCount),
-            minValue: view.getFloat64(minimumPointer, true),
-            maxValue: view.getFloat64(maximumPointer, true),
-            finiteResultCount: view.getUint32(finitePointer, true)
+    if (!valuesOnly) requirePalette(options.palette, 'Native real surface');
+    const vCount = (segments + 1) ** 2;
+    const iCap = segments * segments * 6;
+    return withArena(a => {
+        const cfg = a.mapConfig(options.mapOptions);
+        const uPtr = a.instructions(options.inputUProgram), vPtr = a.instructions(options.inputVProgram);
+        const palPtr = valuesOnly ? 0 : a.typed(Float32Array, options.palette);
+        const pos = valuesOnly ? 0 : a.alloc(vCount * 12);
+        const norm = valuesOnly ? 0 : a.alloc(vCount * 12);
+        const col = valuesOnly ? 0 : a.alloc(vCount * 12);
+        const raw = valuesOnly ? 0 : a.alloc(vCount * 4);
+        const ph = valuesOnly ? 0 : a.alloc(vCount * 4);
+        const idx = valuesOnly ? 0 : a.alloc(iCap * 4);
+        const vals = a.alloc(vCount * 8), minPtr = a.alloc(8), maxPtr = a.alloc(8), finPtr = a.alloc(4);
+        const iCount = checkStatus(wasm.ce_build_real_surface(
+            cfg, xr[0], xr[1], yr[0], yr[1], segments,
+            uP, uPtr, options.inputUProgram?.instructions?.length ?? 0,
+            vP, vPtr, options.inputVProgram?.instructions?.length ?? 0,
+            comp, hScale, options.phaseColor ? 1 : 0,
+            palPtr, valuesOnly ? 0 : options.palette.length / 3, valuesOnly ? 1 : 0,
+            pos, norm, col, raw, vals, ph, idx, minPtr, maxPtr, finPtr
+        ), 'Native real surface', true);
+        const v = memoryView();
+        const res = {
+            segments, vertexCount: vCount,
+            values: copyWasm(Float64Array, vals, vCount),
+            minValue: v.getFloat64(minPtr, true),
+            maxValue: v.getFloat64(maxPtr, true),
+            finiteResultCount: v.getUint32(finPtr, true)
         };
-        if (valuesOnly) return result;
-        return Object.assign(result, {
-            positions: copyWasmArray(Float32Array, positionsPointer, vertexCount * 3),
-            normals: copyWasmArray(Float32Array, normalsPointer, vertexCount * 3),
-            colors: copyWasmArray(Float32Array, colorsPointer, vertexCount * 3),
-            rawValues: copyWasmArray(Float32Array, rawValuesPointer, vertexCount),
-            phases: copyWasmArray(Float32Array, phasesPointer, vertexCount),
-            indices: copyWasmArray(Uint32Array, indicesPointer, indexCount)
+        if (valuesOnly) return res;
+        return Object.assign(res, {
+            positions: copyWasm(Float32Array, pos, vCount * 3),
+            normals: copyWasm(Float32Array, norm, vCount * 3),
+            colors: copyWasm(Float32Array, col, vCount * 3),
+            rawValues: copyWasm(Float32Array, raw, vCount),
+            phases: copyWasm(Float32Array, ph, vCount),
+            indices: copyWasm(Uint32Array, idx, iCount)
         });
     });
 }
@@ -2566,87 +1806,40 @@ export function buildNativeRealSurface(options) {
 export function renderNativeRealContour(options) {
     const grid = options.scalarGrid;
     const gridEnabled = Boolean(grid);
-    const width = requireInteger(options.width, 'Native real-contour width');
-    const height = requireInteger(options.height, 'Native real-contour height');
-    if (width < 1 || height < 1 || width * height > 0x3fffffff) {
-        throw new Error('Native real-contour rendering requires positive integer dimensions.');
-    }
-    const values = grid?.values;
-    const colors = grid?.colors;
-    const sourceWidth = gridEnabled ? requireInteger(grid.sourceWidth, 'Native real-contour source width') : 0;
-    const sourceHeight = gridEnabled ? requireInteger(grid.sourceHeight, 'Native real-contour source height') : 0;
-    if (gridEnabled && (!(values instanceof Float32Array) || !(colors instanceof Float32Array) ||
-        sourceWidth < 2 || sourceHeight < 2 || values.length !== sourceWidth * sourceHeight ||
-        colors.length !== values.length * 3)) {
+    const w = requireIntIn(options.width, 1, Infinity, 'Native real-contour width');
+    const h = requireIntIn(options.height, 1, Infinity, 'Native real-contour height');
+    if (w * h > 0x3fffffff) throw new Error('Native real-contour dimensions overflow.');
+    const srcW = gridEnabled ? requireIntIn(grid.sourceWidth, 2, Infinity, 'Native real-contour source width') : 0;
+    const srcH = gridEnabled ? requireIntIn(grid.sourceHeight, 2, Infinity, 'Native real-contour source height') : 0;
+    if (gridEnabled && (!(grid.values instanceof Float32Array) || !(grid.colors instanceof Float32Array) ||
+        grid.values.length !== srcW * srcH || grid.colors.length !== grid.values.length * 3)) {
         throw new Error('Native real-contour scalar grid dimensions are inconsistent.');
     }
-    let xMin = 0; let xMax = 1; let yMin = 0; let yMax = 1;
-    let inputUPreset = 3; let inputVPreset = 3; let component = 0;
+    let xr = [0, 1], yr = [0, 1], uP = 3, vP = 3, comp = 0;
     if (!gridEnabled) {
-        if (!Array.isArray(options.xRange) || !Array.isArray(options.yRange) ||
-            options.xRange.length !== 2 || options.yRange.length !== 2) {
-            throw new Error('Native real-contour rendering requires x and y ranges.');
-        }
-        xMin = requireFiniteNumber(options.xRange[0], 'Native real-contour x minimum');
-        xMax = requireFiniteNumber(options.xRange[1], 'Native real-contour x maximum');
-        yMin = requireFiniteNumber(options.yRange[0], 'Native real-contour y minimum');
-        yMax = requireFiniteNumber(options.yRange[1], 'Native real-contour y maximum');
-        inputUPreset = requireInteger(options.inputUPreset, 'Native real-contour u input preset');
-        inputVPreset = requireInteger(options.inputVPreset, 'Native real-contour v input preset');
-        component = requireInteger(options.component, 'Native real-contour component');
-        if (xMin >= xMax || yMin >= yMax || inputUPreset < 0 || inputUPreset > 9 ||
-            inputVPreset < 0 || inputVPreset > 9 || component < 0 || component > 2 ||
-            (inputUPreset === 0) !== Boolean(options.inputUProgram?.instructions?.length) ||
-            (inputVPreset === 0) !== Boolean(options.inputVProgram?.instructions?.length)) {
-            throw new Error('Native real-contour inputs are invalid.');
-        }
+        ({ xr, yr, uP, vP, comp } = validateRealInputs(options, 'Native real-contour'));
+        requirePalette(options.palette, 'Native real-contour rendering');
     }
-    if (typeof options.contoursEnabled !== 'boolean') {
-        throw new Error('Native real-contour rendering requires an explicit contoursEnabled flag.');
-    }
-    const contourInterval = requireFiniteNumber(options.contourInterval, 'Native real-contour interval');
-    const contourThickness = requireFiniteNumber(options.contourThickness, 'Native real-contour thickness');
-    if (contourInterval <= 0 || contourThickness <= 0) {
-        throw new Error('Native real-contour interval and thickness must be positive.');
-    }
-    const palette = gridEnabled ? null : options.palette;
-    if (!gridEnabled && (!(palette instanceof Float32Array) || palette.length < 6 || palette.length % 3 ||
-        !palette.every(value => Number.isFinite(value) && value >= 0 && value <= 1))) {
-        throw new Error('Native real-contour rendering requires a normalized RGB Float32 palette.');
-    }
-
-    return withAllocations(allocations => {
-        const configPointer = gridEnabled ? 0 : alloc(MAP_CONFIG_SIZE);
-        if (configPointer) {
-            allocations.push(configPointer);
-            writeMapConfig(configPointer, options.mapOptions, allocations);
-        }
-        const inputUPointer = gridEnabled ? 0 : writeInstructionBuffer(options.inputUProgram, allocations);
-        const inputVPointer = gridEnabled ? 0 : writeInstructionBuffer(options.inputVProgram, allocations);
-        const palettePointer = gridEnabled ? 0 : alloc(palette.byteLength);
-        if (palettePointer) {
-            allocations.push(palettePointer);
-            new Float32Array(wasm.memory.buffer, palettePointer, palette.length).set(palette);
-        }
-        const valuesPointer = gridEnabled ? alloc(values.byteLength) : 0;
-        const colorsPointer = gridEnabled ? alloc(colors.byteLength) : 0;
-        if (valuesPointer) allocations.push(valuesPointer);
-        if (colorsPointer) allocations.push(colorsPointer);
-        if (gridEnabled) {
-            new Float32Array(wasm.memory.buffer, valuesPointer, values.length).set(values);
-            new Float32Array(wasm.memory.buffer, colorsPointer, colors.length).set(colors);
-        }
-        const outputLength = width * height * 4;
-        const outputPointer = trackAlloc(allocations, outputLength);
-        const status = wasm.ce_render_real_contour(
-            configPointer, xMin, xMax, yMin, yMax, width, height,
-            inputUPreset, inputUPointer, options.inputUProgram?.instructions?.length ?? 0,
-            inputVPreset, inputVPointer, options.inputVProgram?.instructions?.length ?? 0,
-            component, options.contoursEnabled ? 1 : 0, contourInterval, contourThickness,
-            palettePointer, gridEnabled ? 0 : palette.length / 3,
-            valuesPointer, colorsPointer, sourceWidth, sourceHeight, outputPointer
-        );
-        if (status !== 0) throw new Error(`Native real-contour rendering failed with status ${status}.`);
-        return copyWasmArray(Uint8ClampedArray, outputPointer, outputLength);
+    requireBool(options.contoursEnabled, 'Native real-contour contoursEnabled');
+    const interval = requirePosNum(options.contourInterval, 'Native real-contour interval');
+    const thickness = requirePosNum(options.contourThickness, 'Native real-contour thickness');
+    return withArena(a => {
+        const cfg = gridEnabled ? 0 : a.mapConfig(options.mapOptions);
+        const uPtr = gridEnabled ? 0 : a.instructions(options.inputUProgram);
+        const vPtr = gridEnabled ? 0 : a.instructions(options.inputVProgram);
+        const palPtr = gridEnabled ? 0 : a.typed(Float32Array, options.palette);
+        const valPtr = gridEnabled ? a.typed(Float32Array, grid.values) : 0;
+        const colPtr = gridEnabled ? a.typed(Float32Array, grid.colors) : 0;
+        const outLen = w * h * 4;
+        const outPtr = a.alloc(outLen);
+        checkStatus(wasm.ce_render_real_contour(
+            cfg, xr[0], xr[1], yr[0], yr[1], w, h,
+            uP, uPtr, options.inputUProgram?.instructions?.length ?? 0,
+            vP, vPtr, options.inputVProgram?.instructions?.length ?? 0,
+            comp, options.contoursEnabled ? 1 : 0, interval, thickness,
+            palPtr, gridEnabled ? 0 : options.palette.length / 3,
+            valPtr, colPtr, srcW, srcH, outPtr
+        ), 'Native real-contour rendering');
+        return copyWasm(Uint8ClampedArray, outPtr, outLen);
     });
 }

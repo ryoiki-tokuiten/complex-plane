@@ -3,584 +3,324 @@ import { state, context, zPlaneParams } from '../store/state.js';
 import { resolveActiveMap } from '../math/active-map.js';
 import { NUM_POINTS_CURVE } from '../constants/numerical.js';
 import { mapCanvasToWorldCoords, mapToCanvasCoords } from '../utils/canvas-utils.js';
+import { buildInputShapeGeometryConfig, generateInputShapePointSets } from './shape-generators.js';
 import {
-    buildInputShapeGeometryConfig,
-    generateInputShapePointSets
-} from './shape-generators.js';
-import {
-    addCanvasTextSprite,
-    addThreeLineSegments,
-    addThreePointCloud,
-    appendPolylineSegments,
-    disposeThreeObject,
-    scaleSignedOutput
+    addCanvasTextSprite, addThreeLineSegments, addThreePointCloud, appendPolylineSegments,
+    createOrthographicSceneHost, disposeThreeObject, scaleSignedOutput
 } from './three-utils.js';
 import { buildLaplaceWinding } from '../analysis/laplace-transform.js';
 import { requireFiniteNumber, requireInteger, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { CUSTOM_GRID_INPUT_SHAPES } from '../constants/grid-shapes.js';
-import { createOrthographicSceneHost } from './parallel-3d-graphs.js';
 
-const GRAPHABLE_INPUT_SHAPES = new Set([
-    'grid_cartesian',
-    'grid_polar',
-    'grid_logpolar',
-    'grid_logcartesian',
-    'line',
-    'circle',
-    'arbitrary',
-    ...CUSTOM_GRID_INPUT_SHAPES
-]);
-const GRID_INPUT_SHAPES = new Set([
-    'grid_cartesian',
-    'grid_polar',
-    'grid_logpolar',
-    'grid_logcartesian'
-]);
+const GRID_INPUT_SHAPES = new Set(['grid_cartesian', 'grid_polar', 'grid_logpolar', 'grid_logcartesian']);
+const GRAPHABLE_INPUT_SHAPES = new Set([...GRID_INPUT_SHAPES, 'line', 'circle', 'arbitrary', ...CUSTOM_GRID_INPUT_SHAPES]);
 
-const AXIS_COLOR = 0xaeb8cc;
-const GRID_COLOR = 0x43506b;
-const INPUT_TICK_COLOR = 0xf3f6ff;
-const RE_COLOR = 0xffd45f;
-const IM_COLOR = 0x5dd8e8;
-const TRACE_COLOR = 0xdfe8ff;
-const FOCUS_BOX_COLOR = 0xffd43b;
-const INTERSECTION_COLOR = 0xf8fafc;
-const RE_EMISSIVE = 0x4c3504;
-const IM_EMISSIVE = 0x053846;
-const SELECTION_STROKE = 'rgba(255, 220, 120, 0.95)';
-const SELECTION_GLOW = 'rgba(255, 199, 92, 0.28)';
-const SAMPLE_COUNT = 241;
-const FULL_GRID_SAMPLE_COUNT = 161;
-const INPUT_AXIS_HALF = 4.4;
-const OUTPUT_AXIS_HALF = 2.05;
-const DEPTH_AXIS_HALF = 2.05;
-const MAX_TICK_LABELS = 5;
-const CURVE_RADIUS = 0.026;
-const AXIS_RADIUS = 0.014;
-const GRID_RADIUS = 0.0045;
-const TRACE_RADIUS = 0.014;
-const FRUSTUM_HEIGHT = 6.3;
-const FRUSTUM_MIN_HALF_WIDTH = 5.65;
-const FULL_GRID_FRAME_SPACING = 7.5;
-const FOURIER_RING_RADIUS = 0.72;
-const EPSILON = 1e-10;
+const AXIS_COLOR = 0xaeb8cc, GRID_COLOR = 0x43506b, INPUT_TICK_COLOR = 0xf3f6ff;
+const RE_COLOR = 0xffd45f, IM_COLOR = 0x5dd8e8, TRACE_COLOR = 0xdfe8ff;
+const FOCUS_BOX_COLOR = 0xffd43b, INTERSECTION_COLOR = 0xf8fafc;
+const RE_EMISSIVE = 0x4c3504, IM_EMISSIVE = 0x053846;
+const SAMPLE_COUNT = 241, FULL_GRID_SAMPLE_COUNT = 161;
+const INPUT_AXIS_HALF = 4.4, OUTPUT_AXIS_HALF = 2.05, DEPTH_AXIS_HALF = 2.05;
+const MAX_TICK_LABELS = 5, CURVE_RADIUS = 0.026, AXIS_RADIUS = 0.014, GRID_RADIUS = 0.0045, TRACE_RADIUS = 0.014;
+const FRUSTUM_HEIGHT = 6.3, FRUSTUM_MIN_HALF_WIDTH = 5.65, FULL_GRID_FRAME_SPACING = 7.5, FOURIER_RING_RADIUS = 0.72;
+const EPS = 1e-10;
 
 let activeGraphRenderer = null;
 let graphDataCache = null;
 let fullGridDataCache = null;
 
-function pointSetPoints(pointSet, label = 'Transformation-graph point set') {
-    if (!Array.isArray(pointSet?.points)) throw new Error(`${label} requires a points array.`);
-    return pointSet.points;
-}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const normZero = v => Math.abs(v) < EPS ? 0 : v;
+const trimFixed = t => t.replace(/(\.\d*?[1-9])0+$/u, '$1').replace(/\.0+$/u, '');
+const isPolarShape = (s = state.currentInputShape) => s === 'grid_polar' || s === 'grid_logpolar';
+const graphModeActive = () => state.graphViewEnabled && !state.laplaceModeEnabled;
 
-function clamp(value, min, max) {
-    return Math.max(min, Math.min(max, value));
-}
-
-function lerp(a, b, t) {
-    return a + (b - a) * t;
-}
-
-function normalizedNumber(value) {
-    return Math.abs(value) < EPSILON ? 0 : value;
-}
-
-function trimFixed(text) {
-    return text
-        .replace(/(\.\d*?[1-9])0+$/u, '$1')
-        .replace(/\.0+$/u, '');
+function pointSetPoints(ps, label = 'Transformation-graph point set') {
+    if (!Array.isArray(ps?.points)) throw new Error(`${label} requires a points array.`);
+    return ps.points;
 }
 
 function formatNumber(value) {
-    const normalized = normalizedNumber(value);
-    const abs = Math.abs(normalized);
-    if (!Number.isFinite(normalized)) return 'NaN';
-    if (abs >= 1000 || (abs > 0 && abs < 0.001)) return normalized.toExponential(2);
-    if (abs >= 100) return trimFixed(normalized.toFixed(1));
-    if (abs >= 10) return trimFixed(normalized.toFixed(2));
-    return trimFixed(normalized.toFixed(3));
+    const n = normZero(value), abs = Math.abs(n);
+    if (!Number.isFinite(n)) return 'NaN';
+    if (abs >= 1000 || (abs > 0 && abs < 0.001)) return n.toExponential(2);
+    return trimFixed(n.toFixed(abs >= 100 ? 1 : abs >= 10 ? 2 : 3));
 }
 
-function formatComplexPoint(point) {
-    const re = normalizedNumber(point.re);
-    const im = normalizedNumber(point.im);
-    const reText = formatNumber(re);
-    const imText = formatNumber(Math.abs(im));
-
-    if (im === 0) return reText;
-    if (re === 0) return `${im < 0 ? '-' : ''}${imText}i`;
-    return `${reText} ${im < 0 ? '-' : '+'} ${imText}i`;
+function formatComplexPoint(pt) {
+    const re = normZero(pt.re), im = normZero(pt.im);
+    const reT = formatNumber(re), imT = formatNumber(Math.abs(im));
+    if (im === 0) return reT;
+    if (re === 0) return `${im < 0 ? '-' : ''}${imT}i`;
+    return `${reT} ${im < 0 ? '-' : '+'} ${imT}i`;
 }
 
-export function isGraphViewSupported(shape = state.currentInputShape) {
-    return GRAPHABLE_INPUT_SHAPES.has(shape);
-}
-
-export function isFullGridPerspectiveSupported(shape = state.currentInputShape) {
-    return GRID_INPUT_SHAPES.has(shape);
-}
-
-function graphModeActive() {
-    return state.graphViewEnabled
-        && !state.laplaceModeEnabled;
-}
+export const isGraphViewSupported = (shape = state.currentInputShape) => GRAPHABLE_INPUT_SHAPES.has(shape);
+export const isFullGridPerspectiveSupported = (shape = state.currentInputShape) => GRID_INPUT_SHAPES.has(shape);
 
 function getGraphPointSets(planeParams = zPlaneParams, curvePoints = null) {
     if (!isGraphViewSupported()) return [];
-
-    const config = buildInputShapeGeometryConfig(planeParams, {
+    const pointSets = generateInputShapePointSets(buildInputShapeGeometryConfig(planeParams, {
         curvePoints: curvePoints ?? Math.max(SAMPLE_COUNT * 2, Math.min(NUM_POINTS_CURVE, 1000))
-    });
-
-    const pointSets = generateInputShapePointSets(config);
+    }));
     if (!Array.isArray(pointSets)) throw new Error('Input-shape generation must return point sets.');
-    pointSets.forEach((set, index) => pointSetPoints(set, `Transformation-graph point set ${index}`));
-    return pointSets.filter(set => set.points.length > 1);
+    pointSets.forEach((s, i) => pointSetPoints(s, `Transformation-graph point set ${i}`));
+    return pointSets.filter(s => s.points.length > 1);
 }
 
-function pointSegmentDistanceSq(point, start, end) {
-    const dx = end.re - start.re;
-    const dy = end.im - start.im;
-    const lenSq = dx * dx + dy * dy;
-
-    if (lenSq <= EPSILON) {
-        const sx = point.re - start.re;
-        const sy = point.im - start.im;
-        return sx * sx + sy * sy;
-    }
-
-    const t = clamp(((point.re - start.re) * dx + (point.im - start.im) * dy) / lenSq, 0, 1);
-    const nearestRe = start.re + dx * t;
-    const nearestIm = start.im + dy * t;
-    const ox = point.re - nearestRe;
-    const oy = point.im - nearestIm;
-    return ox * ox + oy * oy;
+function projectToSegment(pt, a, b) {
+    const dx = b.re - a.re, dy = b.im - a.im, lenSq = dx * dx + dy * dy;
+    const t = lenSq <= EPS ? 0 : clamp(((pt.re - a.re) * dx + (pt.im - a.im) * dy) / lenSq, 0, 1);
+    const distSq = (pt.re - (a.re + dx * t)) ** 2 + (pt.im - (a.im + dy * t)) ** 2;
+    return { t, lenSq, distSq };
 }
 
-function pointSetDistanceSq(point, pointSet) {
-    const points = pointSetPoints(pointSet);
+function pointSetDistanceSq(pt, ps) {
+    const pts = pointSetPoints(ps);
     let best = Infinity;
-
-    for (let index = 1; index < points.length; index += 1) {
-        const start = points[index - 1];
-        const end = points[index];
-        if (!isFiniteComplex(start) || !isFiniteComplex(end)) continue;
-        best = Math.min(best, pointSegmentDistanceSq(point, start, end));
+    for (let i = 1; i < pts.length; i++) {
+        if (isFiniteComplex(pts[i - 1]) && isFiniteComplex(pts[i])) best = Math.min(best, projectToSegment(pt, pts[i - 1], pts[i]).distSq);
     }
-
     return best;
 }
 
+const gridFamilyForPointSet = (ps, shape = state.currentInputShape) => {
+    const role = String(ps?.role || '');
+    return (isPolarShape(shape) ? role.includes('radial') : role.includes('horizontal')) ? 'primary' : 'secondary';
+};
+const pointSetMatchesGridFamily = (ps, shape = state.currentInputShape, family = state.graphGridFamily) =>
+    gridFamilyForPointSet(ps, shape) === (family === 'secondary' ? 'secondary' : 'primary');
+
 function defaultLineIndex(pointSets) {
     if (!pointSets.length) return -1;
-
-    if (state.currentInputShape === 'grid_polar' || state.currentInputShape === 'grid_logpolar') {
-        const circular = pointSets
-            .map((set, index) => ({ set, index }))
-            .filter(item => String(item.set.role || '').includes('radial'));
-
-        if (circular.length) {
-            return circular[Math.floor(circular.length * 0.5)].index;
-        }
+    if (isPolarShape()) {
+        const circular = pointSets.map((set, index) => ({ set, index })).filter(x => String(x.set.role || '').includes('radial'));
+        if (circular.length) return circular[Math.floor(circular.length * 0.5)].index;
     }
-
-    let bestIndex = 0;
-    let bestDistanceSq = Infinity;
+    let bestIndex = 0, bestDist = Infinity;
     const origin = { re: 0, im: 0 };
-    pointSets.forEach((set, index) => {
-        const distanceSq = pointSetDistanceSq(origin, set);
-        if (distanceSq < bestDistanceSq) {
-            bestDistanceSq = distanceSq;
-            bestIndex = index;
-        }
+    pointSets.forEach((set, i) => {
+        const d = pointSetDistanceSq(origin, set);
+        if (d < bestDist) { bestDist = d; bestIndex = i; }
     });
-
     return bestIndex;
-}
-
-function prefersCircularPolarSelection(pointSet) {
-    return (state.currentInputShape === 'grid_polar' || state.currentInputShape === 'grid_logpolar')
-        && String(pointSet?.role || '').includes('radial');
 }
 
 function selectedLineIndex(pointSets, commitShapeChange = false) {
     const candidates = pointSets
         .map((set, index) => ({ set, index }))
-        .filter(({ set }) => !state.graphFullGridEnabled
-            || state.graphLayerLockEnabled
-            || pointSetMatchesGridFamily(set));
+        .filter(({ set }) => !state.graphFullGridEnabled || state.graphLayerLockEnabled || pointSetMatchesGridFamily(set));
     if (!candidates.length) return -1;
-
-    const selectedIndex = Math.floor(Number(state.graphSelectedLineIndex));
-    const selectionIsValid = state.graphSelectedShape === state.currentInputShape
-        && Number.isFinite(selectedIndex)
-        && candidates.some(candidate => candidate.index === selectedIndex);
-    if (!selectionIsValid) {
-        const defaultCandidates = state.graphFullGridEnabled && state.graphLayerLockEnabled
-            ? candidates.filter(({ set }) => pointSetMatchesGridFamily(set))
-            : candidates;
-        const localIndex = defaultLineIndex(defaultCandidates.map(candidate => candidate.set));
-        const nextIndex = defaultCandidates[localIndex]?.index ?? -1;
-        if (commitShapeChange) {
-            state.graphSelectedShape = state.currentInputShape;
-            state.graphSelectedLineIndex = nextIndex;
-        }
-        return nextIndex;
+    const sel = Math.floor(Number(state.graphSelectedLineIndex));
+    if (state.graphSelectedShape === state.currentInputShape && Number.isFinite(sel) && candidates.some(c => c.index === sel)) {
+        return sel;
     }
-
-    return selectedIndex;
+    const defaults = state.graphFullGridEnabled && state.graphLayerLockEnabled
+        ? candidates.filter(({ set }) => pointSetMatchesGridFamily(set))
+        : candidates;
+    const nextIndex = defaults[defaultLineIndex(defaults.map(c => c.set))]?.index ?? -1;
+    if (commitShapeChange) {
+        state.graphSelectedShape = state.currentInputShape;
+        state.graphSelectedLineIndex = nextIndex;
+    }
+    return nextIndex;
 }
 
 export function selectGraphInputFromCanvasPoint(canvasX, canvasY, planeParams = zPlaneParams) {
     if (!state.graphViewEnabled || !isGraphViewSupported()) return false;
-
     const world = mapCanvasToWorldCoords(canvasX, canvasY, planeParams);
     const probe = { re: world.x, im: world.y };
     if (!isFiniteComplex(probe)) return false;
 
     const pointSets = getGraphPointSets(planeParams);
-    const lockedIndex = selectedLineIndex(pointSets, false);
-    const lockedFamily = gridFamilyForPointSet(pointSets[lockedIndex]);
-    const candidates = pointSets
-        .map((set, index) => ({ set, index }))
-        .filter(({ set, index }) => {
-            if (!state.graphFullGridEnabled) return true;
-            if (!state.graphLayerLockEnabled) return pointSetMatchesGridFamily(set);
-            return index === lockedIndex || gridFamilyForPointSet(set) !== lockedFamily;
-        });
+    const lockedIdx = selectedLineIndex(pointSets, false);
+    const lockedFamily = gridFamilyForPointSet(pointSets[lockedIdx]);
+    const candidates = pointSets.map((set, index) => ({ set, index })).filter(({ set, index }) =>
+        !state.graphFullGridEnabled || (!state.graphLayerLockEnabled ? pointSetMatchesGridFamily(set) : index === lockedIdx || gridFamilyForPointSet(set) !== lockedFamily)
+    );
     if (!candidates.length) return false;
 
-    const xRange = planeParams.currentVisXRange;
     const viewportWidth = requireFiniteNumber(planeParams.width, 'Transformation-graph viewport width');
     if (viewportWidth <= 0) throw new Error('Transformation-graph viewport width must be positive.');
-    const worldPerPixel = Math.abs((xRange[1] - xRange[0]) / viewportWidth);
-    const toleranceSq = (worldPerPixel * 14) ** 2;
+    const tolSq = (Math.abs((planeParams.currentVisXRange[1] - planeParams.currentVisXRange[0]) / viewportWidth) * 14) ** 2;
 
-    let bestIndex = -1;
-    let bestDistanceSq = Infinity;
-    let bestPreferred = false;
+    let bestIndex = -1, bestDist = Infinity, bestPref = false;
     candidates.forEach(({ set, index }) => {
-        const distanceSq = pointSetDistanceSq(probe, set);
-        const preferred = prefersCircularPolarSelection(set);
-        const nearTie = Math.abs(distanceSq - bestDistanceSq) <= toleranceSq * 0.02;
-        if (distanceSq < bestDistanceSq || (nearTie && preferred && !bestPreferred)) {
-            bestDistanceSq = distanceSq;
-            bestIndex = index;
-            bestPreferred = preferred;
+        const d = pointSetDistanceSq(probe, set);
+        const pref = isPolarShape() && String(set?.role || '').includes('radial');
+        if (d < bestDist || (Math.abs(d - bestDist) <= tolSq * 0.02 && pref && !bestPref)) {
+            bestDist = d; bestIndex = index; bestPref = pref;
         }
     });
-
-    if (bestIndex < 0 || bestDistanceSq > toleranceSq) return false;
+    if (bestIndex < 0 || bestDist > tolSq) return false;
 
     state.graphSelectedShape = state.currentInputShape;
     state.graphSelectedLineIndex = bestIndex;
-    if (state.graphFullGridEnabled && state.graphLayerLockEnabled) {
-        state.graphGridFamily = gridFamilyForPointSet(pointSets[bestIndex]);
-    }
+    if (state.graphFullGridEnabled && state.graphLayerLockEnabled) state.graphGridFamily = gridFamilyForPointSet(pointSets[bestIndex]);
     state.graphSelectionRevision = (state.graphSelectionRevision || 0) + 1;
     return true;
 }
 
 export function drawGraphSelectionOverlay(ctx, planeParams = zPlaneParams) {
     if (!ctx || !state.graphViewEnabled || !isGraphViewSupported()) return;
-
     const pointSets = getGraphPointSets(planeParams);
-    const index = selectedLineIndex(pointSets, false);
-    const selected = pointSets[index];
+    const selected = pointSets[selectedLineIndex(pointSets, false)];
     if (!selected) return;
     const points = pointSetPoints(selected, 'Selected transformation-graph point set');
-
-    const drawPath = () => {
+    const trace = () => {
+        ctx.beginPath();
         let started = false;
-        points.forEach(point => {
-            if (!isFiniteComplex(point)) {
-                started = false;
-                return;
-            }
-            const canvasPoint = mapToCanvasCoords(point.re, point.im, planeParams);
-            if (!started) {
-                ctx.moveTo(canvasPoint.x, canvasPoint.y);
-                started = true;
-            } else {
-                ctx.lineTo(canvasPoint.x, canvasPoint.y);
-            }
+        points.forEach(pt => {
+            if (!isFiniteComplex(pt)) { started = false; return; }
+            const p = mapToCanvasCoords(pt.re, pt.im, planeParams);
+            if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y);
         });
     };
-
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-
-    ctx.beginPath();
-    drawPath();
-    ctx.strokeStyle = SELECTION_GLOW;
-    ctx.lineWidth = 9;
-    ctx.stroke();
-
-    ctx.beginPath();
-    drawPath();
-    ctx.strokeStyle = SELECTION_STROKE;
-    ctx.lineWidth = 3;
-    ctx.stroke();
-
+    trace(); ctx.strokeStyle = 'rgba(255, 199, 92, 0.28)'; ctx.lineWidth = 9; ctx.stroke();
+    trace(); ctx.strokeStyle = 'rgba(255, 220, 120, 0.95)'; ctx.lineWidth = 3; ctx.stroke();
     ctx.restore();
 }
 
 function cumulativeDistances(points) {
     const distances = new Float64Array(points.length);
     let total = 0;
-
-    for (let index = 1; index < points.length; index += 1) {
-        const previous = points[index - 1];
-        const current = points[index];
-        const distance = isFiniteComplex(previous) && isFiniteComplex(current)
-            ? Math.hypot(current.re - previous.re, current.im - previous.im)
-            : 0;
-        total += distance;
-        distances[index] = total;
+    for (let i = 1; i < points.length; i++) {
+        if (isFiniteComplex(points[i - 1]) && isFiniteComplex(points[i])) {
+            total += Math.hypot(points[i].re - points[i - 1].re, points[i].im - points[i - 1].im);
+        }
+        distances[i] = total;
     }
-
     return { distances, total };
 }
 
 function resamplePolyline(points, count = SAMPLE_COUNT) {
-    const safePoints = points.filter(isFiniteComplex);
-    if (safePoints.length === 0) return [];
-    if (safePoints.length === 1 || count <= 1) return [safePoints[0]];
-
-    const { distances, total } = cumulativeDistances(safePoints);
-    if (total <= EPSILON) {
-        return Array.from({ length: count }, (_, index) => safePoints[Math.min(safePoints.length - 1, index % safePoints.length)]);
-    }
-
+    const safe = points.filter(isFiniteComplex);
+    if (!safe.length) return [];
+    if (safe.length === 1 || count <= 1) return [safe[0]];
+    const { distances, total } = cumulativeDistances(safe);
+    if (total <= EPS) return Array.from({ length: count }, (_, i) => safe[Math.min(safe.length - 1, i % safe.length)]);
     const samples = new Array(count);
-    let segment = 1;
-
-    for (let index = 0; index < count; index += 1) {
-        const targetDistance = total * (index / (count - 1));
-        while (segment < distances.length - 1 && distances[segment] < targetDistance) {
-            segment += 1;
-        }
-
-        const start = safePoints[segment - 1];
-        const end = safePoints[segment];
-        const span = distances[segment] - distances[segment - 1];
-        const t = span > EPSILON ? (targetDistance - distances[segment - 1]) / span : 0;
-        samples[index] = {
-            re: lerp(start.re, end.re, t),
-            im: lerp(start.im, end.im, t)
-        };
+    let seg = 1;
+    for (let i = 0; i < count; i++) {
+        const target = total * (i / (count - 1));
+        while (seg < distances.length - 1 && distances[seg] < target) seg++;
+        const span = distances[seg] - distances[seg - 1];
+        const t = span > EPS ? (target - distances[seg - 1]) / span : 0;
+        samples[i] = { re: lerp(safe[seg - 1].re, safe[seg].re, t), im: lerp(safe[seg - 1].im, safe[seg].im, t) };
     }
-
     return samples;
 }
 
-function linearComponentScale(samples, component) {
-    let maximum = 0;
-    samples.forEach(sample => {
-        if (!isFiniteComplex(sample.output)) return;
-        maximum = Math.max(maximum, Math.abs(sample.output[component]));
-    });
-    return Math.max(EPSILON, maximum);
+const linearComponentScale = (samples, comp) =>
+    Math.max(EPS, samples.reduce((m, s) => isFiniteComplex(s.output) ? Math.max(m, Math.abs(s.output[comp])) : m, 0));
+
+function normalizedComponentScale(samples, comp) {
+    const vals = samples.filter(s => isFiniteComplex(s.output)).map(s => Math.abs(s.output[comp])).sort((a, b) => a - b);
+    if (!vals.length || vals[vals.length - 1] <= EPS) return 1;
+    const maxV = vals[vals.length - 1];
+    const robust = Math.max(EPS, (vals[Math.floor((vals.length - 1) * 0.9)] || maxV) * 1.2);
+    return maxV <= robust * 1.35 ? maxV : robust;
 }
 
-function normalizedComponentScale(samples, component) {
-    const values = [];
-    samples.forEach(sample => {
-        if (!isFiniteComplex(sample.output)) return;
-        values.push(Math.abs(sample.output[component]));
-    });
-    if (!values.length) return 1;
-    values.sort((a, b) => a - b);
-    const maxValue = values[values.length - 1];
-    if (maxValue <= EPSILON) return 1;
-    const p90 = values[Math.floor((values.length - 1) * 0.9)] || maxValue;
-    const robust = Math.max(EPSILON, p90 * 1.2);
-    return maxValue <= robust * 1.35 ? maxValue : robust;
-}
-
-function pointSetLabel(pointSet) {
-    const points = pointSetPoints(pointSet);
-    const first = points.find(isFiniteComplex);
-    const last = [...points].reverse().find(isFiniteComplex);
-    const role = String(pointSet?.role || '');
+function pointSetLabel(ps) {
+    const pts = pointSetPoints(ps);
+    const first = pts.find(isFiniteComplex);
+    const last = [...pts].reverse().find(isFiniteComplex);
+    const role = String(ps?.role || '');
     if (!first) return role;
     if (role.includes('horizontal')) return `Im(z) = ${formatNumber(first.im)}`;
     if (role.includes('vertical')) return `Re(z) = ${formatNumber(first.re)}`;
     if (role.includes('radial')) return `|z| = ${formatNumber(Math.hypot(first.re, first.im))}`;
-    if (role.includes('angular')) {
-        const direction = last || first;
-        return `arg(z) = ${formatNumber(Math.atan2(direction.im, direction.re))}`;
-    }
+    if (role.includes('angular')) return `arg(z) = ${formatNumber(Math.atan2((last || first).im, (last || first).re))}`;
     return formatComplexPoint(first);
 }
 
 function evaluateSamples(inputSamples, map) {
     const outputs = map.evaluateBatch(inputSamples);
-    return inputSamples.map((input, index) => {
-        const t = inputSamples.length <= 1 ? 0 : index / (inputSamples.length - 1);
-        return { input: { re: input.re, im: input.im }, output: outputs[index], t };
-    });
-}
-
-function evaluateSample(input, t, map) {
-    const output = map.evaluate(input.re, input.im);
-    return { input: { re: input.re, im: input.im }, output, t };
+    return inputSamples.map((input, i) => ({
+        input: { re: input.re, im: input.im },
+        output: outputs[i],
+        t: inputSamples.length <= 1 ? 0 : i / (inputSamples.length - 1)
+    }));
 }
 
 function polylineParameterAtPoint(points, target) {
-    const safePoints = points.filter(isFiniteComplex);
-    if (safePoints.length < 2) return 0;
-    const { distances, total } = cumulativeDistances(safePoints);
-    if (total <= EPSILON) return 0;
-
-    let bestDistanceSq = Infinity;
-    let bestDistance = 0;
-    for (let index = 1; index < safePoints.length; index += 1) {
-        const start = safePoints[index - 1];
-        const end = safePoints[index];
-        const dx = end.re - start.re;
-        const dy = end.im - start.im;
-        const segmentLengthSq = dx * dx + dy * dy;
-        const mix = segmentLengthSq <= EPSILON
-            ? 0
-            : clamp(((target.re - start.re) * dx + (target.im - start.im) * dy) / segmentLengthSq, 0, 1);
-        const re = lerp(start.re, end.re, mix);
-        const im = lerp(start.im, end.im, mix);
-        const distanceSq = (target.re - re) ** 2 + (target.im - im) ** 2;
-        if (distanceSq >= bestDistanceSq) continue;
-        bestDistanceSq = distanceSq;
-        bestDistance = distances[index - 1] + Math.sqrt(segmentLengthSq) * mix;
+    const safe = points.filter(isFiniteComplex);
+    if (safe.length < 2) return 0;
+    const { distances, total } = cumulativeDistances(safe);
+    if (total <= EPS) return 0;
+    let bestSq = Infinity, bestDist = 0;
+    for (let i = 1; i < safe.length; i++) {
+        const { t, lenSq, distSq } = projectToSegment(target, safe[i - 1], safe[i]);
+        if (distSq < bestSq) { bestSq = distSq; bestDist = distances[i - 1] + Math.sqrt(lenSq) * t; }
     }
-    return clamp(bestDistance / total, 0, 1);
+    return clamp(bestDist / total, 0, 1);
 }
 
-function insertMappedSample(samples, mappedSample, t) {
-    const next = {
-        input: { ...mappedSample.input },
-        output: { ...mappedSample.output },
-        t: clamp(t, 0, 1)
-    };
-    const existingIndex = samples.findIndex(sample => Math.abs(sample.t - next.t) <= 1e-8);
-    if (existingIndex >= 0) samples[existingIndex] = next;
-    else {
-        samples.push(next);
-        samples.sort((left, right) => left.t - right.t);
+function insertMappedSample(samples, mapped, t) {
+    const next = { input: { ...mapped.input }, output: { ...mapped.output }, t: clamp(t, 0, 1) };
+    const idx = samples.findIndex(s => Math.abs(s.t - next.t) <= 1e-8);
+    if (idx >= 0) samples[idx] = next;
+    else { samples.push(next); samples.sort((a, b) => a.t - b.t); }
+}
+
+function gridIntersectionPoint(left, right) {
+    const find = tag => String(left?.role || '').includes(tag) ? left : String(right?.role || '').includes(tag) ? right : null;
+    const h = find('horizontal'), v = find('vertical');
+    if (h && v) {
+        const hp = h.points.find(isFiniteComplex), vp = v.points.find(isFiniteComplex);
+        return hp && vp ? { re: vp.re, im: hp.im } : null;
     }
-    return next;
+    const c = find('radial'), r = find('angular');
+    if (!c || !r) return null;
+    const cp = c.points.find(isFiniteComplex);
+    const dir = [...r.points].reverse().find(p => isFiniteComplex(p) && Math.hypot(p.re, p.im) > EPS);
+    if (!cp || !dir) return null;
+    const scale = Math.hypot(cp.re, cp.im) / Math.hypot(dir.re, dir.im);
+    return { re: scale * dir.re, im: scale * dir.im };
 }
 
-function gridIntersectionPoint(leftSet, rightSet) {
-    const leftRole = String(leftSet?.role || '');
-    const rightRole = String(rightSet?.role || '');
-    const horizontal = leftRole.includes('horizontal') ? leftSet
-        : rightRole.includes('horizontal') ? rightSet : null;
-    const vertical = leftRole.includes('vertical') ? leftSet
-        : rightRole.includes('vertical') ? rightSet : null;
-    if (horizontal && vertical) {
-        const horizontalPoint = horizontal.points.find(isFiniteComplex);
-        const verticalPoint = vertical.points.find(isFiniteComplex);
-        if (horizontalPoint && verticalPoint) {
-            return { re: verticalPoint.re, im: horizontalPoint.im };
-        }
-    }
-
-    const circle = leftRole.includes('radial') ? leftSet
-        : rightRole.includes('radial') ? rightSet : null;
-    const ray = leftRole.includes('angular') ? leftSet
-        : rightRole.includes('angular') ? rightSet : null;
-    if (!circle || !ray) return null;
-    const circlePoint = circle.points.find(isFiniteComplex);
-    const direction = [...ray.points].reverse().find(point =>
-        isFiniteComplex(point) && Math.hypot(point.re, point.im) > EPSILON
-    );
-    if (!circlePoint || !direction) return null;
-    const radius = Math.hypot(circlePoint.re, circlePoint.im);
-    const directionMagnitude = Math.hypot(direction.re, direction.im);
-    return {
-        re: radius * direction.re / directionMagnitude,
-        im: radius * direction.im / directionMagnitude
-    };
-}
-
-function selectEvenly(items, maximum) {
-    if (items.length <= maximum) return items;
-    return Array.from({ length: maximum }, (_, index) =>
-        items[Math.round(index * (items.length - 1) / (maximum - 1))]
-    );
-}
-
-function pointSetMatchesGridFamily(
-    pointSet,
-    shape = state.currentInputShape,
-    family = state.graphGridFamily
-) {
-    const role = String(pointSet?.role || '');
-    const primary = family !== 'secondary';
-    const polar = shape === 'grid_polar' || shape === 'grid_logpolar';
-    if (polar) return primary ? role.includes('radial') : role.includes('angular');
-    return primary ? role.includes('horizontal') : role.includes('vertical');
-}
-
-function gridFamilyForPointSet(pointSet, shape = state.currentInputShape) {
-    const role = String(pointSet?.role || '');
-    const polar = shape === 'grid_polar' || shape === 'grid_logpolar';
-    if (polar) return role.includes('radial') ? 'primary' : 'secondary';
-    return role.includes('horizontal') ? 'primary' : 'secondary';
-}
+const selectEvenly = (items, max) => items.length <= max ? items : Array.from({ length: max }, (_, i) => items[Math.round(i * (items.length - 1) / (max - 1))]);
 
 export function filterGraphFullGridPointSets(pointSets) {
     if (!state.graphFullGridEnabled) return pointSets;
-    if (!state.graphLayerLockEnabled) {
-        return pointSets.filter(pointSet => pointSetMatchesGridFamily(pointSet));
-    }
-
-    const lockedIndex = selectedLineIndex(pointSets, false);
-    const lockedFamily = gridFamilyForPointSet(pointSets[lockedIndex]);
-    return pointSets.filter((pointSet, index) =>
-        index === lockedIndex || gridFamilyForPointSet(pointSet) !== lockedFamily
-    );
+    if (!state.graphLayerLockEnabled) return pointSets.filter(ps => pointSetMatchesGridFamily(ps));
+    const lockedIdx = selectedLineIndex(pointSets, false);
+    const lockedFamily = gridFamilyForPointSet(pointSets[lockedIdx]);
+    return pointSets.filter((ps, i) => i === lockedIdx || gridFamilyForPointSet(ps) !== lockedFamily);
 }
 
-function gridFamilySortValue(pointSet) {
-    const first = pointSetPoints(pointSet).find(isFiniteComplex);
+function gridFamilySortValue(ps) {
+    const first = pointSetPoints(ps).find(isFiniteComplex);
     if (!first) return 0;
-    const role = String(pointSet.role || '');
+    const role = String(ps.role || '');
     if (role.includes('horizontal')) return first.im;
     if (role.includes('vertical')) return first.re;
     if (role.includes('radial')) return Math.hypot(first.re, first.im);
     if (role.includes('angular')) {
-        const direction = [...pointSet.points].reverse().find(isFiniteComplex) || first;
-        const angle = Math.atan2(direction.im, direction.re);
-        return angle < 0 ? angle + Math.PI * 2 : angle;
+        const d = [...ps.points].reverse().find(isFiniteComplex) || first;
+        const a = Math.atan2(d.im, d.re);
+        return a < 0 ? a + Math.PI * 2 : a;
     }
     return 0;
 }
 
-function visibleInputBounds(planeParams = zPlaneParams) {
-    return {
-        xRange: planeParams.currentVisXRange,
-        yRange: planeParams.currentVisYRange
-    };
-}
+const makeGraphDisplayKey = inputKey => [
+    inputKey, `trace:${state.graphTraceEnabled ? 1 : 0}`, `fourier:${state.graphFourierEnabled ? 1 : 0}`,
+    state.laplaceFrequency, state.laplaceAmplitude, state.laplaceTimeWindow,
+    state.laplaceSamples, state.laplaceOmega, state.laplaceAnimationTime
+].join('|');
 
-function makeFullGridInputKey(map, planeParams = zPlaneParams, lockedIndex = -1) {
-    const { xRange, yRange } = visibleInputBounds(planeParams);
-    return [
-        'full-grid',
-        map.signature,
-        state.currentInputShape,
-        state.graphGridFamily,
-        state.graphLayerLockEnabled ? 'locked' : 'separate',
-        state.graphLayerLockEnabled ? lockedIndex : '-',
-        state.gridDensity,
-        state.gridColor1,
-        state.gridColor2,
-        state.zetaContinuationEnabled ? 1 : 0,
-        FULL_GRID_SAMPLE_COUNT,
-        xRange[0], xRange[1], yRange[0], yRange[1]
-    ].join('|');
+function syncFullGridSelection(data, pointSets) {
+    const sourceIndex = selectedLineIndex(pointSets, true);
+    data.selectedCurveIndex = data.curves.findIndex(c => c.sourceIndex === sourceIndex);
+    data.selectionKey = [state.currentInputShape, state.graphGridFamily, sourceIndex, state.graphSelectionRevision || 0, data.curves.length, state.graphFocusBoxEnabled ? 1 : 0].join('|');
+    data.key = `${makeGraphDisplayKey(data.geometryKey)}|selection:${data.selectionKey}`;
+    return data;
 }
 
 function buildLockedGridData(pointSets, lockedIndex, map, inputKey, sampleCount) {
@@ -590,7 +330,7 @@ function buildLockedGridData(pointSets, lockedIndex, map, inputKey, sampleCount)
     const crossingSets = pointSets
         .map((pointSet, sourceIndex) => ({ pointSet, sourceIndex }))
         .filter(({ pointSet }) => gridFamilyForPointSet(pointSet) !== lockedFamily)
-        .sort((left, right) => gridFamilySortValue(left.pointSet) - gridFamilySortValue(right.pointSet));
+        .sort((a, b) => gridFamilySortValue(a.pointSet) - gridFamilySortValue(b.pointSet));
 
     const lockedSamples = evaluateSamples(resamplePolyline(lockedSet.points, sampleCount), map);
     const intersections = [];
@@ -598,191 +338,79 @@ function buildLockedGridData(pointSets, lockedIndex, map, inputKey, sampleCount)
         const input = gridIntersectionPoint(lockedSet, pointSet);
         const lockedT = input ? polylineParameterAtPoint(lockedSet.points, input) : 0;
         const crossingT = input ? polylineParameterAtPoint(pointSet.points, input) : 0;
-        const mapped = input ? evaluateSample(input, lockedT, map) : null;
+        const mapped = input ? { input: { ...input }, output: map.evaluate(input.re, input.im), t: lockedT } : null;
         if (mapped) insertMappedSample(lockedSamples, mapped, lockedT);
-
         const samples = evaluateSamples(resamplePolyline(pointSet.points, sampleCount), map);
-        if (mapped) insertMappedSample(samples, mapped, crossingT);
         if (mapped) {
-            intersections.push({
-                input: mapped.input,
-                output: mapped.output,
-                t: lockedT,
-                sourceIndex
-            });
+            insertMappedSample(samples, mapped, crossingT);
+            intersections.push({ input: mapped.input, output: mapped.output, t: lockedT, sourceIndex });
         }
-        return {
-            sourceIndex,
-            role: pointSet.role || '',
-            label: pointSetLabel(pointSet),
-            samples,
-            intersectionT: lockedT,
-            anchorT: crossingT
-        };
+        return { sourceIndex, role: pointSet.role || '', label: pointSetLabel(pointSet), samples, intersectionT: lockedT, anchorT: crossingT };
     });
 
-    const allSamples = [lockedSamples, ...crossingCurves.map(curve => curve.samples)].flat();
     const reScale = normalizedComponentScale(lockedSamples, 're');
     const imScale = normalizedComponentScale(lockedSamples, 'im');
-    const lockedCurve = {
-        sourceIndex: lockedIndex,
-        role: lockedSet.role || '',
-        label: pointSetLabel(lockedSet),
-        samples: lockedSamples,
-        reScale,
-        imScale,
-        locked: true
-    };
-    const curves = [lockedCurve, ...crossingCurves].map(curve => ({
-        ...curve,
-        reScale,
-        imScale
-    }));
-    const finiteCount = allSamples.reduce(
-        (count, sample) => count + (isFiniteComplex(sample.output) ? 1 : 0),
-        0
-    );
-
-    return {
-        mode: 'locked-grid',
-        geometryKey: inputKey,
-        key: makeGraphDisplayKey(inputKey),
-        curves,
-        lockedCurve: curves[0],
-        samples: lockedSamples,
-        intersections,
-        reScale,
-        imScale,
-        axisLabel: lockedCurve.label,
-        finiteCount
-    };
+    const lockedCurve = { sourceIndex: lockedIndex, role: lockedSet.role || '', label: pointSetLabel(lockedSet), samples: lockedSamples, reScale, imScale, locked: true };
+    const curves = [lockedCurve, ...crossingCurves].map(c => ({ ...c, reScale, imScale }));
+    const finiteCount = curves.reduce((n, c) => n + c.samples.filter(s => isFiniteComplex(s.output)).length, 0);
+    return { mode: 'locked-grid', geometryKey: inputKey, key: makeGraphDisplayKey(inputKey), curves, lockedCurve: curves[0], samples: lockedSamples, intersections, reScale, imScale, axisLabel: lockedCurve.label, finiteCount };
 }
 
-function syncFullGridSelection(data, pointSets) {
-    const sourceIndex = selectedLineIndex(pointSets, true);
-    data.selectedCurveIndex = data.curves.findIndex(curve => curve.sourceIndex === sourceIndex);
-    data.selectionKey = [
-        state.currentInputShape,
-        state.graphGridFamily,
-        sourceIndex,
-        state.graphSelectionRevision || 0,
-        data.curves.length,
-        state.graphFocusBoxEnabled ? 1 : 0
-    ].join('|');
-    data.key = `${makeGraphDisplayKey(data.geometryKey)}|selection:${data.selectionKey}`;
-    return data;
-}
-
-export function buildFullGridTransformationGraphData(planeParams = zPlaneParams) {
-    if (!graphModeActive() || !state.graphFullGridEnabled || !isFullGridPerspectiveSupported()) {
-        return null;
-    }
-
+function buildFullGridData(planeParams = zPlaneParams) {
+    if (!graphModeActive() || !state.graphFullGridEnabled || !isFullGridPerspectiveSupported()) return null;
     const map = resolveActiveMap();
-    const sampleCount = FULL_GRID_SAMPLE_COUNT;
-    const pointSets = getGraphPointSets(planeParams, sampleCount * 2);
-    const lockedIndex = state.graphLayerLockEnabled ? selectedLineIndex(pointSets, true) : -1;
-    if (state.graphLayerLockEnabled && lockedIndex >= 0) {
-        state.graphGridFamily = gridFamilyForPointSet(pointSets[lockedIndex]);
-    }
-    const inputKey = makeFullGridInputKey(map, planeParams, lockedIndex);
+    const pointSets = getGraphPointSets(planeParams, FULL_GRID_SAMPLE_COUNT * 2);
+    const lockedIdx = state.graphLayerLockEnabled ? selectedLineIndex(pointSets, true) : -1;
+    if (state.graphLayerLockEnabled && lockedIdx >= 0) state.graphGridFamily = gridFamilyForPointSet(pointSets[lockedIdx]);
+
+    const inputKey = [
+        'full-grid', map.signature, state.currentInputShape, state.graphGridFamily,
+        state.graphLayerLockEnabled ? 'locked' : 'separate', state.graphLayerLockEnabled ? lockedIdx : '-',
+        state.gridDensity, state.gridColor1, state.gridColor2, state.zetaContinuationEnabled ? 1 : 0,
+        FULL_GRID_SAMPLE_COUNT, ...planeParams.currentVisXRange, ...planeParams.currentVisYRange
+    ].join('|');
     if (fullGridDataCache?.inputKey === inputKey) {
         fullGridDataCache.data.key = makeGraphDisplayKey(inputKey);
         return syncFullGridSelection(fullGridDataCache.data, fullGridDataCache.pointSets);
     }
 
-    if (state.graphLayerLockEnabled) {
-        const data = buildLockedGridData(pointSets, lockedIndex, map, inputKey, sampleCount);
-        if (!data) return null;
-        fullGridDataCache = { inputKey, data, pointSets };
-        return syncFullGridSelection(data, pointSets);
-    }
-
-    const selectedSets = pointSets
-        .map((pointSet, sourceIndex) => ({ pointSet, sourceIndex }))
-        .filter(({ pointSet }) => pointSetMatchesGridFamily(pointSet))
-        .sort((left, right) => gridFamilySortValue(left.pointSet) - gridFamilySortValue(right.pointSet));
-    const curves = selectedSets.map(({ pointSet, sourceIndex }) => {
-        const samples = evaluateSamples(resamplePolyline(pointSet.points, sampleCount), map);
-        return {
-            sourceIndex,
-            role: pointSet.role || '',
-            label: pointSetLabel(pointSet),
-            samples,
-            fourierReScale: linearComponentScale(samples, 're'),
-            fourierImScale: linearComponentScale(samples, 'im'),
-            reScale: normalizedComponentScale(samples, 're'),
-            imScale: normalizedComponentScale(samples, 'im')
-        };
-    });
-    const finiteCount = curves.reduce((total, curve) =>
-        total + curve.samples.reduce((count, sample) => count + (isFiniteComplex(sample.output) ? 1 : 0), 0), 0);
-    const data = {
-        mode: 'grid',
-        geometryKey: inputKey,
-        key: makeGraphDisplayKey(inputKey),
-        curves,
-        finiteCount
-    };
+    const data = state.graphLayerLockEnabled
+        ? buildLockedGridData(pointSets, lockedIdx, map, inputKey, FULL_GRID_SAMPLE_COUNT)
+        : (() => {
+            const curves = pointSets
+                .map((pointSet, sourceIndex) => ({ pointSet, sourceIndex }))
+                .filter(({ pointSet }) => pointSetMatchesGridFamily(pointSet))
+                .sort((a, b) => gridFamilySortValue(a.pointSet) - gridFamilySortValue(b.pointSet))
+                .map(({ pointSet, sourceIndex }) => {
+                    const samples = evaluateSamples(resamplePolyline(pointSet.points, FULL_GRID_SAMPLE_COUNT), map);
+                    return {
+                        sourceIndex, role: pointSet.role || '', label: pointSetLabel(pointSet), samples,
+                        fourierReScale: linearComponentScale(samples, 're'), fourierImScale: linearComponentScale(samples, 'im'),
+                        reScale: normalizedComponentScale(samples, 're'), imScale: normalizedComponentScale(samples, 'im')
+                    };
+                });
+            const finiteCount = curves.reduce((n, c) => n + c.samples.filter(s => isFiniteComplex(s.output)).length, 0);
+            return { mode: 'grid', geometryKey: inputKey, key: makeGraphDisplayKey(inputKey), curves, finiteCount };
+        })();
+    if (!data) return null;
     fullGridDataCache = { inputKey, data, pointSets };
     return syncFullGridSelection(data, pointSets);
 }
 
-function makeGraphInputKey(map, lineIndex, planeParams = zPlaneParams) {
-    const xRange = planeParams.currentVisXRange;
-    const yRange = planeParams.currentVisYRange;
-    return [
-        map.signature,
-        state.currentInputShape,
-        state.graphSelectedShape,
-        lineIndex,
-        state.graphSelectionRevision || 0,
-        state.gridDensity,
-        JSON.stringify(state.gridParameters),
-        state.a0,
-        state.b0,
-        state.circleR,
-        SAMPLE_COUNT,
-        xRange[0],
-        xRange[1],
-        yRange[0],
-        yRange[1]
-    ].join('|');
-}
-
-function makeGraphDisplayKey(inputKey) {
-    return [
-        inputKey,
-        `trace:${state.graphTraceEnabled ? 1 : 0}`,
-        `fourier:${state.graphFourierEnabled ? 1 : 0}`,
-        state.laplaceFrequency,
-        state.laplaceAmplitude,
-        state.laplaceTimeWindow,
-        state.laplaceSamples,
-        state.laplaceOmega,
-        state.laplaceAnimationTime
-    ].join('|');
-}
-
-function graphSelectionHint() {
-    return state.graphSelectedShape === state.currentInputShape
-        ? Math.floor(Number(state.graphSelectedLineIndex))
-        : -1;
-}
-
-function cachedGraphData(inputKey) {
-    if (!graphDataCache || graphDataCache.inputKey !== inputKey) return null;
-    graphDataCache.data.key = makeGraphDisplayKey(inputKey);
-    return graphDataCache.data;
-}
-
 export function buildTransformationGraphData(planeParams = zPlaneParams) {
     if (!graphModeActive() || !isGraphViewSupported()) return null;
-    if (state.graphFullGridEnabled) return buildFullGridTransformationGraphData(planeParams);
+    if (state.graphFullGridEnabled) return buildFullGridData(planeParams);
 
     const map = resolveActiveMap();
-    const provisionalKey = makeGraphInputKey(map, graphSelectionHint(), planeParams);
-    const cached = cachedGraphData(provisionalKey);
+    const makeKey = idx => [
+        map.signature, state.currentInputShape, state.graphSelectedShape, idx, state.graphSelectionRevision || 0,
+        state.gridDensity, JSON.stringify(state.gridParameters), state.a0, state.b0, state.circleR,
+        SAMPLE_COUNT, ...planeParams.currentVisXRange, ...planeParams.currentVisYRange
+    ].join('|');
+    const getCache = k => graphDataCache?.inputKey === k ? (graphDataCache.data.key = makeGraphDisplayKey(k), graphDataCache.data) : null;
+
+    const hintIdx = state.graphSelectedShape === state.currentInputShape ? Math.floor(Number(state.graphSelectedLineIndex)) : -1;
+    const cached = getCache(makeKey(hintIdx));
     if (cached) return cached;
 
     const pointSets = getGraphPointSets(planeParams);
@@ -790,278 +418,142 @@ export function buildTransformationGraphData(planeParams = zPlaneParams) {
     const selected = pointSets[lineIndex];
     if (!selected) return null;
 
-    const inputKey = makeGraphInputKey(map, lineIndex, planeParams);
-    const selectedCache = cachedGraphData(inputKey);
-    if (selectedCache) return selectedCache;
+    const inputKey = makeKey(lineIndex);
+    const cachedSelected = getCache(inputKey);
+    if (cachedSelected) return cachedSelected;
 
     const inputSamples = resamplePolyline(selected.points, SAMPLE_COUNT);
     if (inputSamples.length < 2) return null;
-
     const samples = evaluateSamples(inputSamples, map);
-    const finiteCount = samples.reduce((count, sample) => count + (isFiniteComplex(sample.output) ? 1 : 0), 0);
-
     const data = {
-        mode: 'single',
-        geometryKey: inputKey,
-        key: makeGraphDisplayKey(inputKey),
-        samples,
-        fourierReScale: linearComponentScale(samples, 're'),
-        fourierImScale: linearComponentScale(samples, 'im'),
-        reScale: normalizedComponentScale(samples, 're'),
-        imScale: normalizedComponentScale(samples, 'im'),
-        finiteCount
+        mode: 'single', geometryKey: inputKey, key: makeGraphDisplayKey(inputKey), samples,
+        fourierReScale: linearComponentScale(samples, 're'), fourierImScale: linearComponentScale(samples, 'im'),
+        reScale: normalizedComponentScale(samples, 're'), imScale: normalizedComponentScale(samples, 'im'),
+        finiteCount: samples.filter(s => isFiniteComplex(s.output)).length
     };
     graphDataCache = { inputKey, data };
     return data;
 }
 
-function makeTube(points, {
-    color,
-    radius = CURVE_RADIUS,
-    opacity = 1,
-    emissive = 0x000000,
-    emissiveIntensity = 0,
-    roughness = 0.38,
-    metalness = 0.06
-} = {}) {
-    if (!Array.isArray(points) || points.length < 2) return null;
-
-    const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', 0.45);
-    const geometry = new THREE.TubeGeometry(curve, Math.max(12, points.length * 2), radius, 10, false);
-    const material = new THREE.MeshStandardMaterial({
-        color,
-        emissive,
-        emissiveIntensity,
-        roughness,
-        metalness,
-        transparent: opacity < 1,
-        opacity,
-        depthWrite: opacity >= 0.85
-    });
-
-    return new THREE.Mesh(geometry, material);
+// 3D Geometry Helpers
+function makeTube(pts, { color, radius = CURVE_RADIUS, opacity = 1, emissive = 0, emissiveIntensity = 0, roughness = 0.38, metalness = 0.06 } = {}) {
+    if (!Array.isArray(pts) || pts.length < 2) return null;
+    const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal', 0.45);
+    return new THREE.Mesh(
+        new THREE.TubeGeometry(curve, Math.max(12, pts.length * 2), radius, 10, false),
+        new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity, roughness, metalness, transparent: opacity < 1, opacity, depthWrite: opacity >= 0.85 })
+    );
 }
 
-function makeGlowTube(points, color, radius, opacity) {
-    const mesh = makeTube(points, {
-        color,
-        radius,
-        opacity,
-        emissive: color,
-        emissiveIntensity: 0.35,
-        roughness: 0.85,
-        metalness: 0
-    });
-
-    if (mesh) {
-        mesh.renderOrder = 1;
-        mesh.material.depthWrite = false;
+function forEachContiguousSegment(points, fn) {
+    let seg = [];
+    for (const pt of points) {
+        if (!pt) { if (seg.length >= 2) fn(seg); seg = []; } else seg.push(pt);
     }
-
-    return mesh;
+    if (seg.length >= 2) fn(seg);
 }
 
 function addSegmentedTube(group, points, options) {
-    let segment = [];
-
-    const flush = () => {
-        if (segment.length >= 2) {
-            const glow = options.glowRadius && options.glowOpacity
-                ? makeGlowTube(segment, options.color, options.glowRadius, options.glowOpacity)
-                : null;
-            const core = makeTube(segment, options);
-            if (glow) group.add(glow);
-            if (core) group.add(core);
+    forEachContiguousSegment(points, seg => {
+        if (options.glowRadius && options.glowOpacity) {
+            const glow = makeTube(seg, { color: options.color, radius: options.glowRadius, opacity: options.glowOpacity, emissive: options.color, emissiveIntensity: 0.35, roughness: 0.85, metalness: 0 });
+            if (glow) { glow.renderOrder = 1; glow.material.depthWrite = false; group.add(glow); }
         }
-        segment = [];
-    };
-
-    points.forEach(point => {
-        if (!point) {
-            flush();
-            return;
-        }
-        segment.push(point);
+        const core = makeTube(seg, options);
+        if (core) group.add(core);
     });
-    flush();
 }
 
-function addSoftLine(group, start, end, options) {
-    addSegmentedTube(group, [start, end], options);
-}
+const addSoftLine = (g, a, b, opts) => addSegmentedTube(g, [a, b], opts);
+const addPolyline = (g, pts, { color = GRID_COLOR, opacity = 1 } = {}) => {
+    const f = pts.filter(Boolean);
+    if (f.length < 2) return;
+    g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(f), new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity, depthWrite: opacity >= 0.85 })));
+};
+const addSegmentedPolyline = (g, pts, opts) => forEachContiguousSegment(pts, seg => addPolyline(g, seg, opts));
+const addLineSegments = (g, segs, opts = {}) => addThreeLineSegments(THREE, g, segs, { color: GRID_COLOR, ...opts });
+const addPointCloud = (g, pts, opts) => addThreePointCloud(THREE, g, pts, opts);
+const addLabel = (g, text, pos, opts = {}) => addCanvasTextSprite(THREE, g, text, pos, {
+    fontSize: 46, height: 0.28, weight: 600, fontFamily: '"Inter", "Outfit", sans-serif', shadowBlur: 10, ...opts
+});
 
-function addPolyline(group, points, { color = GRID_COLOR, opacity = 1 } = {}) {
-    const finitePoints = points.filter(Boolean);
-    if (finitePoints.length < 2) return null;
-    const geometry = new THREE.BufferGeometry().setFromPoints(finitePoints);
-    const material = new THREE.LineBasicMaterial({
-        color,
-        transparent: opacity < 1,
-        opacity,
-        depthWrite: opacity >= 0.85
-    });
-    const line = new THREE.Line(geometry, material);
-    group.add(line);
-    return line;
-}
-
-function addSegmentedPolyline(group, points, options = {}) {
-    let segment = [];
-    const flush = () => {
-        if (segment.length >= 2) addPolyline(group, segment, options);
-        segment = [];
-    };
-
-    points.forEach(point => {
-        if (!point) {
-            flush();
-            return;
-        }
-        segment.push(point);
-    });
-    flush();
-}
-
-const addLineSegments = (group, segments, options = {}) =>
-    addThreeLineSegments(THREE, group, segments, { color: GRID_COLOR, ...options });
-const addPointCloud = (group, points, options) => addThreePointCloud(THREE, group, points, options);
-
-function addMarker(group, point, color, radius = 0.07) {
-    const geometry = new THREE.SphereGeometry(radius, 18, 12);
-    const material = new THREE.MeshStandardMaterial({
-        color,
-        emissive: color,
-        emissiveIntensity: 0.55,
-        roughness: 0.28
-    });
-    const marker = new THREE.Mesh(geometry, material);
-    marker.position.copy(point);
-    group.add(marker);
-    return marker;
-}
-
-function addGlowMarker(group, point, color, radius = 0.14, opacity = 0.16) {
-    const geometry = new THREE.SphereGeometry(radius, 18, 12);
-    const material = new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity,
-        depthWrite: false
-    });
-    const marker = new THREE.Mesh(geometry, material);
-    marker.position.copy(point);
-    marker.renderOrder = 2;
-    group.add(marker);
-    return marker;
+function addSphereMarker(group, point, color, radius, glow = false, opacity = 1) {
+    const mat = glow
+        ? new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false })
+        : new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.55, roughness: 0.28 });
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 18, 12), mat);
+    mesh.position.copy(point);
+    if (glow) mesh.renderOrder = 2;
+    group.add(mesh);
 }
 
 function addArrowHead(group, origin, tip, color = 0xffdc32) {
-    const direction = tip.clone().sub(origin);
-    const length = direction.length();
-    if (length <= EPSILON) return null;
-    direction.normalize();
-    const geometry = new THREE.ConeGeometry(0.055, 0.15, 14);
-    const material = new THREE.MeshStandardMaterial({
-        color,
-        emissive: color,
-        emissiveIntensity: 0.42,
-        roughness: 0.32
-    });
-    const arrow = new THREE.Mesh(geometry, material);
-    arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
-    arrow.position.copy(tip).addScaledVector(direction, -0.075);
+    const dir = tip.clone().sub(origin);
+    if (dir.length() <= EPS) return;
+    dir.normalize();
+    const arrow = new THREE.Mesh(
+        new THREE.ConeGeometry(0.055, 0.15, 14),
+        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.42, roughness: 0.32 })
+    );
+    arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    arrow.position.copy(tip).addScaledVector(dir, -0.075);
     group.add(arrow);
-    return arrow;
 }
 
 function lineArrowHeadSegments(origin, tip, plane) {
-    const direction = tip.clone().sub(origin);
-    if (direction.lengthSq() <= EPSILON) return [];
-    direction.normalize();
-    const normal = plane === 're' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
-    const side = new THREE.Vector3().crossVectors(normal, direction).normalize();
-    const back = tip.clone().addScaledVector(direction, -0.12);
-    return [
-        [tip, back.clone().addScaledVector(side, 0.055)],
-        [tip, back.clone().addScaledVector(side, -0.055)]
-    ];
+    const dir = tip.clone().sub(origin);
+    if (dir.lengthSq() <= EPS) return [];
+    dir.normalize();
+    const side = new THREE.Vector3().crossVectors(plane === 're' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0), dir).normalize();
+    const back = tip.clone().addScaledVector(dir, -0.12);
+    return [[tip, back.clone().addScaledVector(side, 0.055)], [tip, back.clone().addScaledVector(side, -0.055)]];
 }
 
-function addPlane(group, width, height, position, rotation, color, opacity) {
-    const geometry = new THREE.PlaneGeometry(width, height);
-    const material = new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity,
-        side: THREE.DoubleSide,
-        depthWrite: false
-    });
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.copy(position);
-    mesh.rotation.set(rotation.x || 0, rotation.y || 0, rotation.z || 0);
-    group.add(mesh);
-    return mesh;
+function addFocusBox(group, size, center, color, fillOp, edgeOp) {
+    const geom = new THREE.BoxGeometry(size.x, size.y, size.z);
+    const box = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: fillOp, side: THREE.DoubleSide, depthWrite: false }));
+    box.position.copy(center);
+    const outline = new THREE.LineSegments(new THREE.EdgesGeometry(geom), new THREE.LineBasicMaterial({ color, transparent: true, opacity: edgeOp }));
+    outline.position.copy(center);
+    group.add(box, outline);
 }
 
-function addLabel(group, text, position, options = {}) {
-    return addCanvasTextSprite(THREE, group, text, position, {
-        fontSize: 46,
-        height: 0.28,
-        weight: 600,
-        fontFamily: '"Inter", "Outfit", sans-serif',
-        shadowBlur: 10,
-        ...options
-    });
-}
-
+// Coordinate Projection & Fourier Helpers
 function graphPointFor(sample, scales, mode, zOffset = 0) {
     if (!isFiniteComplex(sample.output)) return null;
-
     const x = lerp(-INPUT_AXIS_HALF, INPUT_AXIS_HALF, sample.t);
-    const reScale = scales?.reScale || 1;
-    const imScale = scales?.imScale || 1;
-    const y = scaleSignedOutput(sample.output.re, reScale, OUTPUT_AXIS_HALF);
-    const z = zOffset + scaleSignedOutput(sample.output.im, imScale, DEPTH_AXIS_HALF);
-
-    if (mode === 're') return new THREE.Vector3(x, y, zOffset);
-    if (mode === 'im') return new THREE.Vector3(x, 0, z);
-    return new THREE.Vector3(x, y, z);
+    const y = scaleSignedOutput(sample.output.re, scales?.reScale || 1, OUTPUT_AXIS_HALF);
+    const z = zOffset + scaleSignedOutput(sample.output.im, scales?.imScale || 1, DEPTH_AXIS_HALF);
+    return mode === 're' ? new THREE.Vector3(x, y, zOffset) : mode === 'im' ? new THREE.Vector3(x, 0, z) : new THREE.Vector3(x, y, z);
 }
 
-function hasGraphPoleJump(previous, sample, scales, components) {
-    if (!isFiniteComplex(previous?.output) || !isFiniteComplex(sample?.output)) return false;
-    return components.some(component => {
-        const scale = component === 're'
-            ? scales?.reScale || 1
-            : scales?.imScale || 1;
-        const left = previous.output[component] / Math.max(EPSILON, scale);
-        const right = sample.output[component] / Math.max(EPSILON, scale);
-        return left * right < 0
-            && Math.abs(left) > 1.05
-            && Math.abs(right) > 1.05
-            && Math.abs(left - right) > 4;
+function hasGraphPoleJump(prev, cur, scales, comps) {
+    if (!isFiniteComplex(prev?.output) || !isFiniteComplex(cur?.output)) return false;
+    return comps.some(c => {
+        const s = Math.max(EPS, (c === 're' ? scales?.reScale : scales?.imScale) || 1);
+        const l = prev.output[c] / s, r = cur.output[c] / s;
+        return l * r < 0 && Math.abs(l) > 1.05 && Math.abs(r) > 1.05 && Math.abs(l - r) > 4;
     });
 }
 
-function graphPointsForSamples(samples, scales, mode, zOffset = 0) {
-    const components = mode === 're' ? ['re'] : mode === 'im' ? ['im'] : ['re', 'im'];
-    const points = [];
-    let previous = null;
-
-    samples.forEach(sample => {
-        if (hasGraphPoleJump(previous, sample, scales, components)) points.push(null);
-        points.push(graphPointFor(sample, scales, mode, zOffset));
-        previous = sample;
-    });
-    return points;
+function segmentByPoleJumps(samples, scales, comps, project) {
+    const pts = [];
+    let prev = null;
+    for (const s of samples) {
+        if (hasGraphPoleJump(prev, s, scales, comps)) pts.push(null);
+        pts.push(project(s));
+        prev = s;
+    }
+    return pts;
 }
 
-function curveIsClosed(curve) {
-    const first = curve?.samples?.[0]?.input;
-    const last = curve?.samples?.at(-1)?.input;
-    return isFiniteComplex(first) && isFiniteComplex(last)
-        && Math.hypot(first.re - last.re, first.im - last.im) <= EPSILON;
-}
+const graphPointsForSamples = (samples, scales, mode, zOffset = 0) =>
+    segmentByPoleJumps(samples, scales, mode === 're' ? ['re'] : mode === 'im' ? ['im'] : ['re', 'im'], s => graphPointFor(s, scales, mode, zOffset));
+
+const curveIsClosed = curve => {
+    const a = curve?.samples?.[0]?.input, b = curve?.samples?.at(-1)?.input;
+    return isFiniteComplex(a) && isFiniteComplex(b) && Math.hypot(a.re - b.re, a.im - b.im) <= EPS;
+};
 
 function connectedLayerRatio(sample, curve) {
     if (curve.locked) return 0;
@@ -1072,131 +564,71 @@ function connectedLayerRatio(sample, curve) {
         return phase / 0.5;
     }
     const delta = sample.t - anchor;
-    const span = delta < 0 ? anchor : 1 - anchor;
-    return delta / Math.max(EPSILON, span);
-}
-
-function orderedConnectedSamples(samples, curve) {
-    if (curve.locked || !curveIsClosed(curve)) return samples;
-    const ordered = samples.slice();
-    const first = ordered[0]?.input;
-    const last = ordered.at(-1)?.input;
-    if (isFiniteComplex(first) && isFiniteComplex(last)
-        && Math.hypot(first.re - last.re, first.im - last.im) <= EPSILON) {
-        ordered.pop();
-    }
-    return ordered.sort((left, right) =>
-        connectedLayerRatio(left, curve) - connectedLayerRatio(right, curve)
-    );
+    return delta / Math.max(EPS, delta < 0 ? anchor : 1 - anchor);
 }
 
 function connectedGraphPointFor(sample, curve, mode) {
     if (!isFiniteComplex(sample.output)) return null;
-    const inputT = curve.locked ? sample.t : curve.intersectionT;
-    const x = lerp(-INPUT_AXIS_HALF, INPUT_AXIS_HALF, inputT);
-    const transverse = connectedLayerRatio(sample, curve);
-    if (mode === 're') {
-        return new THREE.Vector3(
-            x,
-            scaleSignedOutput(sample.output.re, curve.reScale, OUTPUT_AXIS_HALF),
-            transverse * DEPTH_AXIS_HALF
-        );
-    }
-    return new THREE.Vector3(
-        x,
-        transverse * OUTPUT_AXIS_HALF,
-        scaleSignedOutput(sample.output.im, curve.imScale, DEPTH_AXIS_HALF)
-    );
+    const x = lerp(-INPUT_AXIS_HALF, INPUT_AXIS_HALF, curve.locked ? sample.t : curve.intersectionT);
+    const t = connectedLayerRatio(sample, curve);
+    return mode === 're'
+        ? new THREE.Vector3(x, scaleSignedOutput(sample.output.re, curve.reScale, OUTPUT_AXIS_HALF), t * DEPTH_AXIS_HALF)
+        : new THREE.Vector3(x, t * OUTPUT_AXIS_HALF, scaleSignedOutput(sample.output.im, curve.imScale, DEPTH_AXIS_HALF));
 }
 
 function connectedGraphPointsForSamples(samples, curve, mode) {
-    const points = [];
-    let previous = null;
-    const component = mode === 're' ? ['re'] : ['im'];
-    orderedConnectedSamples(samples, curve).forEach(sample => {
-        if (hasGraphPoleJump(previous, sample, curve, component)) points.push(null);
-        points.push(connectedGraphPointFor(sample, curve, mode));
-        previous = sample;
-    });
-    return points;
+    const ordered = !curve.locked && curveIsClosed(curve)
+        ? samples.slice(0, -1).sort((a, b) => connectedLayerRatio(a, curve) - connectedLayerRatio(b, curve))
+        : samples;
+    return segmentByPoleJumps(ordered, curve, [mode], s => connectedGraphPointFor(s, curve, mode));
 }
 
-function ringPoints(center, radius, plane) {
-    return Array.from({ length: 97 }, (_, index) => {
-        const angle = (index / 96) * Math.PI * 2;
-        if (plane === 're') {
-            return new THREE.Vector3(
-                center.x + radius * Math.cos(angle),
-                center.y + radius * Math.sin(angle),
-                center.z
-            );
-        }
-        return new THREE.Vector3(
-            center.x + radius * Math.cos(angle),
-            center.y,
-            center.z + radius * Math.sin(angle)
-        );
-    });
+const ringPoints = (center, radius, plane) => Array.from({ length: 97 }, (_, i) => {
+    const a = (i / 96) * Math.PI * 2;
+    return plane === 're'
+        ? new THREE.Vector3(center.x + radius * Math.cos(a), center.y + radius * Math.sin(a), center.z)
+        : new THREE.Vector3(center.x + radius * Math.cos(a), center.y, center.z + radius * Math.sin(a));
+});
+
+const windingPointToVec = (pt, center, plane) => {
+    const re = (pt.real ?? pt.re ?? 0) * FOURIER_RING_RADIUS, im = (pt.imag ?? pt.im ?? 0) * FOURIER_RING_RADIUS;
+    return plane === 're' ? new THREE.Vector3(center.x + re, center.y + im, center.z) : new THREE.Vector3(center.x + re, center.y, center.z + im);
+};
+
+function windingGradient(len, cache) {
+    let grads = cache?.get(len);
+    if (!grads) {
+        const den = Math.max(1, len - 1);
+        grads = Array.from({ length: Math.max(0, len - 1) }, (_, k) => [
+            new THREE.Color().setHSL((280 + (k / den) * 60) / 360, 0.7, 0.65),
+            new THREE.Color().setHSL((280 + ((k + 1) / den) * 60) / 360, 0.7, 0.65)
+        ]);
+        cache?.set(len, grads);
+    }
+    return grads;
 }
 
-function windingPointToVector(point, center, plane) {
-    const re = (point.real ?? point.re ?? 0) * FOURIER_RING_RADIUS;
-    const im = (point.imag ?? point.im ?? 0) * FOURIER_RING_RADIUS;
-    if (plane === 're') return new THREE.Vector3(center.x + re, center.y + im, center.z);
-    return new THREE.Vector3(center.x + re, center.y, center.z + im);
-}
-
-function windingReferenceRadius(winding) {
-    return Math.max(0.18, winding.maxRadius || 0);
-}
-
-function windingVectorStep(winding) {
-    return Math.max(1, Math.floor(winding.points.length / 50));
-}
-
-function graphFourierSignal(samples, component, scale) {
+function graphFourierWinding(samples, comp, scale) {
     const requested = clamp(requireInteger(state.laplaceSamples, 'Graph transform sample count'), 32, 512);
-    let source = samples;
-    const firstInput = source[0]?.input;
-    const lastInput = source.at(-1)?.input;
-    if (isFiniteComplex(firstInput) && isFiniteComplex(lastInput)
-        && Math.hypot(firstInput.re - lastInput.re, firstInput.im - lastInput.im) <= EPSILON) {
-        source = source.slice(0, -1);
-    }
-    source = selectEvenly(source, requested);
-    const timeWindow = Math.max(EPSILON,
-        requireFiniteNumber(state.laplaceTimeWindow, 'Graph transform time window'));
-    const amplitudeScale = clamp(
-        requireFiniteNumber(state.laplaceAmplitude, 'Graph transform amplitude'), 0.1, 5);
-    const traversalFrequency = clamp(
-        requireFiniteNumber(state.laplaceFrequency, 'Graph transform frequency'), 0.1, 10);
+    let src = samples;
+    const a = src[0]?.input, b = src.at(-1)?.input;
+    if (isFiniteComplex(a) && isFiniteComplex(b) && Math.hypot(a.re - b.re, a.im - b.im) <= EPS) src = src.slice(0, -1);
+    src = selectEvenly(src, requested);
+    const timeWindow = Math.max(EPS, requireFiniteNumber(state.laplaceTimeWindow, 'Graph transform time window'));
+    const amp = clamp(requireFiniteNumber(state.laplaceAmplitude, 'Graph transform amplitude'), 0.1, 5);
+    const freq = clamp(requireFiniteNumber(state.laplaceFrequency, 'Graph transform frequency'), 0.1, 10);
     const signal = [];
-    for (let index = 0; index < requested; index += 1) {
-        const normalizedTime = requested <= 1 ? 0 : index / (requested - 1);
-        const traversal = normalizedTime * timeWindow * traversalFrequency;
-        const phase = traversal - Math.floor(traversal);
-        const sourcePosition = phase * Math.max(0, source.length - 1);
-        const leftIndex = Math.floor(sourcePosition);
-        const rightIndex = Math.min(source.length - 1, leftIndex + 1);
-        const left = source[leftIndex];
-        const right = source[rightIndex];
-        if (!isFiniteComplex(left?.output) || !isFiniteComplex(right?.output)) continue;
-        const mix = sourcePosition - leftIndex;
-        const value = lerp(left.output[component], right.output[component], mix);
-        signal.push({
-            t: normalizedTime * timeWindow,
-            value: (value / Math.max(EPSILON, scale)) * amplitudeScale
-        });
+    for (let i = 0; i < requested; i++) {
+        const nt = requested <= 1 ? 0 : i / (requested - 1);
+        const trav = nt * timeWindow * freq;
+        const pos = (trav - Math.floor(trav)) * Math.max(0, src.length - 1);
+        const l = src[Math.floor(pos)], r = src[Math.min(src.length - 1, Math.floor(pos) + 1)];
+        if (!isFiniteComplex(l?.output) || !isFiniteComplex(r?.output)) continue;
+        signal.push({ t: nt * timeWindow, value: (lerp(l.output[comp], r.output[comp], pos - Math.floor(pos)) / Math.max(EPS, scale)) * amp });
     }
-    return signal;
-}
-
-function graphFourierWinding(samples, component, scale) {
-    const signal = graphFourierSignal(samples, component, scale);
     if (signal.length < 2) return buildLaplaceWinding([]);
-    const sigma = Number.isFinite(state.laplaceSigma) ? state.laplaceSigma : 0;
     return buildLaplaceWinding(signal, {
-        sigma,
+        sigma: Number.isFinite(state.laplaceSigma) ? state.laplaceSigma : 0,
         omega: requireFiniteNumber(state.laplaceOmega, 'Graph winding omega'),
         progress: requireFiniteNumber(state.laplaceAnimationTime, 'Graph winding progress')
     });
@@ -1204,21 +636,16 @@ function graphFourierWinding(samples, component, scale) {
 
 function graphFourierProgress(data) {
     const progress = clamp(requireFiniteNumber(state.laplaceAnimationTime, 'Graph winding progress'), 0, 1);
-    const traversalFrequency = clamp(
-        requireFiniteNumber(state.laplaceFrequency, 'Graph transform frequency'), 0.1, 10);
-    const timeWindow = Math.max(EPSILON,
-        requireFiniteNumber(state.laplaceTimeWindow, 'Graph transform time window'));
-    const traversed = progress * timeWindow * traversalFrequency;
-    const phase = traversed - Math.floor(traversed);
-    const cursorProgress = progress === 1 && Math.abs(phase) <= EPSILON ? 1 : phase;
-    const activeProgress = traversed >= 1 ? 1 : cursorProgress;
-    const lastIndex = Math.max(0, data.samples.length - 1);
-    const cursorIndex = Math.min(lastIndex, Math.max(0, Math.floor(cursorProgress * lastIndex)));
-    const activeIndex = Math.min(lastIndex, Math.max(0, Math.floor(activeProgress * lastIndex)));
+    const freq = clamp(requireFiniteNumber(state.laplaceFrequency, 'Graph transform frequency'), 0.1, 10);
+    const win = Math.max(EPS, requireFiniteNumber(state.laplaceTimeWindow, 'Graph transform time window'));
+    const trav = progress * win * freq;
+    const phase = trav - Math.floor(trav);
+    const cProg = progress === 1 && Math.abs(phase) <= EPS ? 1 : phase;
+    const last = Math.max(0, data.samples.length - 1);
     return {
         progress,
-        activeSamples: data.samples.slice(0, activeIndex + 1),
-        cursorSample: data.samples[cursorIndex]
+        activeSamples: data.samples.slice(0, clamp(Math.floor((trav >= 1 ? 1 : cProg) * last), 0, last) + 1),
+        cursorSample: data.samples[clamp(Math.floor(cProg * last), 0, last)]
     };
 }
 
@@ -1231,12 +658,8 @@ class TransformationGraphRenderer {
             cameraOffset: [6.7, 4.9, 6.5],
             cameraDistance: 2000,
             getFrustum(aspect) {
-                let halfHeight = FRUSTUM_HEIGHT * 0.5;
-                let halfWidth = halfHeight * aspect;
-                if (halfWidth < FRUSTUM_MIN_HALF_WIDTH) {
-                    halfWidth = FRUSTUM_MIN_HALF_WIDTH;
-                    halfHeight = halfWidth / Math.max(0.1, aspect);
-                }
+                let halfHeight = FRUSTUM_HEIGHT * 0.5, halfWidth = halfHeight * aspect;
+                if (halfWidth < FRUSTUM_MIN_HALF_WIDTH) { halfWidth = FRUSTUM_MIN_HALF_WIDTH; halfHeight = halfWidth / Math.max(0.1, aspect); }
                 return { halfWidth, halfHeight };
             },
             render: () => this.render()
@@ -1244,54 +667,46 @@ class TransformationGraphRenderer {
         this.resize();
     }
 
-    render() {
-        this.renderer.render(this.scene, this.camera);
-    }
+    render() { this.renderer.render(this.scene, this.camera); }
 
     update(data) {
         if (!data) return;
-        if (data.key === this.dataKey) {
-            this.render();
-            return;
-        }
-
+        if (data.key === this.dataKey) { this.render(); return; }
         const geometryKey = `${data.mode}|${data.geometryKey}`;
         const traceKey = `${geometryKey}|trace:${state.graphTraceEnabled ? 1 : 0}`;
-        const selectionKey = data.mode === 'grid' || data.mode === 'locked-grid'
-            ? `${geometryKey}|selection:${data.selectionKey}|box:${state.graphFocusBoxEnabled ? 1 : 0}`
-            : `${geometryKey}|selection:off`;
+        const selectionKey = data.mode !== 'single' ? `${geometryKey}|selection:${data.selectionKey}|box:${state.graphFocusBoxEnabled ? 1 : 0}` : `${geometryKey}|selection:off`;
         const fourierKey = state.graphFourierEnabled
-            ? [
-                geometryKey,
-                state.laplaceFrequency,
-                state.laplaceAmplitude,
-                state.laplaceTimeWindow,
-                state.laplaceSamples,
-                state.laplaceOmega,
-                state.laplaceAnimationTime
-            ].join('|')
+            ? [geometryKey, state.laplaceFrequency, state.laplaceAmplitude, state.laplaceTimeWindow, state.laplaceSamples, state.laplaceOmega, state.laplaceAnimationTime].join('|')
             : `${geometryKey}|fourier:off`;
 
-        if (this.dataMode !== undefined && data.mode !== this.dataMode) {
-            this.controls.reset();
-        }
+        if (this.dataMode !== undefined && data.mode !== this.dataMode) this.controls.reset();
         this.dataMode = data.mode;
         this.dataKey = data.key;
         if (geometryKey !== this.geometryKey) {
-            this.rebuildContent(data);
+            disposeThreeObject(this.contentGroup);
+            this.scene.remove(this.contentGroup);
+            this.contentGroup = new THREE.Group();
+            this.baseGroup = new THREE.Group();
+            this.traceGroup = new THREE.Group();
+            this.selectionGroup = new THREE.Group();
+            this.fourierGroup = new THREE.Group();
+            this.contentGroup.add(this.baseGroup, this.traceGroup, this.selectionGroup, this.fourierGroup);
+            this.scene.add(this.contentGroup);
+            this.#buildBase(this.baseGroup, data);
+            this.#buildTrace(this.traceGroup, data);
+            this.#buildSelection(this.selectionGroup, data);
+            this.#buildFourier(this.fourierGroup, data);
         } else {
-            if (traceKey !== this.traceKey) {
-                const traceGroup = this.replaceContentLayer('traceGroup');
-                this.buildTraceContent(traceGroup, data);
-            }
-            if (selectionKey !== this.selectionKey) {
-                const selectionGroup = this.replaceContentLayer('selectionGroup');
-                this.buildSelectionContent(selectionGroup, data);
-            }
-            if (fourierKey !== this.fourierKey) {
-                const fourierGroup = this.replaceContentLayer('fourierGroup');
-                this.buildFourierContent(fourierGroup, data);
-            }
+            const rebuild = (key, curKey, prop, fn) => {
+                if (key === curKey) return;
+                if (this[prop]) { disposeThreeObject(this[prop]); this.contentGroup.remove(this[prop]); }
+                this[prop] = new THREE.Group();
+                this.contentGroup.add(this[prop]);
+                fn(this[prop], data);
+            };
+            rebuild(traceKey, this.traceKey, 'traceGroup', (g, d) => this.#buildTrace(g, d));
+            rebuild(selectionKey, this.selectionKey, 'selectionGroup', (g, d) => this.#buildSelection(g, d));
+            rebuild(fourierKey, this.fourierKey, 'fourierGroup', (g, d) => this.#buildFourier(g, d));
         }
         this.geometryKey = geometryKey;
         this.traceKey = traceKey;
@@ -1300,762 +715,271 @@ class TransformationGraphRenderer {
         this.render();
     }
 
-    clearContent() {
-        disposeThreeObject(this.contentGroup);
-        this.scene.remove(this.contentGroup);
-        this.contentGroup = new THREE.Group();
-        this.baseGroup = new THREE.Group();
-        this.traceGroup = new THREE.Group();
-        this.selectionGroup = new THREE.Group();
-        this.fourierGroup = new THREE.Group();
-        this.contentGroup.add(this.baseGroup, this.traceGroup, this.selectionGroup, this.fourierGroup);
-        this.scene.add(this.contentGroup);
+    #buildBase(group, data) {
+        if (data.mode === 'locked-grid') return this.#addLockedGridBase(group, data);
+        if (data.mode === 'grid') return this.#addFullGridBase(group, data);
+        this.#addReferenceFrame(group, data);
+        this.#addCurves(group, data);
     }
 
-    replaceContentLayer(key) {
-        const previous = this[key];
-        if (previous) {
-            disposeThreeObject(previous);
-            this.contentGroup.remove(previous);
-        }
-        const next = new THREE.Group();
-        this.contentGroup.add(next);
-        this[key] = next;
-        return next;
-    }
-
-    rebuildContent(data) {
-        this.clearContent();
-        this.buildBaseContent(this.baseGroup, data);
-        this.buildTraceContent(this.traceGroup, data);
-        this.buildSelectionContent(this.selectionGroup, data);
-        this.buildFourierContent(this.fourierGroup, data);
-    }
-
-    buildBaseContent(group, data) {
-        if (data.mode === 'locked-grid') {
-            this.addLockedGridBase(group, data);
-            return;
-        }
+    #buildTrace(group, data) {
+        if (!state.graphTraceEnabled || data.mode === 'locked-grid') return;
         if (data.mode === 'grid') {
-            this.addFullGridBase(group, data);
-            return;
+            const segs = [], centerIdx = (data.curves.length - 1) * 0.5;
+            data.curves.forEach((c, i) => appendPolylineSegments(segs, graphPointsForSamples(selectEvenly(c.samples, FULL_GRID_SAMPLE_COUNT), c, 'trace', (i - centerIdx) * FULL_GRID_FRAME_SPACING)));
+            addLineSegments(group, segs, { color: TRACE_COLOR, opacity: 0.5 });
+        } else {
+            addSegmentedTube(group, graphPointsForSamples(data.samples, data, 'trace'), {
+                color: TRACE_COLOR, radius: TRACE_RADIUS, opacity: 0.54, glowRadius: TRACE_RADIUS * 2.4, glowOpacity: 0.08,
+                emissive: 0x35415d, emissiveIntensity: 0.2, roughness: 0.5, metalness: 0
+            });
         }
-        this.addReferenceFrame(group, data);
-        this.addCurves(group, data);
     }
 
-    buildTraceContent(group, data) {
-        if (!state.graphTraceEnabled) return;
-        if (data.mode === 'locked-grid') return;
-        if (data.mode === 'grid') {
-            this.addFullGridTrace(group, data);
-            return;
-        }
-        this.addTrace(group, data);
-    }
-
-    buildSelectionContent(group, data) {
+    #buildSelection(group, data) {
         if (!state.graphFocusBoxEnabled) return;
         if (data.mode === 'locked-grid') {
-            const points = [
+            const pts = [
                 ...connectedGraphPointsForSamples(data.lockedCurve.samples, data.lockedCurve, 're'),
                 ...connectedGraphPointsForSamples(data.lockedCurve.samples, data.lockedCurve, 'im')
             ].filter(Boolean);
-            if (points.length < 2) return;
-            const bounds = new THREE.Box3().setFromPoints(points).expandByScalar(0.22);
-            const size = bounds.getSize(new THREE.Vector3());
-            const center = bounds.getCenter(new THREE.Vector3());
-            const geometry = new THREE.BoxGeometry(
-                Math.max(0.12, size.x),
-                Math.max(0.12, size.y),
-                Math.max(0.12, size.z)
-            );
-            const box = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-                color: FOCUS_BOX_COLOR,
-                transparent: true,
-                opacity: 0.018,
-                side: THREE.DoubleSide,
-                depthWrite: false
-            }));
-            box.position.copy(center);
-            group.add(box);
-            const outline = new THREE.LineSegments(
-                new THREE.EdgesGeometry(geometry),
-                new THREE.LineBasicMaterial({ color: FOCUS_BOX_COLOR, transparent: true, opacity: 0.22 })
-            );
-            outline.position.copy(center);
-            group.add(outline);
-            return;
+            if (pts.length < 2) return;
+            const bounds = new THREE.Box3().setFromPoints(pts).expandByScalar(0.22);
+            const size = bounds.getSize(new THREE.Vector3()).max(new THREE.Vector3(0.12, 0.12, 0.12));
+            addFocusBox(group, size, bounds.getCenter(new THREE.Vector3()), FOCUS_BOX_COLOR, 0.018, 0.22);
+        } else if (data.mode === 'grid' && data.selectedCurveIndex >= 0) {
+            const laneZ = (data.selectedCurveIndex - (data.curves.length - 1) * 0.5) * FULL_GRID_FRAME_SPACING;
+            addFocusBox(group, new THREE.Vector3(INPUT_AXIS_HALF * 2 + 0.5, OUTPUT_AXIS_HALF * 2 + 0.5, DEPTH_AXIS_HALF * 2 + 0.5), new THREE.Vector3(0, 0, laneZ), 0x8ed8ff, 0.025, 0.14);
         }
-        if (data.mode !== 'grid' || data.selectedCurveIndex < 0) return;
-        const laneZ = (data.selectedCurveIndex - (data.curves.length - 1) * 0.5) * FULL_GRID_FRAME_SPACING;
-        const geometry = new THREE.BoxGeometry(
-            INPUT_AXIS_HALF * 2 + 0.5,
-            OUTPUT_AXIS_HALF * 2 + 0.5,
-            DEPTH_AXIS_HALF * 2 + 0.5
-        );
-        const box = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-            color: 0x8ed8ff,
-            transparent: true,
-            opacity: 0.025,
-            side: THREE.DoubleSide,
-            depthWrite: false
-        }));
-        box.position.z = laneZ;
-        group.add(box);
-
-        const outline = new THREE.LineSegments(
-            new THREE.EdgesGeometry(geometry),
-            new THREE.LineBasicMaterial({ color: 0x8ed8ff, transparent: true, opacity: 0.14 })
-        );
-        outline.position.z = laneZ;
-        group.add(outline);
     }
 
-    buildFourierContent(group, data) {
-        if (!state.graphFourierEnabled) return;
-        if (data.mode === 'locked-grid') return;
-        if (data.mode === 'grid') {
-            this.addFullGridFourierWindings(group, data);
-            return;
-        }
-        this.addFourierWindings(group, data);
-    }
+    #addFullGridBase(group, data) {
+        const x0 = -INPUT_AXIS_HALF, x1 = INPUT_AXIS_HALF, y0 = -OUTPUT_AXIS_HALF, y1 = OUTPUT_AXIS_HALF, z0 = -DEPTH_AXIS_HALF, z1 = DEPTH_AXIS_HALF;
+        const centerIdx = (data.curves.length - 1) * 0.5;
+        const inputAxes = [], reAxes = [], imAxes = [], reGrid = [], imGrid = [], inputTicks = [], reCurves = [], imCurves = [];
 
-    addFullGridBase(group, data) {
-        const x0 = -INPUT_AXIS_HALF;
-        const x1 = INPUT_AXIS_HALF;
-        const y0 = -OUTPUT_AXIS_HALF;
-        const y1 = OUTPUT_AXIS_HALF;
-        const z0 = -DEPTH_AXIS_HALF;
-        const z1 = DEPTH_AXIS_HALF;
-        const centerIndex = (data.curves.length - 1) * 0.5;
-        const spacing = FULL_GRID_FRAME_SPACING;
-        const inputAxes = [];
-        const reAxes = [];
-        const imAxes = [];
-        const reGrid = [];
-        const imGrid = [];
-        const inputTicks = [];
-        const reCurves = [];
-        const imCurves = [];
-
-        data.curves.forEach((curve, curveIndex) => {
-            const laneZ = (curveIndex - centerIndex) * spacing;
-            inputAxes.push([new THREE.Vector3(x0, 0, laneZ), new THREE.Vector3(x1, 0, laneZ)]);
-            reAxes.push([new THREE.Vector3(x0, y0, laneZ), new THREE.Vector3(x0, y1, laneZ)]);
-            imAxes.push([
-                new THREE.Vector3(x0, 0, laneZ + z0),
-                new THREE.Vector3(x0, 0, laneZ + z1)
-            ]);
-
-            for (let index = 0; index <= 8; index += 1) {
-                const x = lerp(x0, x1, index / 8);
-                reGrid.push([
-                    new THREE.Vector3(x, y0, laneZ),
-                    new THREE.Vector3(x, y1, laneZ)
-                ]);
-                imGrid.push([
-                    new THREE.Vector3(x, 0, laneZ + z0),
-                    new THREE.Vector3(x, 0, laneZ + z1)
-                ]);
+        data.curves.forEach((curve, i) => {
+            const z = (i - centerIdx) * FULL_GRID_FRAME_SPACING;
+            inputAxes.push([new THREE.Vector3(x0, 0, z), new THREE.Vector3(x1, 0, z)]);
+            reAxes.push([new THREE.Vector3(x0, y0, z), new THREE.Vector3(x0, y1, z)]);
+            imAxes.push([new THREE.Vector3(x0, 0, z + z0), new THREE.Vector3(x0, 0, z + z1)]);
+            for (let k = 0; k <= 8; k++) {
+                const x = lerp(x0, x1, k / 8);
+                reGrid.push([new THREE.Vector3(x, y0, z), new THREE.Vector3(x, y1, z)]);
+                imGrid.push([new THREE.Vector3(x, 0, z + z0), new THREE.Vector3(x, 0, z + z1)]);
             }
-            [-1, -0.5, 0, 0.5, 1].forEach(ratio => {
-                reGrid.push([
-                    new THREE.Vector3(x0, ratio * OUTPUT_AXIS_HALF, laneZ),
-                    new THREE.Vector3(x1, ratio * OUTPUT_AXIS_HALF, laneZ)
-                ]);
-                imGrid.push([
-                    new THREE.Vector3(x0, 0, laneZ + ratio * DEPTH_AXIS_HALF),
-                    new THREE.Vector3(x1, 0, laneZ + ratio * DEPTH_AXIS_HALF)
-                ]);
+            [-1, -0.5, 0, 0.5, 1].forEach(r => {
+                reGrid.push([new THREE.Vector3(x0, r * OUTPUT_AXIS_HALF, z), new THREE.Vector3(x1, r * OUTPUT_AXIS_HALF, z)]);
+                imGrid.push([new THREE.Vector3(x0, 0, z + r * DEPTH_AXIS_HALF), new THREE.Vector3(x1, 0, z + r * DEPTH_AXIS_HALF)]);
             });
-
-            const tickCount = Math.min(MAX_TICK_LABELS, curve.samples.length);
-            for (let index = 0; index < tickCount; index += 1) {
-                const sampleIndex = tickCount === 1
-                    ? 0
-                    : Math.round((curve.samples.length - 1) * (index / (tickCount - 1)));
-                const x = lerp(x0, x1, curve.samples[sampleIndex].t);
-                inputTicks.push([
-                    new THREE.Vector3(x, -0.07, laneZ),
-                    new THREE.Vector3(x, 0.07, laneZ)
-                ]);
+            const ticks = Math.min(MAX_TICK_LABELS, curve.samples.length);
+            for (let k = 0; k < ticks; k++) {
+                const sIdx = ticks === 1 ? 0 : Math.round((curve.samples.length - 1) * (k / (ticks - 1)));
+                const x = lerp(x0, x1, curve.samples[sIdx].t);
+                inputTicks.push([new THREE.Vector3(x, -0.07, z), new THREE.Vector3(x, 0.07, z)]);
             }
-
-            const renderSamples = selectEvenly(curve.samples, FULL_GRID_SAMPLE_COUNT);
-            appendPolylineSegments(
-                reCurves,
-                graphPointsForSamples(renderSamples, curve, 're', laneZ)
-            );
-            appendPolylineSegments(
-                imCurves,
-                graphPointsForSamples(renderSamples, curve, 'im', laneZ)
-            );
-            addLabel(group, curve.label, new THREE.Vector3(0, y1 + 0.36, laneZ), {
-                color: 'rgba(235, 239, 250, 0.9)',
-                height: 0.25,
-                fontSize: 40,
-                weight: 600
-            });
+            const s = selectEvenly(curve.samples, FULL_GRID_SAMPLE_COUNT);
+            appendPolylineSegments(reCurves, graphPointsForSamples(s, curve, 're', z));
+            appendPolylineSegments(imCurves, graphPointsForSamples(s, curve, 'im', z));
+            addLabel(group, curve.label, new THREE.Vector3(0, y1 + 0.36, z), { color: 'rgba(235, 239, 250, 0.9)', height: 0.25, fontSize: 40 });
         });
 
-        addLineSegments(group, inputAxes, { color: AXIS_COLOR, opacity: 0.54 });
-        addLineSegments(group, reAxes, { color: RE_COLOR, opacity: 0.86 });
-        addLineSegments(group, imAxes, { color: IM_COLOR, opacity: 0.86 });
-        addLineSegments(group, reGrid, { color: RE_COLOR, opacity: 0.1 });
-        addLineSegments(group, imGrid, { color: IM_COLOR, opacity: 0.09 });
-        addLineSegments(group, inputTicks, { color: INPUT_TICK_COLOR, opacity: 0.46 });
-        addLineSegments(group, reCurves, { color: RE_COLOR });
-        addLineSegments(group, imCurves, { color: IM_COLOR });
+        [
+            [inputAxes, AXIS_COLOR, 0.54], [reAxes, RE_COLOR, 0.86], [imAxes, IM_COLOR, 0.86],
+            [reGrid, RE_COLOR, 0.1], [imGrid, IM_COLOR, 0.09], [inputTicks, INPUT_TICK_COLOR, 0.46],
+            [reCurves, RE_COLOR, 1], [imCurves, IM_COLOR, 1]
+        ].forEach(([segs, color, opacity]) => addLineSegments(group, segs, { color, opacity }));
 
         if (data.curves.length) {
-            const labelLane = (Math.floor(centerIndex) - centerIndex) * spacing;
-            addLabel(group, 'Re', new THREE.Vector3(x0 - 0.3, y1 + 0.25, labelLane), {
-                color: 'rgba(255, 222, 124, 0.9)',
-                height: 0.24,
-                fontSize: 42
-            });
-            addLabel(group, 'Im', new THREE.Vector3(x0 - 0.3, 0, labelLane + z1 + 0.27), {
-                color: 'rgba(122, 219, 236, 0.9)',
-                height: 0.24,
-                fontSize: 42
-            });
+            const labelLane = (Math.floor(centerIdx) - centerIdx) * FULL_GRID_FRAME_SPACING;
+            addLabel(group, 'Re', new THREE.Vector3(x0 - 0.3, y1 + 0.25, labelLane), { color: 'rgba(255, 222, 124, 0.9)', height: 0.24, fontSize: 42 });
+            addLabel(group, 'Im', new THREE.Vector3(x0 - 0.3, 0, labelLane + z1 + 0.27), { color: 'rgba(122, 219, 236, 0.9)', height: 0.24, fontSize: 42 });
         }
     }
 
-    addLockedGridBase(group, data) {
-        this.addReferenceFrame(group, data);
-
-        const crossingRe = [];
-        const crossingIm = [];
-        data.curves.forEach(curve => {
-            if (!curve.locked) {
-                appendPolylineSegments(
-                    crossingRe,
-                    connectedGraphPointsForSamples(curve.samples, curve, 're')
-                );
-                appendPolylineSegments(
-                    crossingIm,
-                    connectedGraphPointsForSamples(curve.samples, curve, 'im')
-                );
+    #addLockedGridBase(group, data) {
+        this.#addReferenceFrame(group, data);
+        const crossingRe = [], crossingIm = [];
+        data.curves.forEach(c => {
+            if (!c.locked) {
+                appendPolylineSegments(crossingRe, connectedGraphPointsForSamples(c.samples, c, 're'));
+                appendPolylineSegments(crossingIm, connectedGraphPointsForSamples(c.samples, c, 'im'));
             }
         });
-
         addLineSegments(group, crossingRe, { color: RE_COLOR, opacity: 0.72 });
         addLineSegments(group, crossingIm, { color: IM_COLOR, opacity: 0.72 });
-        this.addCurves(group, data);
+        this.#addCurves(group, data);
 
-        const reIntersections = data.intersections
-            .map(intersection => connectedGraphPointFor({
-                input: intersection.input,
-                output: intersection.output,
-                t: intersection.t
-            }, data.lockedCurve, 're'))
-            .filter(Boolean);
-        const imIntersections = data.intersections
-            .map(intersection => connectedGraphPointFor({
-                input: intersection.input,
-                output: intersection.output,
-                t: intersection.t
-            }, data.lockedCurve, 'im'))
-            .filter(Boolean);
-        addPointCloud(group, reIntersections, {
-            color: RE_COLOR,
-            size: 5,
-            opacity: 0.92
-        });
-        addPointCloud(group, imIntersections, {
-            color: IM_COLOR,
-            size: 5,
-            opacity: 0.92
-        });
-        addPointCloud(group, [...reIntersections, ...imIntersections], {
-            color: INTERSECTION_COLOR,
-            size: 2.4,
-            opacity: 0.98
-        });
+        const toPts = mode => data.intersections.map(ix => connectedGraphPointFor(ix, data.lockedCurve, mode)).filter(Boolean);
+        const reIx = toPts('re'), imIx = toPts('im');
+        addPointCloud(group, reIx, { color: RE_COLOR, size: 5, opacity: 0.92 });
+        addPointCloud(group, imIx, { color: IM_COLOR, size: 5, opacity: 0.92 });
+        addPointCloud(group, [...reIx, ...imIx], { color: INTERSECTION_COLOR, size: 2.4, opacity: 0.98 });
     }
 
-    addFullGridTrace(group, data) {
-        const traceSegments = [];
-        const centerIndex = (data.curves.length - 1) * 0.5;
-        const spacing = FULL_GRID_FRAME_SPACING;
-        data.curves.forEach((curve, curveIndex) => {
-            const laneZ = (curveIndex - centerIndex) * spacing;
-            const samples = selectEvenly(curve.samples, FULL_GRID_SAMPLE_COUNT);
-            appendPolylineSegments(
-                traceSegments,
-                graphPointsForSamples(samples, curve, 'trace', laneZ)
-            );
-        });
-        addLineSegments(group, traceSegments, { color: TRACE_COLOR, opacity: 0.5 });
-    }
+    #addReferenceFrame(group, data) {
+        const x0 = -INPUT_AXIS_HALF, x1 = INPUT_AXIS_HALF, y0 = -OUTPUT_AXIS_HALF, y1 = OUTPUT_AXIS_HALF, z0 = -DEPTH_AXIS_HALF, z1 = DEPTH_AXIS_HALF;
+        const addPlane = (w, h, rotX, color, opacity) => {
+            const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }));
+            m.rotation.x = rotX;
+            group.add(m);
+        };
+        addPlane(INPUT_AXIS_HALF * 2, OUTPUT_AXIS_HALF * 2, 0, RE_COLOR, 0.025);
+        addPlane(INPUT_AXIS_HALF * 2, DEPTH_AXIS_HALF * 2, Math.PI / 2, IM_COLOR, 0.022);
 
-    addReferenceFrame(group, data) {
-        const x0 = -INPUT_AXIS_HALF;
-        const x1 = INPUT_AXIS_HALF;
-        const y0 = -OUTPUT_AXIS_HALF;
-        const y1 = OUTPUT_AXIS_HALF;
-        const z0 = -DEPTH_AXIS_HALF;
-        const z1 = DEPTH_AXIS_HALF;
+        addSoftLine(group, new THREE.Vector3(x0, 0, 0), new THREE.Vector3(x1, 0, 0), { color: AXIS_COLOR, radius: AXIS_RADIUS, opacity: 0.52, emissive: AXIS_COLOR, emissiveIntensity: 0.02, roughness: 0.72 });
+        addSoftLine(group, new THREE.Vector3(x0, y0, 0), new THREE.Vector3(x0, y1, 0), { color: RE_COLOR, radius: AXIS_RADIUS, opacity: 0.92, emissive: RE_EMISSIVE, emissiveIntensity: 0.35 });
+        addSoftLine(group, new THREE.Vector3(x0, 0, z0), new THREE.Vector3(x0, 0, z1), { color: IM_COLOR, radius: AXIS_RADIUS, opacity: 0.92, emissive: IM_EMISSIVE, emissiveIntensity: 0.35 });
 
-        addPlane(
-            group,
-            INPUT_AXIS_HALF * 2,
-            OUTPUT_AXIS_HALF * 2,
-            new THREE.Vector3(0, 0, 0),
-            { x: 0, y: 0, z: 0 },
-            RE_COLOR,
-            0.025
-        );
-        addPlane(
-            group,
-            INPUT_AXIS_HALF * 2,
-            DEPTH_AXIS_HALF * 2,
-            new THREE.Vector3(0, 0, 0),
-            { x: Math.PI / 2, y: 0, z: 0 },
-            IM_COLOR,
-            0.022
-        );
-
-        addSoftLine(group, new THREE.Vector3(x0, 0, 0), new THREE.Vector3(x1, 0, 0), {
-            color: AXIS_COLOR,
-            radius: AXIS_RADIUS,
-            opacity: 0.52,
-            emissive: AXIS_COLOR,
-            emissiveIntensity: 0.02,
-            roughness: 0.72
-        });
-        addSoftLine(group, new THREE.Vector3(x0, y0, 0), new THREE.Vector3(x0, y1, 0), {
-            color: RE_COLOR,
-            radius: AXIS_RADIUS,
-            opacity: 0.92,
-            emissive: RE_EMISSIVE,
-            emissiveIntensity: 0.35
-        });
-        addSoftLine(group, new THREE.Vector3(x0, 0, z0), new THREE.Vector3(x0, 0, z1), {
-            color: IM_COLOR,
-            radius: AXIS_RADIUS,
-            opacity: 0.92,
-            emissive: IM_EMISSIVE,
-            emissiveIntensity: 0.35
-        });
-
-        for (let index = 0; index <= 8; index += 1) {
-            const x = lerp(x0, x1, index / 8);
-            addSoftLine(group, new THREE.Vector3(x, y0, 0), new THREE.Vector3(x, y1, 0), {
-                color: GRID_COLOR,
-                radius: GRID_RADIUS,
-                opacity: 0.16,
-                roughness: 0.9
-            });
-            addSoftLine(group, new THREE.Vector3(x, 0, z0), new THREE.Vector3(x, 0, z1), {
-                color: GRID_COLOR,
-                radius: GRID_RADIUS,
-                opacity: 0.13,
-                roughness: 0.9
-            });
+        for (let i = 0; i <= 8; i++) {
+            const x = lerp(x0, x1, i / 8);
+            addSoftLine(group, new THREE.Vector3(x, y0, 0), new THREE.Vector3(x, y1, 0), { color: GRID_COLOR, radius: GRID_RADIUS, opacity: 0.16, roughness: 0.9 });
+            addSoftLine(group, new THREE.Vector3(x, 0, z0), new THREE.Vector3(x, 0, z1), { color: GRID_COLOR, radius: GRID_RADIUS, opacity: 0.13, roughness: 0.9 });
         }
-
-        [-1, -0.5, 0, 0.5, 1].forEach(ratio => {
-            addSoftLine(
-                group,
-                new THREE.Vector3(x0, ratio * OUTPUT_AXIS_HALF, 0),
-                new THREE.Vector3(x1, ratio * OUTPUT_AXIS_HALF, 0),
-                {
-                    color: ratio === 0 ? RE_COLOR : GRID_COLOR,
-                    radius: ratio === 0 ? GRID_RADIUS * 1.35 : GRID_RADIUS,
-                    opacity: ratio === 0 ? 0.24 : 0.11,
-                    roughness: 0.9
-                }
-            );
-            addSoftLine(
-                group,
-                new THREE.Vector3(x0, 0, ratio * DEPTH_AXIS_HALF),
-                new THREE.Vector3(x1, 0, ratio * DEPTH_AXIS_HALF),
-                {
-                    color: ratio === 0 ? IM_COLOR : GRID_COLOR,
-                    radius: ratio === 0 ? GRID_RADIUS * 1.35 : GRID_RADIUS,
-                    opacity: ratio === 0 ? 0.22 : 0.10,
-                    roughness: 0.9
-                }
-            );
+        [-1, -0.5, 0, 0.5, 1].forEach(r => {
+            addSoftLine(group, new THREE.Vector3(x0, r * y1, 0), new THREE.Vector3(x1, r * y1, 0), { color: r === 0 ? RE_COLOR : GRID_COLOR, radius: r === 0 ? GRID_RADIUS * 1.35 : GRID_RADIUS, opacity: r === 0 ? 0.24 : 0.11, roughness: 0.9 });
+            addSoftLine(group, new THREE.Vector3(x0, 0, r * z1), new THREE.Vector3(x1, 0, r * z1), { color: r === 0 ? IM_COLOR : GRID_COLOR, radius: r === 0 ? GRID_RADIUS * 1.35 : GRID_RADIUS, opacity: r === 0 ? 0.22 : 0.10, roughness: 0.9 });
         });
 
-        this.addInputTicks(group, data);
-        this.addOutputTicks(group);
-
-        addLabel(group, data.axisLabel || 'Input z', new THREE.Vector3(x1 + 0.68, -0.16, 0), {
-            height: 0.34,
-            fontSize: 48
-        });
-        addLabel(group, 'Re', new THREE.Vector3(x0 - 0.35, y1 + 0.38, 0), {
-            color: 'rgba(255, 222, 124, 0.96)',
-            height: 0.34,
-            fontSize: 52
-        });
-        addLabel(group, 'Im', new THREE.Vector3(x0 - 0.35, 0, z1 + 0.38), {
-            color: 'rgba(122, 219, 236, 0.96)',
-            height: 0.34,
-            fontSize: 52
-        });
-    }
-
-    addInputTicks(group, data) {
-        const count = Math.min(MAX_TICK_LABELS, data.samples.length);
-        for (let index = 0; index < count; index += 1) {
-            const sampleIndex = count === 1
-                ? 0
-                : Math.round((data.samples.length - 1) * (index / (count - 1)));
-            const sample = data.samples[sampleIndex];
-            const x = lerp(-INPUT_AXIS_HALF, INPUT_AXIS_HALF, sample.t);
-            addSoftLine(group, new THREE.Vector3(x, -0.08, 0), new THREE.Vector3(x, 0.08, 0), {
-                color: INPUT_TICK_COLOR,
-                radius: GRID_RADIUS * 1.3,
-                opacity: 0.54,
-                roughness: 0.9
-            });
-            addLabel(group, formatComplexPoint(sample.input), new THREE.Vector3(x, -0.38, -0.32), {
-                color: 'rgba(235, 239, 250, 0.74)',
-                height: 0.22,
-                fontSize: 34,
-                weight: 500,
-                maxWidth: 640
-            });
+        const ticks = Math.min(MAX_TICK_LABELS, data.samples.length);
+        for (let i = 0; i < ticks; i++) {
+            const s = data.samples[ticks === 1 ? 0 : Math.round((data.samples.length - 1) * (i / (ticks - 1)))];
+            const x = lerp(x0, x1, s.t);
+            addSoftLine(group, new THREE.Vector3(x, -0.08, 0), new THREE.Vector3(x, 0.08, 0), { color: INPUT_TICK_COLOR, radius: GRID_RADIUS * 1.3, opacity: 0.54, roughness: 0.9 });
+            addLabel(group, formatComplexPoint(s.input), new THREE.Vector3(x, -0.38, -0.32), { color: 'rgba(235, 239, 250, 0.74)', height: 0.22, fontSize: 34, weight: 500, maxWidth: 640 });
         }
+        [-1, 0, 1].forEach(r => {
+            addSoftLine(group, new THREE.Vector3(x0 - 0.08, r * y1, 0), new THREE.Vector3(x0 + 0.08, r * y1, 0), { color: RE_COLOR, radius: GRID_RADIUS * 1.25, opacity: 0.45, roughness: 0.85 });
+            addSoftLine(group, new THREE.Vector3(x0, 0, r * z1 - 0.08), new THREE.Vector3(x0, 0, r * z1 + 0.08), { color: IM_COLOR, radius: GRID_RADIUS * 1.25, opacity: 0.45, roughness: 0.85 });
+        });
+
+        addLabel(group, data.axisLabel || 'Input z', new THREE.Vector3(x1 + 0.68, -0.16, 0), { height: 0.34, fontSize: 48 });
+        addLabel(group, 'Re', new THREE.Vector3(x0 - 0.35, y1 + 0.38, 0), { color: 'rgba(255, 222, 124, 0.96)', height: 0.34, fontSize: 52 });
+        addLabel(group, 'Im', new THREE.Vector3(x0 - 0.35, 0, z1 + 0.38), { color: 'rgba(122, 219, 236, 0.96)', height: 0.34, fontSize: 52 });
     }
 
-    addOutputTicks(group) {
-        [-1, 0, 1].forEach(ratio => {
-            const y = ratio * OUTPUT_AXIS_HALF;
-            const z = ratio * DEPTH_AXIS_HALF;
-
-            addSoftLine(group, new THREE.Vector3(-INPUT_AXIS_HALF - 0.08, y, 0), new THREE.Vector3(-INPUT_AXIS_HALF + 0.08, y, 0), {
-                color: RE_COLOR,
-                radius: GRID_RADIUS * 1.25,
-                opacity: 0.45,
-                roughness: 0.85
-            });
-
-            addSoftLine(group, new THREE.Vector3(-INPUT_AXIS_HALF, 0, z - 0.08), new THREE.Vector3(-INPUT_AXIS_HALF, 0, z + 0.08), {
-                color: IM_COLOR,
-                radius: GRID_RADIUS * 1.25,
-                opacity: 0.45,
-                roughness: 0.85
-            });
-        });
+    #addCurves(group, data) {
+        addSegmentedTube(group, graphPointsForSamples(data.samples, data, 're'), { color: RE_COLOR, radius: CURVE_RADIUS, glowRadius: CURVE_RADIUS * 2.6, glowOpacity: 0.14, emissive: RE_EMISSIVE, emissiveIntensity: 0.48, roughness: 0.24 });
+        addSegmentedTube(group, graphPointsForSamples(data.samples, data, 'im'), { color: IM_COLOR, radius: CURVE_RADIUS, glowRadius: CURVE_RADIUS * 2.6, glowOpacity: 0.13, emissive: IM_EMISSIVE, emissiveIntensity: 0.48, roughness: 0.24 });
     }
 
-    addCurves(group, data) {
-        const rePoints = graphPointsForSamples(data.samples, data, 're');
-        const imPoints = graphPointsForSamples(data.samples, data, 'im');
+    #buildFourier(group, data) {
+        if (!state.graphFourierEnabled || data.mode === 'locked-grid') return;
+        const isGrid = data.mode === 'grid';
+        const items = isGrid ? data.curves : [data];
+        const centerIdx = (items.length - 1) * 0.5;
+        const gradCache = new Map();
+        const rings = [], windingPath = [], windingColors = [], spokes = [], samplePoints = [];
+        const comVecs = [], arrows = [], connectors = [], activeGraph = [], origins = [], comPts = [], cursors = [];
 
-        addSegmentedTube(group, rePoints, {
-            color: RE_COLOR,
-            radius: CURVE_RADIUS,
-            glowRadius: CURVE_RADIUS * 2.6,
-            glowOpacity: 0.14,
-            emissive: RE_EMISSIVE,
-            emissiveIntensity: 0.48,
-            roughness: 0.24
-        });
-        addSegmentedTube(group, imPoints, {
-            color: IM_COLOR,
-            radius: CURVE_RADIUS,
-            glowRadius: CURVE_RADIUS * 2.6,
-            glowOpacity: 0.13,
-            emissive: IM_EMISSIVE,
-            emissiveIntensity: 0.48,
-            roughness: 0.24
-        });
-    }
-
-    addTrace(group, data) {
-        const tracePoints = graphPointsForSamples(data.samples, data, 'trace');
-        addSegmentedTube(group, tracePoints, {
-            color: TRACE_COLOR,
-            radius: TRACE_RADIUS,
-            opacity: 0.54,
-            glowRadius: TRACE_RADIUS * 2.4,
-            glowOpacity: 0.08,
-            emissive: 0x35415d,
-            emissiveIntensity: 0.2,
-            roughness: 0.5,
-            metalness: 0
-        });
-    }
-
-    addFullGridFourierWindings(group, data) {
-        const rings = [];
-        const windingPath = [];
-        const windingColors = [];
-        const spokes = [];
-        const samplePoints = [];
-        const centerOfMassVectors = [];
-        const arrowHeads = [];
-        const connectors = [];
-        const activeGraph = [];
-        const origins = [];
-        const centerOfMassPoints = [];
-        const cursors = [];
-        const gradientColorsByPointCount = new Map();
-        const centerIndex = (data.curves.length - 1) * 0.5;
-        const spacing = FULL_GRID_FRAME_SPACING;
-
-        data.curves.forEach((curve, curveIndex) => {
-            const laneZ = (curveIndex - centerIndex) * spacing;
-            const reScale = curve.fourierReScale;
-            const imScale = curve.fourierImScale;
-            const reWinding = graphFourierWinding(curve.samples, 're', reScale);
-            const imWinding = graphFourierWinding(curve.samples, 'im', imScale);
-            const maximumRadius = Math.max(
-                0.18,
-                windingReferenceRadius(reWinding) * FOURIER_RING_RADIUS,
-                windingReferenceRadius(imWinding) * FOURIER_RING_RADIUS
-            );
-            const center = new THREE.Vector3(-INPUT_AXIS_HALF - maximumRadius - 0.34, 0, laneZ);
+        items.forEach((item, i) => {
+            const z = isGrid ? (i - centerIdx) * FULL_GRID_FRAME_SPACING : 0;
+            const reW = graphFourierWinding(item.samples, 're', item.fourierReScale);
+            const imW = graphFourierWinding(item.samples, 'im', item.fourierImScale);
+            const maxR = Math.max(0.18, Math.max(0.18, reW.maxRadius || 0) * FOURIER_RING_RADIUS, Math.max(0.18, imW.maxRadius || 0) * FOURIER_RING_RADIUS);
+            const center = new THREE.Vector3(-INPUT_AXIS_HALF - maxR - 0.34, 0, z);
             origins.push(center);
-            connectors.push([
-                new THREE.Vector3(center.x + maximumRadius, 0, laneZ),
-                new THREE.Vector3(-INPUT_AXIS_HALF, 0, laneZ)
-            ]);
+            if (isGrid) connectors.push([new THREE.Vector3(center.x + maxR, 0, z), new THREE.Vector3(-INPUT_AXIS_HALF, 0, z)]);
+            else {
+                addSoftLine(group, new THREE.Vector3(center.x + maxR, 0, 0), new THREE.Vector3(-INPUT_AXIS_HALF, 0, 0), { color: AXIS_COLOR, radius: GRID_RADIUS, opacity: 0.36, roughness: 0.9 });
+                addSphereMarker(group, center, 0x8eb8ff, 0.09, true, 0.18);
+                addSphereMarker(group, center, 0xeaf1ff, 0.038);
+            }
 
             [
-                { winding: reWinding, plane: 're' },
-                { winding: imWinding, plane: 'im' }
-            ].forEach(({ winding, plane }) => {
-                const radius = windingReferenceRadius(winding) * FOURIER_RING_RADIUS;
-                appendPolylineSegments(rings, ringPoints(center, radius, plane));
-                const points = winding.points.map(point => windingPointToVector(point, center, plane));
-                let gradientColors = gradientColorsByPointCount.get(points.length);
-                if (!gradientColors) {
-                    gradientColors = Array.from({ length: Math.max(0, points.length - 1) }, (_, index) => {
-                        const denominator = Math.max(1, points.length - 1);
-                        const previousProgress = index / denominator;
-                        const progress = (index + 1) / denominator;
-                        return [
-                            new THREE.Color().setHSL((280 + previousProgress * 60) / 360, 0.7, 0.65),
-                            new THREE.Color().setHSL((280 + progress * 60) / 360, 0.7, 0.65)
-                        ];
-                    });
-                    gradientColorsByPointCount.set(points.length, gradientColors);
+                { winding: reW, plane: 're', label: 'F(Re)', color: 'rgba(255, 222, 124, 0.9)' },
+                { winding: imW, plane: 'im', label: 'F(Im)', color: 'rgba(122, 219, 236, 0.9)' }
+            ].forEach(({ winding, plane, label, color }) => {
+                const radius = Math.max(0.18, winding.maxRadius || 0) * FOURIER_RING_RADIUS;
+                const ring = ringPoints(center, radius, plane);
+                if (isGrid) appendPolylineSegments(rings, ring);
+                else {
+                    addSegmentedTube(group, ring, { color: 0x96b4ff, radius: 0.024, opacity: 0.075, emissive: 0x96b4ff, emissiveIntensity: 0.2, roughness: 0.9, metalness: 0 });
+                    addPolyline(group, ring, { color: 0xc8dcff, opacity: 0.32 });
                 }
-                for (let index = 1; index < points.length; index += 1) {
-                    windingPath.push([points[index - 1], points[index]]);
-                    windingColors.push(gradientColors[index - 1]);
-                }
-                for (let index = 0; index < points.length; index += windingVectorStep(winding)) {
-                    spokes.push([center, points[index]]);
-                }
-                const pointStep = Math.max(1, Math.floor(points.length / 90));
-                points.forEach((point, index) => {
-                    if (index % pointStep === 0) samplePoints.push(point);
-                });
 
-                const integral = windingPointToVector(winding.integral, center, plane);
-                centerOfMassPoints.push(integral);
-                if (center.distanceToSquared(integral) > EPSILON) {
-                    centerOfMassVectors.push([center, integral]);
-                    arrowHeads.push(...lineArrowHeadSegments(center, integral, plane));
+                const pts = winding.points.map(p => windingPointToVec(p, center, plane));
+                const grads = windingGradient(pts.length, gradCache);
+                for (let k = 1; k < pts.length; k++) { windingPath.push([pts[k - 1], pts[k]]); windingColors.push(grads[k - 1]); }
+                const vStep = Math.max(1, Math.floor(pts.length / 50)), pStep = Math.max(1, Math.floor(pts.length / 90));
+                for (let k = 0; k < pts.length; k += vStep) spokes.push([center, pts[k]]);
+                for (let k = 0; k < pts.length; k += pStep) samplePoints.push(pts[k]);
+
+                const integral = windingPointToVec(winding.integral, center, plane);
+                if (isGrid) {
+                    comPts.push(integral);
+                    if (center.distanceToSquared(integral) > EPS) { comVecs.push([center, integral]); arrows.push(...lineArrowHeadSegments(center, integral, plane)); }
+                } else {
+                    if (center.distanceToSquared(integral) > EPS) {
+                        addSoftLine(group, center, integral, { color: 0xffdc32, radius: 0.018, glowRadius: 0.048, glowOpacity: 0.14, opacity: 0.94, emissive: 0xffb400, emissiveIntensity: 0.5, roughness: 0.3 });
+                        addArrowHead(group, center, integral);
+                    }
+                    addSphereMarker(group, integral, 0xffdc32, 0.13, true, 0.2);
+                    addSphereMarker(group, integral, 0xffdc32, 0.055);
+                    addLabel(group, label, plane === 're' ? new THREE.Vector3(center.x, center.y + radius + 0.2, center.z) : new THREE.Vector3(center.x, center.y, center.z + radius + 0.2), { color, height: 0.21, fontSize: 38 });
                 }
             });
 
-            const { progress, activeSamples, cursorSample } = graphFourierProgress(curve);
-            if (progress < 1 - EPSILON) {
-                appendPolylineSegments(
-                    activeGraph,
-                    graphPointsForSamples(activeSamples, curve, 're', laneZ)
-                );
-                appendPolylineSegments(
-                    activeGraph,
-                    graphPointsForSamples(activeSamples, curve, 'im', laneZ)
-                );
+            const { progress, activeSamples, cursorSample } = graphFourierProgress(item);
+            if (progress < 1 - EPS) {
+                if (isGrid) {
+                    appendPolylineSegments(activeGraph, graphPointsForSamples(activeSamples, item, 're', z));
+                    appendPolylineSegments(activeGraph, graphPointsForSamples(activeSamples, item, 'im', z));
+                } else {
+                    addSegmentedPolyline(group, graphPointsForSamples(activeSamples, item, 're'), { color: 0xff7bcf, opacity: 0.68 });
+                    addSegmentedPolyline(group, graphPointsForSamples(activeSamples, item, 'im'), { color: 0xff7bcf, opacity: 0.62 });
+                }
             }
-            const reCursor = graphPointFor(cursorSample, curve, 're', laneZ);
-            const imCursor = graphPointFor(cursorSample, curve, 'im', laneZ);
-            if (reCursor) cursors.push(reCursor);
-            if (imCursor) cursors.push(imCursor);
+            [graphPointFor(cursorSample, item, 're', z), graphPointFor(cursorSample, item, 'im', z)].filter(Boolean).forEach(pt => {
+                if (isGrid) cursors.push(pt);
+                else { addSphereMarker(group, pt, 0xff9add, 0.095, true, 0.18); addSphereMarker(group, pt, 0xff9add, 0.035); }
+            });
         });
 
-        addLineSegments(group, rings, { color: 0xc8dcff, opacity: 0.32 });
         addLineSegments(group, windingPath, { vertexColors: windingColors, opacity: 0.82 });
         addLineSegments(group, spokes, { color: 0x64b4ff, opacity: 0.24 });
-        addPointCloud(group, samplePoints, { color: 0xff64c8, size: 6, opacity: 0.14 });
-        addPointCloud(group, samplePoints, { color: 0xffa6df, size: 2.7, opacity: 0.94 });
-        addLineSegments(group, centerOfMassVectors, { color: 0xffdc32, opacity: 0.94 });
-        addLineSegments(group, arrowHeads, { color: 0xffdc32, opacity: 0.96 });
-        addLineSegments(group, connectors, { color: AXIS_COLOR, opacity: 0.36 });
-        addPointCloud(group, origins, { color: 0x8eb8ff, size: 7, opacity: 0.18 });
-        addPointCloud(group, origins, { color: 0xeaf1ff, size: 3.2, opacity: 0.96 });
-        addPointCloud(group, centerOfMassPoints, { color: 0xffdc32, size: 8, opacity: 0.2 });
-        addPointCloud(group, centerOfMassPoints, { color: 0xffec8a, size: 3.6, opacity: 0.98 });
-        addLineSegments(group, activeGraph, { color: 0xff7bcf, opacity: 0.65 });
-        addPointCloud(group, cursors, { color: 0xff9add, size: 7, opacity: 0.2 });
-        addPointCloud(group, cursors, { color: 0xffc1e8, size: 3, opacity: 0.96 });
-    }
-
-    addFourierWindings(group, data) {
-        const reWinding = graphFourierWinding(data.samples, 're', data.fourierReScale);
-        const imWinding = graphFourierWinding(data.samples, 'im', data.fourierImScale);
-        const maximumRadius = Math.max(
-            0.18,
-            windingReferenceRadius(reWinding) * FOURIER_RING_RADIUS,
-            windingReferenceRadius(imWinding) * FOURIER_RING_RADIUS
-        );
-        const center = new THREE.Vector3(-INPUT_AXIS_HALF - maximumRadius - 0.34, 0, 0);
-
-        this.addFourierWindingPlane(group, reWinding, {
-            center,
-            plane: 're',
-            label: 'F(Re)'
-        });
-        this.addFourierWindingPlane(group, imWinding, {
-            center,
-            plane: 'im',
-            label: 'F(Im)'
-        });
-
-        const connector = [
-            new THREE.Vector3(center.x + maximumRadius, center.y, center.z),
-            new THREE.Vector3(-INPUT_AXIS_HALF, 0, 0)
-        ];
-        addSoftLine(group, connector[0], connector[1], {
-            color: AXIS_COLOR,
-            radius: GRID_RADIUS,
-            opacity: 0.36,
-            roughness: 0.9
-        });
-        addGlowMarker(group, center, 0x8eb8ff, 0.09, 0.18);
-        addMarker(group, center, 0xeaf1ff, 0.038);
-        this.addFourierSourceProgress(group, data);
-    }
-
-    addFourierWindingPlane(group, winding, { center, plane, label }) {
-        const radius = windingReferenceRadius(winding) * FOURIER_RING_RADIUS;
-        const ring = ringPoints(center, radius, plane);
-        addSegmentedTube(group, ring, {
-            color: 0x96b4ff,
-            radius: 0.024,
-            opacity: 0.075,
-            emissive: 0x96b4ff,
-            emissiveIntensity: 0.2,
-            roughness: 0.9,
-            metalness: 0
-        });
-        addPolyline(group, ring, { color: 0xc8dcff, opacity: 0.32 });
-
-        const points = winding.points.map(point => windingPointToVector(point, center, plane));
-        if (points.length > 1) {
-            const segments = [];
-            const colors = [];
-            for (let index = 1; index < points.length; index += 1) {
-                const progress = index / Math.max(1, points.length - 1);
-                const previousProgress = (index - 1) / Math.max(1, points.length - 1);
-                const startColor = new THREE.Color().setHSL((280 + previousProgress * 60) / 360, 0.7, 0.65);
-                const endColor = new THREE.Color().setHSL((280 + progress * 60) / 360, 0.7, 0.65);
-                segments.push([points[index - 1], points[index]]);
-                colors.push([startColor, endColor]);
-            }
-            addLineSegments(group, segments, { vertexColors: colors, opacity: 0.82 });
-        }
-
-        const spokes = [];
-        for (let index = 0; index < points.length; index += windingVectorStep(winding)) {
-            spokes.push([center, points[index]]);
-        }
-        addLineSegments(group, spokes, { color: 0x64b4ff, opacity: 0.24 });
-
-        const pointStep = Math.max(1, Math.floor(points.length / 90));
-        const visiblePoints = points.filter((_point, index) => index % pointStep === 0);
-        addPointCloud(group, visiblePoints, { color: 0xff64c8, size: 7, opacity: 0.14 });
-        addPointCloud(group, visiblePoints, { color: 0xffa6df, size: 3.2, opacity: 0.94 });
-
-        const integral = windingPointToVector(winding.integral, center, plane);
-        if (center.distanceToSquared(integral) > EPSILON) {
-            addSoftLine(group, center, integral, {
-                color: 0xffdc32,
-                radius: 0.018,
-                glowRadius: 0.048,
-                glowOpacity: 0.14,
-                opacity: 0.94,
-                emissive: 0xffb400,
-                emissiveIntensity: 0.5,
-                roughness: 0.3
-            });
-            addArrowHead(group, center, integral);
-        }
-        addGlowMarker(group, integral, 0xffdc32, 0.13, 0.2);
-        addMarker(group, integral, 0xffdc32, 0.055);
-
-        const labelPosition = plane === 're'
-            ? new THREE.Vector3(center.x, center.y + radius + 0.2, center.z)
-            : new THREE.Vector3(center.x, center.y, center.z + radius + 0.2);
-        addLabel(group, label, labelPosition, {
-            color: plane === 're' ? 'rgba(255, 222, 124, 0.9)' : 'rgba(122, 219, 236, 0.9)',
-            height: 0.21,
-            fontSize: 38
-        });
-    }
-
-    addFourierSourceProgress(group, data) {
-        const { progress, activeSamples, cursorSample } = graphFourierProgress(data);
-        if (progress < 1 - EPSILON) {
-            const reActive = graphPointsForSamples(activeSamples, data, 're');
-            const imActive = graphPointsForSamples(activeSamples, data, 'im');
-            addSegmentedPolyline(group, reActive, { color: 0xff7bcf, opacity: 0.68 });
-            addSegmentedPolyline(group, imActive, { color: 0xff7bcf, opacity: 0.62 });
-        }
-
-        const reCursor = graphPointFor(cursorSample, data, 're');
-        const imCursor = graphPointFor(cursorSample, data, 'im');
-        if (reCursor) {
-            addGlowMarker(group, reCursor, 0xff9add, 0.095, 0.18);
-            addMarker(group, reCursor, 0xff9add, 0.035);
-        }
-        if (imCursor) {
-            addGlowMarker(group, imCursor, 0xff9add, 0.095, 0.18);
-            addMarker(group, imCursor, 0xff9add, 0.035);
+        addPointCloud(group, samplePoints, { color: 0xff64c8, size: isGrid ? 6 : 7, opacity: 0.14 });
+        addPointCloud(group, samplePoints, { color: 0xffa6df, size: isGrid ? 2.7 : 3.2, opacity: 0.94 });
+        if (isGrid) {
+            addLineSegments(group, rings, { color: 0xc8dcff, opacity: 0.32 });
+            addLineSegments(group, comVecs, { color: 0xffdc32, opacity: 0.94 });
+            addLineSegments(group, arrows, { color: 0xffdc32, opacity: 0.96 });
+            addLineSegments(group, connectors, { color: AXIS_COLOR, opacity: 0.36 });
+            addPointCloud(group, origins, { color: 0x8eb8ff, size: 7, opacity: 0.18 });
+            addPointCloud(group, origins, { color: 0xeaf1ff, size: 3.2, opacity: 0.96 });
+            addPointCloud(group, comPts, { color: 0xffdc32, size: 8, opacity: 0.2 });
+            addPointCloud(group, comPts, { color: 0xffec8a, size: 3.6, opacity: 0.98 });
+            addLineSegments(group, activeGraph, { color: 0xff7bcf, opacity: 0.65 });
+            addPointCloud(group, cursors, { color: 0xff9add, size: 7, opacity: 0.2 });
+            addPointCloud(group, cursors, { color: 0xffc1e8, size: 3, opacity: 0.96 });
         }
     }
 
-    dispose() {
-        this.disposeSceneHost();
-    }
+    dispose() { this.disposeSceneHost(); }
 }
 
 export function drawTransformationGraph() {
     const container = context.controls.graph3DContainer;
     const active = graphModeActive() && isGraphViewSupported();
-
     if (!active || !container) {
         if (!active) disposeTransformationGraphRenderer();
         return;
     }
-
     const data = buildTransformationGraphData();
     if (!data || data.finiteCount === 0) {
         disposeTransformationGraphRenderer();
         container.replaceChildren();
         return;
     }
-
-    if (!activeGraphRenderer) {
-        activeGraphRenderer = new TransformationGraphRenderer(container);
-    }
-
+    if (!activeGraphRenderer) activeGraphRenderer = new TransformationGraphRenderer(container);
     activeGraphRenderer.update(data);
 }
 
-export function resizeTransformationGraphRenderer() {
-    activeGraphRenderer?.resize();
-}
+export const resizeTransformationGraphRenderer = () => activeGraphRenderer?.resize();
 
 export function disposeTransformationGraphRenderer() {
     graphDataCache = null;
     fullGridDataCache = null;
-    if (!activeGraphRenderer) return;
-    activeGraphRenderer.dispose();
+    activeGraphRenderer?.dispose();
     activeGraphRenderer = null;
 }

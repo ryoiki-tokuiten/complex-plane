@@ -10,17 +10,12 @@ import { LAPLACE_SURFACE_FRAME } from '../constants/surface-rendering.js';
 import { paletteColor, paletteLutFor } from '../constants/surface-palettes.js';
 import { requireFiniteNumber, requireInteger } from '../utils/numeric-contracts.js';
 
-/**
- * Closed-form Laplace families are the only signals with pole/zero metadata.
- * Every other signal still uses the same sampled Laplace integral and surface
- * machinery; it simply has no analytic feature markers to report.
- */
 const ANALYTICAL_LAPLACE_FUNCTIONS = Object.freeze(new Set([
     'step', 'exponential', 'sine', 'cosine', 'damped_sine', 'damped_cosine',
-    'ramp', 'impulse', 'exponential_sine', 'underdamped',
-    'critically_damped', 'overdamped'
+    'ramp', 'impulse', 'exponential_sine', 'underdamped', 'critically_damped', 'overdamped'
 ]));
 
+const PI = Math.PI;
 let windingCache = null;
 let surfaceGeometryCache = null;
 let laplaceSurfaceRevision = 0;
@@ -39,68 +34,27 @@ function currentOptions() {
     };
 }
 
-function emptyWindingFrame() {
-    return {
-        points: [],
-        weighted: [],
-        envelope: [],
-        integral: { real: 0, imag: 0 },
-        maxRadius: 1,
-        maxAmplitude: 0,
-        sigma: 0,
-        omega: 0,
-        animTime: 1
-    };
-}
-
-/**
- * The single winding entry point for both transforms.
- *
- * Fourier is the exact sigma = 0 slice, with omega expressed in radians per
- * second. Callers that expose cycles per second convert with 2π before they
- * reach this function.
- */
 export function buildLaplaceWinding(signal, options = {}) {
-    if (!Array.isArray(signal) || signal.length === 0) return emptyWindingFrame();
-    if (signal.length < 2) {
-        throw new Error('Laplace winding requires at least two signal samples.');
+    if (!Array.isArray(signal) || !signal.length) {
+        return { points: [], weighted: [], envelope: [], integral: { real: 0, imag: 0 }, maxRadius: 1, maxAmplitude: 0, sigma: 0, omega: 0, animTime: 1 };
     }
-
-    const sigma = requireFiniteNumber(
-        options.sigma === undefined ? state.laplaceSigma : options.sigma,
-        'Laplace sigma'
-    );
-    const omega = requireFiniteNumber(
-        options.omega === undefined ? state.laplaceOmega : options.omega,
-        'Laplace omega'
-    );
-    const progress = requireFiniteNumber(
-        options.progress === undefined ? state.laplaceAnimationTime : options.progress,
-        'Laplace animation progress'
-    );
+    if (signal.length < 2) throw new Error('Laplace winding requires at least two signal samples.');
+    const sigma = requireFiniteNumber(options.sigma ?? state.laplaceSigma, 'Laplace sigma');
+    const omega = requireFiniteNumber(options.omega ?? state.laplaceOmega, 'Laplace omega');
+    const progress = requireFiniteNumber(options.progress ?? state.laplaceAnimationTime, 'Laplace animation progress');
     return buildNativeLaplaceWinding(signal, sigma, omega, progress);
 }
 
-export function getLaplaceFrameData(
-    signal = state.laplaceTimeDomainSignal,
-    progress = state.laplaceAnimationTime
-) {
-    if (!Array.isArray(signal) || signal.length < 2) {
-        throw new Error('Laplace frame rendering requires at least two signal samples.');
-    }
+export function getLaplaceFrameData(signal = state.laplaceTimeDomainSignal, progress = state.laplaceAnimationTime) {
+    if (!Array.isArray(signal) || signal.length < 2) throw new Error('Laplace frame rendering requires at least two signal samples.');
     const sigma = requireFiniteNumber(state.laplaceSigma, 'Laplace sigma');
     const omega = requireFiniteNumber(state.laplaceOmega, 'Laplace omega');
-    const animationProgress = requireFiniteNumber(progress, 'Laplace animation progress');
-    if (windingCache?.signal === signal && windingCache.sigma === sigma &&
-        windingCache.omega === omega && windingCache.progress === animationProgress) {
+    const p = requireFiniteNumber(progress, 'Laplace animation progress');
+    if (windingCache?.signal === signal && windingCache.sigma === sigma && windingCache.omega === omega && windingCache.progress === p) {
         return windingCache.value;
     }
-    const value = buildLaplaceWinding(signal, {
-        sigma,
-        omega,
-        progress: animationProgress
-    });
-    windingCache = { signal, sigma, omega, progress: animationProgress, value };
+    const value = buildLaplaceWinding(signal, { sigma, omega, progress: p });
+    windingCache = { signal, sigma, omega, progress: p, value };
     return value;
 }
 
@@ -116,66 +70,45 @@ export function generateLaplaceSignal(funcType, frequency, amplitude, timeWindow
 }
 
 export function computeLaplaceSpectrum(signal) {
-    if (!Array.isArray(signal) || signal.length === 0) return [];
-    return computeNativeSpectrum(signal.map((sample, index) =>
-        requireFiniteNumber(sample?.value, `Laplace sample ${index}`)));
+    if (!Array.isArray(signal) || !signal.length) return [];
+    return computeNativeSpectrum(signal.map((s, i) => requireFiniteNumber(s?.value, `Laplace sample ${i}`)));
 }
 
-function featureLabel(point) {
-    const real = Math.abs(point.sigma) < 1e-12 ? 0 : point.sigma;
-    const imaginary = Math.abs(point.omega) < 1e-12 ? 0 : point.omega;
-    let label;
-    if (!imaginary) label = `s = ${real.toFixed(2)}`;
-    else if (!real) label = `s = ${imaginary < 0 ? '-' : ''}j${Math.abs(imaginary).toFixed(2)}`;
-    else label = `s = ${real.toFixed(2)} ${imaginary < 0 ? '-' : '+'} j${Math.abs(imaginary).toFixed(2)}`;
-    return point.order > 1 ? `${label} (×${point.order})` : label;
+function featureLabel(pt) {
+    const r = Math.abs(pt.sigma) < 1e-12 ? 0 : pt.sigma;
+    const im = Math.abs(pt.omega) < 1e-12 ? 0 : pt.omega;
+    const base = !im ? `s = ${r.toFixed(2)}`
+        : !r ? `s = ${im < 0 ? '-' : ''}j${Math.abs(im).toFixed(2)}`
+            : `s = ${r.toFixed(2)} ${im < 0 ? '-' : '+'} j${Math.abs(im).toFixed(2)}`;
+    return pt.order > 1 ? `${base} (×${pt.order})` : base;
 }
 
-function emptyROC() {
-    return {
-        rocType: 'entire',
-        boundary: null,
-        description: 'Entire s-plane (finite sampled signal)'
-    };
-}
-
-function surfaceRanges(options, analysis = null) {
-    let minSigma = -3;
-    let maxSigma = 2;
-    let maxOmegaMagnitude = Math.max(5, options.frequency * 2 * Math.PI);
-
-    if (analysis?.poles?.length) {
-        let poleMinSigma = Infinity;
-        let poleMaxSigma = -Infinity;
-        for (const pole of analysis.poles) {
-            poleMinSigma = Math.min(poleMinSigma, pole.sigma);
-            poleMaxSigma = Math.max(poleMaxSigma, pole.sigma);
-            maxOmegaMagnitude = Math.max(maxOmegaMagnitude, Math.abs(pole.omega));
-        }
-        minSigma = Math.min(-1, poleMinSigma - 2, analysis.rocBoundary - 3);
-        maxSigma = Math.max(1, poleMaxSigma + 2, analysis.rocBoundary + 3);
-    }
-
-    return {
-        sigmaRange: Object.freeze([minSigma, maxSigma]),
-        omegaRange: Object.freeze([-(maxOmegaMagnitude + 2), maxOmegaMagnitude + 2]),
-        sigmaSteps: 70,
-        omegaSteps: 70
-    };
-}
+const emptyROC = () => ({ rocType: 'entire', boundary: null, description: 'Entire s-plane (finite sampled signal)' });
 
 function setLaplaceSurface(options, signal, analysis = null) {
-    const ranges = surfaceRanges(options, analysis);
+    let minS = -3, maxS = 2, maxW = Math.max(5, options.frequency * 2 * PI);
+    if (analysis?.poles?.length) {
+        let pMin = Infinity, pMax = -Infinity;
+        for (const p of analysis.poles) {
+            pMin = Math.min(pMin, p.sigma);
+            pMax = Math.max(pMax, p.sigma);
+            maxW = Math.max(maxW, Math.abs(p.omega));
+        }
+        minS = Math.min(-1, pMin - 2, analysis.rocBoundary - 3);
+        maxS = Math.max(1, pMax + 2, analysis.rocBoundary + 3);
+    }
     state.laplaceSurface = Object.freeze({
         ...options,
-        ...ranges,
+        sigmaRange: Object.freeze([minS, maxS]),
+        omegaRange: Object.freeze([-(maxW + 2), maxW + 2]),
+        sigmaSteps: 70, omegaSteps: 70,
         revision: ++laplaceSurfaceRevision,
         sampled: !ANALYTICAL_LAPLACE_FUNCTIONS.has(options.functionKey),
         signal: Object.freeze(signal.slice())
     });
 }
 
-function updateLaplaceEvaluationPoint() {
+export function updateLaplaceEvaluationPoint() {
     if (!state.laplaceModeEnabled) return;
     const signal = state.laplaceTimeDomainSignal;
     if (!Array.isArray(signal) || signal.length < 2) {
@@ -183,23 +116,14 @@ function updateLaplaceEvaluationPoint() {
         state.laplaceComSweep = [];
         return;
     }
-    const winding = buildLaplaceWinding(signal, {
+    const { real, imag } = buildLaplaceWinding(signal, {
         sigma: requireFiniteNumber(state.laplaceSigma, 'Laplace sigma'),
         omega: requireFiniteNumber(state.laplaceOmega, 'Laplace omega'),
         progress: 1
-    });
-    const real = winding.integral.real;
-    const imag = winding.integral.imag;
-    state.laplaceCurrentValue = {
-        real,
-        imag,
-        magnitude: Math.hypot(real, imag),
-        phase: Math.atan2(imag, real)
-    };
+    }).integral;
+    state.laplaceCurrentValue = { real, imag, magnitude: Math.hypot(real, imag), phase: Math.atan2(imag, real) };
     state.laplaceComSweep = computeCenterOfMassFrequencySweep(signal);
 }
-
-export { updateLaplaceEvaluationPoint };
 
 export function setLaplaceSurfaceViewport(sigmaRange, omegaRange, viewportZoom) {
     state.laplaceSurface = Object.freeze({
@@ -211,236 +135,139 @@ export function setLaplaceSurfaceViewport(sigmaRange, omegaRange, viewportZoom) 
 }
 
 export function scaleLaplaceSurfaceViewport(factor, viewportZoom) {
-    const scale = range => {
-        const center = (range[0] + range[1]) * 0.5;
-        const halfSpan = (range[1] - range[0]) * factor * 0.5;
-        return [center - halfSpan, center + halfSpan];
+    const scale = ([lo, hi]) => {
+        const c = (lo + hi) * 0.5, h = (hi - lo) * factor * 0.5;
+        return [c - h, c + h];
     };
-    setLaplaceSurfaceViewport(
-        scale(state.laplaceSurface.sigmaRange),
-        scale(state.laplaceSurface.omegaRange),
-        viewportZoom
-    );
+    setLaplaceSurfaceViewport(scale(state.laplaceSurface.sigmaRange), scale(state.laplaceSurface.omegaRange), viewportZoom);
 }
 
 export function updateLaplaceTransform() {
     if (!state.laplaceModeEnabled) return;
-    const options = currentOptions();
+    const opts = currentOptions();
     let signal;
-
-    if (ANALYTICAL_LAPLACE_FUNCTIONS.has(options.functionKey)) {
-        const analysis = buildNativeLaplaceAnalysis(options);
+    if (ANALYTICAL_LAPLACE_FUNCTIONS.has(opts.functionKey)) {
+        const analysis = buildNativeLaplaceAnalysis(opts);
         signal = analysis.samples;
-        state.laplacePoles = analysis.poles.map(point => ({ ...point, label: featureLabel(point) }));
-        state.laplaceZeros = analysis.zeros.map(point => ({ ...point, label: featureLabel(point) }));
+        state.laplacePoles = analysis.poles.map(p => ({ ...p, label: featureLabel(p) }));
+        state.laplaceZeros = analysis.zeros.map(z => ({ ...z, label: featureLabel(z) }));
         state.laplaceROC = Number.isFinite(analysis.rocBoundary)
-            ? {
-                rocType: 'right_half',
-                boundary: analysis.rocBoundary,
-                description: `ROC: σ > ${analysis.rocBoundary.toFixed(2)} (right-sided signal)`
-            }
+            ? { rocType: 'right_half', boundary: analysis.rocBoundary, description: `ROC: σ > ${analysis.rocBoundary.toFixed(2)} (right-sided signal)` }
             : emptyROC();
-        setLaplaceSurface(options, signal, analysis);
+        setLaplaceSurface(opts, signal, analysis);
     } else {
-        signal = generateLaplaceSignal(
-            options.functionKey,
-            options.frequency,
-            options.amplitude,
-            options.timeWindow,
-            options.sampleCount
-        );
+        signal = generateLaplaceSignal(opts.functionKey, opts.frequency, opts.amplitude, opts.timeWindow, opts.sampleCount);
         state.laplacePoles = [];
         state.laplaceZeros = [];
         state.laplaceROC = emptyROC();
-        setLaplaceSurface(options, signal);
+        setLaplaceSurface(opts, signal);
     }
-
     state.laplaceTimeDomainSignal = signal;
     state.laplaceSpectrum = computeLaplaceSpectrum(signal);
-    state.laplaceComSweep = computeCenterOfMassFrequencySweep(signal);
     updateLaplaceEvaluationPoint();
 }
 
 export function computeCenterOfMassFrequencySweep(signal, options = {}) {
     if (!Array.isArray(signal) || signal.length < 2) return [];
-
-    const sigma = requireFiniteNumber(
-        options.sigma === undefined ? state.laplaceSigma : options.sigma,
-        'Laplace sigma'
-    );
-    const maxFreq = requireFiniteNumber(
-        options.maxFreq === undefined ? Math.max(10, (state.laplaceFrequency || 2) * 2.5) : options.maxFreq,
-        'COM max frequency'
-    );
-    const minFreq = requireFiniteNumber(options.minFreq === undefined ? 0 : options.minFreq, 'COM min frequency');
-    const steps = requireInteger(options.steps === undefined ? 300 : options.steps, 'COM sweep steps');
-
+    const sigma = requireFiniteNumber(options.sigma ?? state.laplaceSigma, 'Laplace sigma');
+    const maxFreq = requireFiniteNumber(options.maxFreq ?? Math.max(10, (state.laplaceFrequency || 2) * 2.5), 'COM max frequency');
+    const minFreq = requireFiniteNumber(options.minFreq ?? 0, 'COM min frequency');
+    const steps = requireInteger(options.steps ?? 300, 'COM sweep steps');
     const n = signal.length;
-    const t0 = signal[0].t;
-    const t1 = signal[n - 1].t;
-    const totalT = Math.max(1e-6, t1 - t0);
-
-    const weightedValues = new Float64Array(n);
-    const times = new Float64Array(n);
+    const times = Float64Array.from(signal, s => s.t);
+    const totalT = Math.max(1e-6, times[n - 1] - times[0]);
+    const wdt = new Float64Array(n);
     for (let i = 0; i < n; i++) {
-        times[i] = signal[i].t;
-        const damping = sigma !== 0 ? Math.exp(Math.max(-700, Math.min(700, -sigma * times[i]))) : 1;
-        weightedValues[i] = signal[i].value * damping;
+        const dt = i === 0 ? times[1] - times[0] : i === n - 1 ? times[n - 1] - times[n - 2] : (times[i + 1] - times[i - 1]) * 0.5;
+        const damp = sigma ? Math.exp(Math.max(-700, Math.min(700, -sigma * times[i]))) : 1;
+        wdt[i] = signal[i].value * damp * dt;
     }
-
-    const sweep = [];
+    const sweep = new Array(steps + 1);
     for (let s = 0; s <= steps; s++) {
         const freq = minFreq + (s / steps) * (maxFreq - minFreq);
-        const omega = 2 * Math.PI * freq;
-
-        let sumRe = 0;
-        let sumIm = 0;
+        const omega = 2 * PI * freq;
+        let re = 0, im = 0;
         for (let i = 0; i < n; i++) {
-            const dt = (i === 0
-                ? (times[1] - times[0])
-                : i === n - 1
-                    ? (times[n - 1] - times[n - 2])
-                    : (times[i + 1] - times[i - 1]) * 0.5);
-            const angle = -omega * times[i];
-            const cos = Math.cos(angle);
-            const sin = Math.sin(angle);
-            sumRe += weightedValues[i] * cos * dt;
-            sumIm += weightedValues[i] * sin * dt;
+            const a = -omega * times[i];
+            re += wdt[i] * Math.cos(a);
+            im += wdt[i] * Math.sin(a);
         }
-
-        const real = sumRe / totalT;
-        const imag = sumIm / totalT;
-        const magnitude = Math.hypot(real, imag);
-
-        sweep.push({
-            freq,
-            omega,
-            real,
-            imag,
-            magnitude
-        });
+        const real = re / totalT, imag = im / totalT;
+        sweep[s] = { freq, omega, real, imag, magnitude: Math.hypot(real, imag) };
     }
     return sweep;
 }
 
-const PI = Math.PI;
-
-function sampledLaplaceValue(signal, sigma, omega) {
-    let real = 0;
-    let imag = 0;
-    for (let index = 0; index < signal.length - 1; index += 1) {
-        const left = signal[index];
-        const right = signal[index + 1];
-        const dt = right.t - left.t;
-        if (!(dt > 0)) continue;
-
-        const leftScale = Math.exp(Math.max(-700, Math.min(700, -sigma * left.t)));
-        const rightScale = Math.exp(Math.max(-700, Math.min(700, -sigma * right.t)));
-        const leftAngle = -omega * left.t;
-        const rightAngle = -omega * right.t;
-        const leftReal = left.value * leftScale * Math.cos(leftAngle);
-        const rightReal = right.value * rightScale * Math.cos(rightAngle);
-        const leftImag = left.value * leftScale * Math.sin(leftAngle);
-        const rightImag = right.value * rightScale * Math.sin(rightAngle);
-        real += (leftReal + rightReal) * dt * 0.5;
-        imag += (leftImag + rightImag) * dt * 0.5;
-    }
-    return { real, imag };
-}
-
 function buildSampledLaplaceSurface(surface, { mode, clipHeight }) {
-    if (!surface?.sampled || !Array.isArray(surface.signal)) {
-        throw new Error('Sampled Laplace surface data is required.');
-    }
-    if (!['magnitude', 'phase', 'combined'].includes(mode)) {
-        throw new Error(`Unsupported Laplace surface mode: ${mode}.`);
-    }
+    if (!surface?.sampled || !Array.isArray(surface.signal)) throw new Error('Sampled Laplace surface data is required.');
+    if (!['magnitude', 'phase', 'combined'].includes(mode)) throw new Error(`Unsupported Laplace surface mode: ${mode}.`);
     const clip = requireFiniteNumber(clipHeight, 'Laplace clip height');
     if (clip <= 0) throw new Error('Laplace clip height must be positive.');
-    const sigmaSteps = requireInteger(surface.sigmaSteps, 'Laplace sigma steps');
-    const omegaSteps = requireInteger(surface.omegaSteps, 'Laplace omega steps');
-    const [minSigma, maxSigma] = surface.sigmaRange;
-    const [minOmega, maxOmega] = surface.omegaRange;
-    const columns = sigmaSteps + 1;
-    const rows = omegaSteps + 1;
-    const vertexCount = columns * rows;
-    const positions = new Float32Array(vertexCount * 3);
-    const normals = new Float32Array(vertexCount * 3);
-    const magnitudeValues = new Float32Array(vertexCount);
-    const phaseValues = new Float32Array(vertexCount);
-    const indices = new Uint32Array(sigmaSteps * omegaSteps * 6);
-    const sigmaStep = (maxSigma - minSigma) / sigmaSteps;
-    const omegaStep = (maxOmega - minOmega) / omegaSteps;
+    const sSteps = requireInteger(surface.sigmaSteps, 'Laplace sigma steps');
+    const wSteps = requireInteger(surface.omegaSteps, 'Laplace omega steps');
+    const [minS, maxS] = surface.sigmaRange, [minW, maxW] = surface.omegaRange;
+    const cols = sSteps + 1, rows = wSteps + 1, vCount = cols * rows;
+    const positions = new Float32Array(vCount * 3), normals = new Float32Array(vCount * 3);
+    const magnitudeValues = new Float32Array(vCount), phaseValues = new Float32Array(vCount);
+    const indices = new Uint32Array(sSteps * wSteps * 6);
+    const sig = surface.signal;
+    const logClip = Math.log1p(clip);
 
-    for (let row = 0; row < rows; row += 1) {
-        const omega = minOmega + row * omegaStep;
-        for (let column = 0; column < columns; column += 1) {
-            const sigma = minSigma + column * sigmaStep;
-            const index = row * columns + column;
-            const offset = index * 3;
-            const value = sampledLaplaceValue(surface.signal, sigma, omega);
-            const magnitude = Math.min(clip, Math.max(0, Math.hypot(value.real, value.imag)));
-            const phase = Math.atan2(value.imag, value.real);
-            magnitudeValues[index] = magnitude;
-            phaseValues[index] = phase;
-            positions[offset] = ((sigma - (minSigma + maxSigma) * 0.5) / (maxSigma - minSigma)) * LAPLACE_SURFACE_FRAME.width;
-            positions[offset + 1] = mode === 'phase'
-                ? Math.max(-1, Math.min(1, phase / PI)) * (LAPLACE_SURFACE_FRAME.height * 0.5)
-                : Math.log1p(magnitude) / Math.log1p(clip) * LAPLACE_SURFACE_FRAME.height;
-            positions[offset + 2] = ((omega - (minOmega + maxOmega) * 0.5) / (maxOmega - minOmega)) * LAPLACE_SURFACE_FRAME.depth;
+    for (let r = 0; r < rows; r++) {
+        const omega = minW + (r / wSteps) * (maxW - minW);
+        const zPos = ((omega - (minW + maxW) * 0.5) / (maxW - minW)) * LAPLACE_SURFACE_FRAME.depth;
+        for (let c = 0; c < cols; c++) {
+            const sigma = minS + (c / sSteps) * (maxS - minS);
+            let re = 0, im = 0;
+            for (let i = 0; i < sig.length - 1; i++) {
+                const a = sig[i], b = sig[i + 1], dt = b.t - a.t;
+                if (!(dt > 0)) continue;
+                const sa = a.value * Math.exp(Math.max(-700, Math.min(700, -sigma * a.t)));
+                const sb = b.value * Math.exp(Math.max(-700, Math.min(700, -sigma * b.t)));
+                re += (sa * Math.cos(-omega * a.t) + sb * Math.cos(-omega * b.t)) * dt * 0.5;
+                im += (sa * Math.sin(-omega * a.t) + sb * Math.sin(-omega * b.t)) * dt * 0.5;
+            }
+            const idx = r * cols + c, off = idx * 3;
+            const mag = Math.min(clip, Math.max(0, Math.hypot(re, im)));
+            const ph = Math.atan2(im, re);
+            magnitudeValues[idx] = mag;
+            phaseValues[idx] = ph;
+            positions[off] = ((sigma - (minS + maxS) * 0.5) / (maxS - minS)) * LAPLACE_SURFACE_FRAME.width;
+            positions[off + 1] = mode === 'phase'
+                ? Math.max(-1, Math.min(1, ph / PI)) * (LAPLACE_SURFACE_FRAME.height * 0.5)
+                : (Math.log1p(mag) / logClip) * LAPLACE_SURFACE_FRAME.height;
+            positions[off + 2] = zPos;
         }
     }
-
-    for (let row = 0; row < rows; row += 1) {
-        const down = row ? row - 1 : row;
-        const up = row < omegaSteps ? row + 1 : row;
-        for (let column = 0; column < columns; column += 1) {
-            const left = column ? column - 1 : column;
-            const right = column < sigmaSteps ? column + 1 : column;
-            const index = row * columns + column;
-            const dx = positions[(row * columns + right) * 3 + 1] - positions[(row * columns + left) * 3 + 1];
-            const dz = positions[(up * columns + column) * 3 + 1] - positions[(down * columns + column) * 3 + 1];
-            const sx = positions[(row * columns + right) * 3] - positions[(row * columns + left) * 3];
-            const sz = positions[(up * columns + column) * 3 + 2] - positions[(down * columns + column) * 3 + 2];
-            const nx = sx ? -dx / sx : 0;
-            const nz = sz ? -dz / sz : 0;
-            const inverse = 1 / Math.sqrt(nx * nx + nz * nz + 1);
-            normals[index * 3] = nx * inverse;
-            normals[index * 3 + 1] = inverse;
-            normals[index * 3 + 2] = nz * inverse;
+    for (let r = 0; r < rows; r++) {
+        const d = r ? r - 1 : r, u = r < wSteps ? r + 1 : r;
+        for (let c = 0; c < cols; c++) {
+            const l = c ? c - 1 : c, ri = c < sSteps ? c + 1 : c;
+            const idx = r * cols + c;
+            const sx = positions[(r * cols + ri) * 3] - positions[(r * cols + l) * 3];
+            const sz = positions[(u * cols + c) * 3 + 2] - positions[(d * cols + c) * 3 + 2];
+            const nx = sx ? -(positions[(r * cols + ri) * 3 + 1] - positions[(r * cols + l) * 3 + 1]) / sx : 0;
+            const nz = sz ? -(positions[(u * cols + c) * 3 + 1] - positions[(d * cols + c) * 3 + 1]) / sz : 0;
+            const inv = 1 / Math.sqrt(nx * nx + nz * nz + 1);
+            normals[idx * 3] = nx * inv; normals[idx * 3 + 1] = inv; normals[idx * 3 + 2] = nz * inv;
         }
     }
-
-    let cursor = 0;
-    for (let row = 0; row < omegaSteps; row += 1) {
-        for (let column = 0; column < sigmaSteps; column += 1) {
-            const a = row * columns + column;
-            const b = a + 1;
-            const c = a + columns;
-            const d = c + 1;
-            indices[cursor++] = a;
-            indices[cursor++] = c;
-            indices[cursor++] = b;
-            indices[cursor++] = b;
-            indices[cursor++] = c;
-            indices[cursor++] = d;
+    let cur = 0;
+    for (let r = 0; r < wSteps; r++) {
+        for (let c = 0; c < sSteps; c++) {
+            const a = r * cols + c, b = a + 1, k = a + cols, d = k + 1;
+            indices[cur++] = a; indices[cur++] = k; indices[cur++] = b;
+            indices[cur++] = b; indices[cur++] = k; indices[cur++] = d;
         }
     }
-
-    return { positions, normals, magnitudeValues, phaseValues, indices, minSigma, maxSigma, minOmega, maxOmega };
+    return { positions, normals, magnitudeValues, phaseValues, indices, minSigma: minS, maxSigma: maxS, minOmega: minW, maxOmega: maxW };
 }
 
-function buildLaplaceColors(paletteName, mode, clipHeight, geometry) {
-    const colors = new Float32Array(geometry.positions.length);
-    const palette = paletteLutFor(paletteName ?? state.surfacePalette);
-    const logClip = Math.log1p(clipHeight);
-    for (let index = 0, offset = 0; index < geometry.magnitudeValues.length; index += 1, offset += 3) {
-        const ratio = mode === 'magnitude'
-            ? Math.log1p(geometry.magnitudeValues[index]) / logClip
-            : (geometry.phaseValues[index] + PI) / (2 * PI);
-        paletteColor(palette, ratio, colors, offset);
-    }
-    return colors;
+export function laplaceSurfaceGeometryKey(surface, options = {}) {
+    return [
+        surface?.revision, ...(surface?.sigmaRange ?? []), ...(surface?.omegaRange ?? []),
+        options.mode ?? state.laplaceVizMode, options.clipHeight ?? state.laplaceClipHeight, options.palette ?? state.surfacePalette
+    ].join('|');
 }
 
 export function buildLaplaceSurfaceGeometry(surface, options = {}) {
@@ -448,145 +275,82 @@ export function buildLaplaceSurfaceGeometry(surface, options = {}) {
     const key = laplaceSurfaceGeometryKey(surface, options);
     if (surfaceGeometryCache?.key === key) return surfaceGeometryCache.geometry;
     const mode = options.mode ?? state.laplaceVizMode;
-    const clipHeight = requireFiniteNumber(
-        options.clipHeight ?? state.laplaceClipHeight,
-        'Laplace clip height'
-    );
+    const clipHeight = requireFiniteNumber(options.clipHeight ?? state.laplaceClipHeight, 'Laplace clip height');
     if (clipHeight <= 0) throw new Error('Laplace clip height must be positive.');
-    const geometry = surface.sampled
+    const geom = surface.sampled
         ? buildSampledLaplaceSurface(surface, { mode, clipHeight })
         : buildNativeLaplaceSurface(surface, { mode, clipHeight });
-    const result = {
-        ...geometry,
-        colors: buildLaplaceColors(options.palette ?? state.surfacePalette, mode, clipHeight, geometry),
-        contourValues: mode === 'phase' ? geometry.phaseValues : geometry.magnitudeValues
-    };
+    const colors = new Float32Array(geom.positions.length);
+    const lut = paletteLutFor(options.palette ?? state.surfacePalette);
+    const logClip = Math.log1p(clipHeight);
+    for (let i = 0, o = 0; i < geom.magnitudeValues.length; i++, o += 3) {
+        paletteColor(lut, mode === 'magnitude' ? Math.log1p(geom.magnitudeValues[i]) / logClip : (geom.phaseValues[i] + PI) / (2 * PI), colors, o);
+    }
+    const result = { ...geom, colors, contourValues: mode === 'phase' ? geom.phaseValues : geom.magnitudeValues };
     surfaceGeometryCache = { key, geometry: result };
     return result;
 }
 
-export function laplaceSurfaceGeometryKey(surface, options = {}) {
-    return [
-        surface?.revision,
-        ...(surface?.sigmaRange ?? []),
-        ...(surface?.omegaRange ?? []),
-        options.mode ?? state.laplaceVizMode,
-        options.clipHeight ?? state.laplaceClipHeight,
-        options.palette ?? state.surfacePalette
-    ].join('|');
-}
-
 export function laplaceSurfaceFrame(surface, mode = state.laplaceVizMode) {
-    const yMin = mode === 'phase' ? -LAPLACE_SURFACE_FRAME.height * 0.5 : 0;
-    const yMax = mode === 'phase' ? LAPLACE_SURFACE_FRAME.height * 0.5 : LAPLACE_SURFACE_FRAME.height;
-    const heightLabel = mode === 'magnitude'
-        ? '|F(s)|'
-        : mode === 'phase'
-            ? '∠F(s)'
-            : '|F(s)| + ∠F(s)';
+    const isPhase = mode === 'phase';
     return {
         ...LAPLACE_SURFACE_FRAME,
-        yMin,
-        yMax,
-        axisLabels: { x: 'σ', z: 'jω', y: heightLabel },
-        coordinateBounds: {
-            xRange: [...surface.sigmaRange],
-            zRange: [...surface.omegaRange]
-        }
+        yMin: isPhase ? -LAPLACE_SURFACE_FRAME.height * 0.5 : 0,
+        yMax: isPhase ? LAPLACE_SURFACE_FRAME.height * 0.5 : LAPLACE_SURFACE_FRAME.height,
+        axisLabels: { x: 'σ', z: 'jω', y: mode === 'magnitude' ? '|F(s)|' : isPhase ? '∠F(s)' : '|F(s)| + ∠F(s)' },
+        coordinateBounds: { xRange: [...surface.sigmaRange], zRange: [...surface.omegaRange] }
     };
 }
 
-function laplaceCoordinate(value, min, max, span) {
+function laplaceCoord(v, min, max, span) {
     const range = max - min;
-    if (![value, min, max, span].every(Number.isFinite) || range <= 0) {
-        throw new Error('Laplace surface coordinates require finite increasing bounds.');
-    }
-    return ((value - (min + max) * 0.5) / range) * span;
+    if (![v, min, max, span].every(Number.isFinite) || range <= 0) throw new Error('Laplace surface coordinates require finite increasing bounds.');
+    return ((v - (min + max) * 0.5) / range) * span;
 }
 
-function laplaceFeatureList(value, label) {
-    if (!Array.isArray(value)) throw new Error(`${label} must be an array.`);
-    value.forEach((point, index) => {
-        if (!Number.isFinite(point?.sigma) || !Number.isFinite(point?.omega)) {
-            throw new Error(`${label} ${index} requires finite sigma and omega coordinates.`);
-        }
-    });
-    return value;
+function checkFeatures(list, label) {
+    if (!Array.isArray(list)) throw new Error(`${label} must be an array.`);
+    list.forEach((p, i) => { if (!Number.isFinite(p?.sigma) || !Number.isFinite(p?.omega)) throw new Error(`${label} ${i} requires finite sigma and omega coordinates.`); });
+    return list;
 }
 
 export function laplaceSurfaceOverlayKey(surface, options = {}) {
-    const poles = laplaceFeatureList(state.laplacePoles, 'Laplace poles');
-    const zeros = laplaceFeatureList(state.laplaceZeros, 'Laplace zeros');
+    const poles = checkFeatures(state.laplacePoles, 'Laplace poles');
+    const zeros = checkFeatures(state.laplaceZeros, 'Laplace zeros');
     return [
-        surface?.revision,
-        options.showPolesZeros ? 1 : 0,
-        options.showFourierLine ? 1 : 0,
-        options.showROC ? 1 : 0,
-        state.laplaceROC?.boundary,
-        ...poles.flatMap(point => ['p', point.sigma, point.omega]),
-        ...zeros.flatMap(point => ['z', point.sigma, point.omega])
+        surface?.revision, options.showPolesZeros ? 1 : 0, options.showFourierLine ? 1 : 0,
+        options.showROC ? 1 : 0, state.laplaceROC?.boundary,
+        ...poles.flatMap(p => ['p', p.sigma, p.omega]), ...zeros.flatMap(z => ['z', z.sigma, z.omega])
     ].join('|');
 }
 
 export function buildLaplaceSurfaceOverlays(surface, options = {}) {
-    const poles = laplaceFeatureList(state.laplacePoles, 'Laplace poles');
-    const zeros = laplaceFeatureList(state.laplaceZeros, 'Laplace zeros');
-    const [minSigma, maxSigma] = surface.sigmaRange;
-    const [minOmega, maxOmega] = surface.omegaRange;
-    const toScene = (sigma, omega, y = 0.08) => [
-        laplaceCoordinate(sigma, minSigma, maxSigma, LAPLACE_SURFACE_FRAME.width),
-        y,
-        laplaceCoordinate(omega, minOmega, maxOmega, LAPLACE_SURFACE_FRAME.depth)
+    const poles = checkFeatures(state.laplacePoles, 'Laplace poles');
+    const zeros = checkFeatures(state.laplaceZeros, 'Laplace zeros');
+    const [minS, maxS] = surface.sigmaRange, [minW, maxW] = surface.omegaRange;
+    const toScene = (s, w, y = 0.08) => [
+        laplaceCoord(s, minS, maxS, LAPLACE_SURFACE_FRAME.width), y,
+        laplaceCoord(w, minW, maxW, LAPLACE_SURFACE_FRAME.depth)
     ];
     const overlays = [];
-
-    if (options.showFourierLine && minSigma <= 0 && maxSigma >= 0) {
-        overlays.push({
-            type: 'line',
-            points: [toScene(0, minOmega, 0.11), toScene(0, maxOmega, 0.11)],
-            color: 0xfde68a,
-            dashed: true,
-            opacity: 0.8
-        });
+    if (options.showFourierLine && minS <= 0 && maxS >= 0) {
+        overlays.push({ type: 'line', points: [toScene(0, minW, 0.11), toScene(0, maxW, 0.11)], color: 0xfde68a, dashed: true, opacity: 0.8 });
     }
-
-    if (options.showROC && state.laplaceROC?.boundary !== null) {
-        const boundary = state.laplaceROC.boundary;
-        if (boundary >= minSigma && boundary <= maxSigma) {
-            overlays.push({
-                type: 'line',
-                points: [toScene(boundary, minOmega, 0.11), toScene(boundary, maxOmega, 0.11)],
-                color: 0x4ade80,
-                dashed: true,
-                opacity: 0.8
-            });
-            overlays.push({
+    const boundary = state.laplaceROC?.boundary;
+    if (options.showROC && boundary !== null && boundary !== undefined && boundary >= minS && boundary <= maxS) {
+        overlays.push(
+            { type: 'line', points: [toScene(boundary, minW, 0.11), toScene(boundary, maxW, 0.11)], color: 0x4ade80, dashed: true, opacity: 0.8 },
+            {
                 type: 'plane',
-                width: Math.abs(
-                    laplaceCoordinate(maxSigma, minSigma, maxSigma, LAPLACE_SURFACE_FRAME.width) -
-                    laplaceCoordinate(boundary, minSigma, maxSigma, LAPLACE_SURFACE_FRAME.width)
-                ),
-                depth: LAPLACE_SURFACE_FRAME.depth,
-                color: 0x4ade80,
-                opacity: 0.08,
-                position: toScene((maxSigma + boundary) / 2, (minOmega + maxOmega) / 2, 0.01)
-            });
-        }
+                width: Math.abs(laplaceCoord(maxS, minS, maxS, LAPLACE_SURFACE_FRAME.width) - laplaceCoord(boundary, minS, maxS, LAPLACE_SURFACE_FRAME.width)),
+                depth: LAPLACE_SURFACE_FRAME.depth, color: 0x4ade80, opacity: 0.08,
+                position: toScene((maxS + boundary) / 2, (minW + maxW) / 2, 0.01)
+            }
+        );
     }
-
     if (!options.showPolesZeros) return overlays;
-    const markerHeight = laplaceSurfaceFrame(surface, options.mode).yMax + 0.16;
-    poles.forEach(point => overlays.push({
-        type: 'marker',
-        shape: 'pole',
-        color: 0xfb923c,
-        position: toScene(point.sigma, point.omega, markerHeight)
-    }));
-    zeros.forEach(point => overlays.push({
-        type: 'marker',
-        shape: 'zero',
-        color: 0x67e8f9,
-        position: toScene(point.sigma, point.omega, markerHeight)
-    }));
+    const h = laplaceSurfaceFrame(surface, options.mode).yMax + 0.16;
+    poles.forEach(p => overlays.push({ type: 'marker', shape: 'pole', color: 0xfb923c, position: toScene(p.sigma, p.omega, h) }));
+    zeros.forEach(z => overlays.push({ type: 'marker', shape: 'zero', color: 0x67e8f9, position: toScene(z.sigma, z.omega, h) }));
     return overlays;
 }

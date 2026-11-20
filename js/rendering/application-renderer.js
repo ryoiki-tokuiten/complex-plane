@@ -7,50 +7,26 @@ import { drawZPlaneContent, drawWPlaneContent } from './renderer.js';
 import { synchronizePlanarDomainVisibility } from './domain-coloring.js';
 import { drawLaplaceSpectrum, drawLaplaceComGraph } from './draw-laplace-panels.js';
 import { drawFourier3DPipeline, disposeFourier3DPipeline } from './fourier-3d-pipeline.js';
+import { applySurfaceCoordinateZoom, disposeScalarSurface, drawRealPlot, drawScalarSurface } from './real-plots-renderer.js';
 import {
-    applySurfaceCoordinateZoom,
-    disposeScalarSurface,
-    drawRealPlot,
-    drawScalarSurface
-} from './real-plots-renderer.js';
-import {
-    buildLaplaceSurfaceGeometry,
-    buildLaplaceSurfaceOverlays,
-    laplaceSurfaceFrame,
-    laplaceSurfaceGeometryKey,
-    laplaceSurfaceOverlayKey,
-    scaleLaplaceSurfaceViewport
+    buildLaplaceSurfaceGeometry, buildLaplaceSurfaceOverlays, laplaceSurfaceFrame,
+    laplaceSurfaceGeometryKey, laplaceSurfaceOverlayKey, scaleLaplaceSurfaceViewport
 } from '../analysis/laplace-transform.js';
-import {
-    disposeTransformationGraphRenderer,
-    drawTransformationGraph,
-    isGraphViewSupported
-} from './transformation-graph.js';
+import { disposeTransformationGraphRenderer, drawTransformationGraph, isGraphViewSupported } from './transformation-graph.js';
 import { draw2DContourPlot } from './contour-2d.js';
 import { setupVisualParameters } from '../utils/dom-utils.js';
 import { requestUiRedraw } from './redraw-scheduler.js';
 
 const { controls } = context;
 let surfaceRedrawFrame = null;
-const optionalRendererVisibility = new Map();
-
-function zoomLaplaceSurfaceCoordinates(event) {
-    const surface = state.laplaceSurface;
-    if (!surface) return;
-    applySurfaceCoordinateZoom(event, surface.viewportZoom ?? 1, (nextZoom, oldZoom) => {
-        scaleLaplaceSurfaceViewport(oldZoom / nextZoom, nextZoom);
-        requestUiRedraw();
-    });
-}
+const optionalVisibility = new Map();
 
 function drawLaplaceSurface() {
     const surface = state.laplaceSurface;
     if (!surface) return;
     const mode = state.laplaceVizMode || 'magnitude';
     const options = {
-        mode,
-        clipHeight: state.laplaceClipHeight,
-        palette: state.surfacePalette,
+        mode, clipHeight: state.laplaceClipHeight, palette: state.surfacePalette,
         showPolesZeros: state.laplaceShowPolesZeros === true,
         showFourierLine: state.laplaceShowFourierLine === true,
         showROC: state.laplaceShowROC === true
@@ -62,67 +38,39 @@ function drawLaplaceSurface() {
         frame: laplaceSurfaceFrame(surface, mode),
         overlaysKey: laplaceSurfaceOverlayKey(surface, options),
         overlays: buildLaplaceSurfaceOverlays(surface, options),
-        contours: {
-            enabled: state.contoursEnabled,
-            interval: state.contourInterval,
-            thickness: state.contourThickness
-        }
-    }, { coordinateWheelZoom: zoomLaplaceSurfaceCoordinates });
-}
-
-function runSurfaceRedraw() {
-    surfaceRedrawFrame = null;
-    if (state.show2DContourPlot && state.laplaceModeEnabled) {
-        draw2DContourPlot(controls.contour2DCanvas);
-    }
-    if (state.realPlotsEnabled) {
-        drawRealPlot();
-        if (state.show2DContourPlot) draw2DContourPlot(controls.contour2DCanvas);
-    }
-}
-
-function requestSurfaceRedraw() {
-    if (!state.realPlotsEnabled && !(state.laplaceModeEnabled && state.show2DContourPlot)) return;
-    if (!surfaceRedrawFrame) surfaceRedrawFrame = requestAnimationFrame(runSurfaceRedraw);
+        contours: { enabled: state.contoursEnabled, interval: state.contourInterval, thickness: state.contourThickness }
+    }, {
+        coordinateWheelZoom: event => applySurfaceCoordinateZoom(event, surface.viewportZoom ?? 1, (nextZoom, oldZoom) => {
+            scaleLaplaceSurfaceViewport(oldZoom / nextZoom, nextZoom);
+            requestUiRedraw();
+        })
+    });
 }
 
 function syncOptionalRenderer(key, visible, onHide) {
-    if (optionalRendererVisibility.get(key) === visible) return;
-    optionalRendererVisibility.set(key, visible);
+    if (optionalVisibility.get(key) === visible) return;
+    optionalVisibility.set(key, visible);
     if (!visible) onHide?.();
-
-    const refreshPlanes = () => {
-        setupVisualParameters(false, false);
-        requestUiRedraw();
-    };
-    requestAnimationFrame(refreshPlanes);
+    requestAnimationFrame(() => { setupVisualParameters(false, false); requestUiRedraw(); });
 }
 
 export function renderApplicationFrame(timestamp) {
     synchronizePlanarDomainVisibility();
-    const graphActive = state.graphViewEnabled
-        && !state.laplaceModeEnabled;
+    const graphActive = state.graphViewEnabled && !state.laplaceModeEnabled;
     const zIsPlanar = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled);
-    const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now();
-    const isActivelyManipulating = Boolean(
-        runtime.interaction.panZ.isPanning ||
-        runtime.interaction.panW.isPanning ||
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    const manipulating = Boolean(
+        runtime.interaction.panZ.isPanning || runtime.interaction.panW.isPanning ||
         (runtime.interaction.wheelUntil > 0 && now < runtime.interaction.wheelUntil)
     );
+
     if (state.showZerosPoles && !state.navigationModeEnabled && zIsPlanar) {
-        if (!isActivelyManipulating) findZerosAndPoles();
-    } else {
-        state.zeros = [];
-        state.poles = [];
-    }
+        if (!manipulating) findZerosAndPoles();
+    } else { state.zeros = []; state.poles = []; }
+
     if (state.showCriticalPoints && !state.navigationModeEnabled && zIsPlanar) {
-        if (!isActivelyManipulating) findCriticalPoints();
-    } else {
-        state.criticalPoints = [];
-        state.criticalValues = [];
-    }
+        if (!manipulating) findCriticalPoints();
+    } else { state.criticalPoints = []; state.criticalValues = []; }
 
     updateTaylorSeriesCenterAndRadius();
     performCauchyAnalysis();
@@ -130,23 +78,14 @@ export function renderApplicationFrame(timestamp) {
     if (!state.realPlotsEnabled) {
         drawZPlaneContent(timestamp);
         drawWPlaneContent();
-        if (state.show2DContourPlot && state.riemannSurfaceEnabled) {
-            draw2DContourPlot(controls.contour2DCanvas);
-        }
+        if (state.show2DContourPlot && state.riemannSurfaceEnabled) draw2DContourPlot(controls.contour2DCanvas);
     }
 
-    syncOptionalRenderer(
-        'laplace-3d',
-        state.laplaceModeEnabled && !state.laplaceHide3DSurface,
-        () => disposeScalarSurface(controls.laplace3DContainer)
-    );
+    syncOptionalRenderer('laplace-3d', state.laplaceModeEnabled && !state.laplaceHide3DSurface, () => disposeScalarSurface(controls.laplace3DContainer));
     syncOptionalRenderer('laplace-spectrum', state.laplaceModeEnabled && state.laplaceShowSpectrum);
     syncOptionalRenderer('laplace-com', state.laplaceModeEnabled && state.laplaceShowComGraph);
-    syncOptionalRenderer(
-        'fourier-3d',
-        state.laplaceModeEnabled && state.laplaceShowFourier3D,
-        disposeFourier3DPipeline
-    );
+    syncOptionalRenderer('fourier-3d', state.laplaceModeEnabled && state.laplaceShowFourier3D, disposeFourier3DPipeline);
+
     if (state.laplaceModeEnabled) {
         if (!state.laplaceHide3DSurface) drawLaplaceSurface();
         if (state.laplaceShowSpectrum && controls.laplaceSpectrumCanvas) {
@@ -157,18 +96,21 @@ export function renderApplicationFrame(timestamp) {
             const ctx = controls.laplaceComCanvas.getContext('2d');
             if (ctx) drawLaplaceComGraph(ctx, state.laplaceComSweep, laplaceComPlaneParams);
         }
-        if (state.laplaceShowFourier3D) {
-            drawFourier3DPipeline();
-        }
+        if (state.laplaceShowFourier3D) drawFourier3DPipeline();
     }
 
     syncOptionalRenderer('real-plots', state.realPlotsEnabled);
-    requestSurfaceRedraw();
+    if ((state.realPlotsEnabled || (state.laplaceModeEnabled && state.show2DContourPlot)) && !surfaceRedrawFrame) {
+        surfaceRedrawFrame = requestAnimationFrame(() => {
+            surfaceRedrawFrame = null;
+            if (state.show2DContourPlot && state.laplaceModeEnabled) draw2DContourPlot(controls.contour2DCanvas);
+            if (state.realPlotsEnabled) {
+                drawRealPlot();
+                if (state.show2DContourPlot) draw2DContourPlot(controls.contour2DCanvas);
+            }
+        });
+    }
 
-    syncOptionalRenderer(
-        'graph',
-        graphActive && !state.realPlotsEnabled && isGraphViewSupported(),
-        disposeTransformationGraphRenderer
-    );
+    syncOptionalRenderer('graph', graphActive && !state.realPlotsEnabled && isGraphViewSupported(), disposeTransformationGraphRenderer);
     if (graphActive && !state.realPlotsEnabled) drawTransformationGraph();
 }

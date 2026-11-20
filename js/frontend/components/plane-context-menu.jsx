@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { state } from '../../store/state.js';
 import { requestUiRedraw } from '../../rendering/redraw-scheduler.js';
 import { getWPlaneMenuItems, getZPlaneMenuItems } from '../context-menu-model.js';
-import { setPlaneContextMenuHandlers } from '../plane-context-menu-state.js';
+import { setPlaneContextMenuHandlers } from '../ui-state.js';
 import { Overlays } from '../shell/overlays.jsx';
 
 const VIEWPORT_MARGIN = 8;

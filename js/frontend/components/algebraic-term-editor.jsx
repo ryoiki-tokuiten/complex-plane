@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import { mutateState } from '../../store/state.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 import { requestDomainRedraw } from '../../rendering/redraw-scheduler.js';
 
 const FUNCTION_OPTIONS = [
@@ -17,13 +17,17 @@ const SYMBOLS = new Map([
     ['loggamma', 'log Γ'], ['bessel', 'Jν']
 ]);
 
-import {
-    createAlgebraicFactor
-} from '../../math/algebraic-term-utils.js';
+export const createAlgebraicFactor = (func = 'cos') => ({
+    func, chainedFunc: 'none', power: 1, reciprocal: false, log: false, exp: false
+});
 
 function mutate(mutator, path) {
     mutateState('algebraicChainingTerms', mutator, path);
     requestDomainRedraw();
+}
+
+export function appendAlgebraicTerm() {
+    mutate(terms => terms.push({ coeff: { re: 1, im: 0 }, factors: [createAlgebraicFactor()] }), 'algebraicChainingTerms');
 }
 
 const nearZero = value => Math.abs(value) < 1e-9;

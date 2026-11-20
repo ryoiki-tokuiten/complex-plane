@@ -1,5 +1,3 @@
-export const DEFAULT_DOMAIN_PALETTE = 'arctic-fox';
-
 const RAW_DOMAIN_PALETTES = [
     {
         id: 'arctic-fox',
@@ -239,7 +237,7 @@ export const domainPalettes = Object.freeze(DOMAIN_PALETTES.map(palette => Objec
     key: palette.key
 })));
 
-export const DOMAIN_PALETTE_IDS = Object.freeze(Object.fromEntries(
+const DOMAIN_PALETTE_IDS = Object.freeze(Object.fromEntries(
     DOMAIN_PALETTES.map(palette => [palette.id, palette.shaderId])
 ));
 

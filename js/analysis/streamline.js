@@ -6,8 +6,7 @@ import {
     COLOR_STREAMLINE
 } from '../constants/colors.js';
 import { traceNativeStreamlines } from '../native/complex-engine.js';
-import { requireVisibleViewport } from '../utils/viewport.js';
-import { requireFiniteNumber, requireInteger } from '../utils/numeric-contracts.js';
+import { requireFiniteNumber, requireInteger, requireVisibleViewport } from '../utils/numeric-contracts.js';
 
 export function traceStreamlines(seeds, map, planeParams, renderState, options = null) {
     requireVisibleViewport(planeParams, 'Streamline viewport');

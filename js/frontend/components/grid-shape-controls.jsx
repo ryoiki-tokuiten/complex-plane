@@ -2,7 +2,7 @@
 import { GRID_SHAPE_PARAMETERS, formatGridValue } from '../../constants/grid-shapes.js';
 import { mutateState } from '../../store/state.js';
 import { requestDomainRedraw } from '../../rendering/redraw-scheduler.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 
 export function GridShapeControls() {
     const activeShape = useAppState('currentInputShape');

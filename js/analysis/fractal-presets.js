@@ -1,5 +1,3 @@
-import { clonePlain } from '../utils/clone-utils.js';
-
 const NONE_FACTOR_FLAGS = Object.freeze({
     chainedFunc: 'none',
     power: 1.0,
@@ -75,15 +73,15 @@ export function applyFractalPreset(runtimeState, key) {
         algebraicChainingEnabled: true,
         chainingEnabled: true,
         chainingMode: preset.chainMode,
-        chainSeed: clonePlain(preset.chainSeed || complex(0)),
+        chainSeed: structuredClone(preset.chainSeed || complex(0)),
         chainCount: preset.chainCount,
         orbitColoringMode: preset.orbitColoringMode || 'value',
         domainColoringEnabled: true,
         currentInputShape: preset.currentInputShape,
         domainPalette: preset.domainPalette,
         polynomialN: preset.polynomialN,
-        polynomialCoeffs: clonePlain(preset.polynomialCoeffs),
-        algebraicChainingTerms: clonePlain(preset.algebraicChainingTerms)
+        polynomialCoeffs: structuredClone(preset.polynomialCoeffs),
+        algebraicChainingTerms: structuredClone(preset.algebraicChainingTerms)
     });
 
     return preset;

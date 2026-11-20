@@ -61,7 +61,7 @@ function parseCustomPoint(value) {
     return asComplex(value);
 }
 
-export function parseCustomPointText(text) {
+function parseCustomPointText(text) {
     const source = String(text ?? '').trim();
     if (!source) return [];
     return source.split(/[\n;]+/).map(entry => entry.trim()).filter(Boolean).map(entry => {

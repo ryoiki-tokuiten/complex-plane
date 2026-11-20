@@ -1,11 +1,6 @@
 /** @jsxImportSource preact */
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import {
-    hideDynamicTooltip,
-    moveStaticTooltip,
-    showDynamicTooltip,
-    subscribeTooltip
-} from '../tooltip-state.js';
+import { hideDynamicTooltip, moveStaticTooltip, showDynamicTooltip, subscribeTooltip } from '../ui-state.js';
 
 function toPlainText(markup) {
     const parsed = new DOMParser().parseFromString(String(markup).replace(/<br\s*\/?>/gi, '\n'), 'text/html');

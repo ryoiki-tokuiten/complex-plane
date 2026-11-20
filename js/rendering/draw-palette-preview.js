@@ -3,156 +3,127 @@ import { domainColorForValue } from './domain-coloring.js';
 import { SURFACE_PALETTES } from '../constants/surface-palettes.js';
 import { DOMAIN_COLOR_LOG_MAGNITUDE_MAX, DOMAIN_COLOR_LOG_MAGNITUDE_MIN } from '../constants/domain-dynamics.js';
 
-function drawPaletteCircleAnnotations(ctx, cx, cy, rOuter, rInner) {
-    const style = getComputedStyle(document.documentElement);
-    const borderColor = style.getPropertyValue('--border-color') || 'rgba(255, 255, 255, 0.15)';
-    const textColor = style.getPropertyValue('--text-color') || '#FAFAFA';
+const R_OUTER = 130;
+const R_INNER = 95;
 
+function cssVar(name, fallback) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name) || fallback;
+}
+
+function drawPaletteCircleAnnotations(ctx, cx, cy) {
     ctx.save();
-    ctx.strokeStyle = borderColor;
+    ctx.strokeStyle = cssVar('--border-color', 'rgba(255, 255, 255, 0.15)');
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
-    ctx.moveTo(cx - rOuter, cy); ctx.lineTo(cx + rOuter, cy);
-    ctx.moveTo(cx, cy - rOuter); ctx.lineTo(cx, cy + rOuter);
+    ctx.moveTo(cx - R_OUTER, cy); ctx.lineTo(cx + R_OUTER, cy);
+    ctx.moveTo(cx, cy - R_OUTER); ctx.lineTo(cx, cy + R_OUTER);
     ctx.stroke();
 
     ctx.setLineDash([]);
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(cx, cy, rOuter, 0, 2 * Math.PI);
-    ctx.arc(cx, cy, rInner, 0, 2 * Math.PI);
+    ctx.arc(cx, cy, R_OUTER, 0, 2 * Math.PI);
+    ctx.arc(cx, cy, R_INNER, 0, 2 * Math.PI);
     ctx.stroke();
 
-    ctx.fillStyle = textColor;
+    ctx.fillStyle = cssVar('--text-color', '#FAFAFA');
     ctx.font = '500 13px Outfit, Inter, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('0', cx + rOuter + 16, cy);
-    ctx.fillText('π/2', cx, cy - rOuter - 16);
-    ctx.fillText('π', cx - rOuter - 16, cy);
-    ctx.fillText('3π/2', cx, cy + rOuter + 16);
+    ctx.fillText('0', cx + R_OUTER + 16, cy);
+    ctx.fillText('π/2', cx, cy - R_OUTER - 16);
+    ctx.fillText('π', cx - R_OUTER - 16, cy);
+    ctx.fillText('3π/2', cx, cy + R_OUTER + 16);
     ctx.restore();
 }
 
-function drawDomainPaletteCircle(canvas, paletteId) {
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const { width: w, height: h } = canvas;
-    ctx.clearRect(0, 0, w, h);
-
-    const cx = w / 2, cy = h / 2, rOuter = 130, rInner = 95;
-    const imgData = ctx.createImageData(w, h), data = imgData.data;
-    const tempState = {
-        domainPalette: paletteId,
-        domainBrightness: state.domainBrightness,
-        domainContrast: state.domainContrast,
-        domainSaturation: state.domainSaturation,
-        domainLightnessCycles: 0
-    };
-
-    for (let y = 0; y < h; y++) {
-        const dy = -(y - cy);
-        for (let x = 0; x < w; x++) {
-            const dx = x - cx, r = Math.hypot(dx, dy);
-            if (r > rOuter + 1.5 || r < rInner - 1.5) continue;
-
-            let alpha = 255;
-            if (r > rOuter - 1.5) alpha = Math.max(0, Math.min(255, Math.round((rOuter + 1.5 - r) * 85)));
-            else if (r < rInner + 1.5) alpha = Math.max(0, Math.min(255, Math.round((r - (rInner - 1.5)) * 85)));
-
-            const phase = Math.atan2(dy, dx);
-            const rgb = domainColorForValue(Math.cos(phase), Math.sin(phase), tempState);
-            const idx = (y * w + x) * 4;
-            data[idx] = rgb[0]; data[idx + 1] = rgb[1]; data[idx + 2] = rgb[2]; data[idx + 3] = alpha;
-        }
-    }
-
-    ctx.putImageData(imgData, 0, 0);
-    drawPaletteCircleAnnotations(ctx, cx, cy, rOuter, rInner);
-}
-
-function drawAmplitudeStrip(canvas, paletteId) {
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const { width: w, height: h } = canvas;
-    ctx.clearRect(0, 0, w, h);
-
-    const imgData = ctx.createImageData(w, h), data = imgData.data;
-    const tempState = {
-        domainPalette: paletteId,
-        domainBrightness: state.domainBrightness,
-        domainContrast: state.domainContrast,
-        domainSaturation: state.domainSaturation,
-        domainLightnessCycles: state.domainLightnessCycles
-    };
-
-    const phase = Math.PI, phaseRe = Math.cos(phase), phaseIm = Math.sin(phase);
-    for (let x = 0; x < w; x++) {
-        const norm = x / Math.max(1, w - 1);
-        const logMod = DOMAIN_COLOR_LOG_MAGNITUDE_MIN + norm * (DOMAIN_COLOR_LOG_MAGNITUDE_MAX - DOMAIN_COLOR_LOG_MAGNITUDE_MIN);
-        const modVal = Math.exp(logMod);
-        const rgb = domainColorForValue(modVal * phaseRe, modVal * phaseIm, tempState);
-
-        for (let y = 0; y < h; y++) {
-            const idx = (y * w + x) * 4;
-            data[idx] = rgb[0]; data[idx + 1] = rgb[1]; data[idx + 2] = rgb[2]; data[idx + 3] = 255;
-        }
-    }
-
-    ctx.putImageData(imgData, 0, 0);
-    ctx.save();
-    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--border-color') || 'rgba(255, 255, 255, 0.15)';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(0, 0, w, h);
-    ctx.restore();
-}
-
-function drawSurfacePaletteCircle(canvas, paletteId) {
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const { width: w, height: h } = canvas;
-    ctx.clearRect(0, 0, w, h);
-
-    const cx = w / 2, cy = h / 2, rOuter = 130, rInner = 95;
+function paletteStops(paletteId) {
     const palette = SURFACE_PALETTES.find(p => p.id === paletteId) || SURFACE_PALETTES.find(p => p.id === 'viridis');
-    if (!palette) return;
-
-    const colors = palette.colors.split(',').map(c => c.trim());
-    const grad = ctx.createConicGradient(-Math.PI / 2, cx, cy);
-    colors.forEach((color, i) => grad.addColorStop(i / (colors.length - 1), color));
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, rOuter, 0, Math.PI * 2);
-    ctx.arc(cx, cy, rInner, Math.PI * 2, 0, true);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-    drawPaletteCircleAnnotations(ctx, cx, cy, rOuter, rInner);
-}
-
-function drawSurfaceAmplitudeStrip(canvas, paletteId) {
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const { width: w, height: h } = canvas;
-    ctx.clearRect(0, 0, w, h);
-
-    const palette = SURFACE_PALETTES.find(p => p.id === paletteId) || SURFACE_PALETTES.find(p => p.id === 'viridis');
-    if (!palette) return;
-
-    const colors = palette.colors.split(',').map(c => c.trim());
-    const grad = ctx.createLinearGradient(0, 0, w, 0);
-    colors.forEach((color, i) => grad.addColorStop(i / (colors.length - 1), color));
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
+    return palette ? palette.colors.split(',').map(c => c.trim()) : null;
 }
 
 export function drawDomainPalettePreview(circleCanvas, stripCanvas) {
-    drawDomainPaletteCircle(circleCanvas, state.domainPalette);
-    drawAmplitudeStrip(stripCanvas, state.domainPalette);
+    const baseState = {
+        domainPalette: state.domainPalette, domainBrightness: state.domainBrightness,
+        domainContrast: state.domainContrast, domainSaturation: state.domainSaturation
+    };
+
+    if (circleCanvas) {
+        const ctx = circleCanvas.getContext('2d');
+        const { width: w, height: h } = circleCanvas;
+        ctx.clearRect(0, 0, w, h);
+        const cx = w / 2, cy = h / 2;
+        const img = ctx.createImageData(w, h), data = img.data;
+        const circleState = { ...baseState, domainLightnessCycles: 0 };
+        for (let y = 0; y < h; y++) {
+            const dy = -(y - cy);
+            for (let x = 0; x < w; x++) {
+                const dx = x - cx, r = Math.hypot(dx, dy);
+                if (r > R_OUTER + 1.5 || r < R_INNER - 1.5) continue;
+                let alpha = 255;
+                if (r > R_OUTER - 1.5) alpha = Math.max(0, Math.min(255, Math.round((R_OUTER + 1.5 - r) * 85)));
+                else if (r < R_INNER + 1.5) alpha = Math.max(0, Math.min(255, Math.round((r - (R_INNER - 1.5)) * 85)));
+                const phase = Math.atan2(dy, dx);
+                const rgb = domainColorForValue(Math.cos(phase), Math.sin(phase), circleState);
+                const idx = (y * w + x) * 4;
+                data[idx] = rgb[0]; data[idx + 1] = rgb[1]; data[idx + 2] = rgb[2]; data[idx + 3] = alpha;
+            }
+        }
+        ctx.putImageData(img, 0, 0);
+        drawPaletteCircleAnnotations(ctx, cx, cy);
+    }
+
+    if (stripCanvas) {
+        const ctx = stripCanvas.getContext('2d');
+        const { width: w, height: h } = stripCanvas;
+        ctx.clearRect(0, 0, w, h);
+        const img = ctx.createImageData(w, h), data = img.data;
+        const stripState = { ...baseState, domainLightnessCycles: state.domainLightnessCycles };
+        const span = DOMAIN_COLOR_LOG_MAGNITUDE_MAX - DOMAIN_COLOR_LOG_MAGNITUDE_MIN;
+        for (let x = 0; x < w; x++) {
+            const modVal = Math.exp(DOMAIN_COLOR_LOG_MAGNITUDE_MIN + (x / Math.max(1, w - 1)) * span);
+            const rgb = domainColorForValue(-modVal, 0, stripState);
+            for (let y = 0; y < h; y++) {
+                const idx = (y * w + x) * 4;
+                data[idx] = rgb[0]; data[idx + 1] = rgb[1]; data[idx + 2] = rgb[2]; data[idx + 3] = 255;
+            }
+        }
+        ctx.putImageData(img, 0, 0);
+        ctx.save();
+        ctx.strokeStyle = cssVar('--border-color', 'rgba(255, 255, 255, 0.15)');
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(0, 0, w, h);
+        ctx.restore();
+    }
 }
 
 export function drawSurfacePalettePreview(circleCanvas, stripCanvas) {
-    drawSurfacePaletteCircle(circleCanvas, state.surfacePalette);
-    drawSurfaceAmplitudeStrip(stripCanvas, state.surfacePalette);
+    const colors = paletteStops(state.surfacePalette);
+    if (!colors) return;
+
+    if (circleCanvas) {
+        const ctx = circleCanvas.getContext('2d');
+        const { width: w, height: h } = circleCanvas, cx = w / 2, cy = h / 2;
+        ctx.clearRect(0, 0, w, h);
+        const grad = ctx.createConicGradient(-Math.PI / 2, cx, cy);
+        colors.forEach((c, i) => grad.addColorStop(i / (colors.length - 1), c));
+        ctx.beginPath();
+        ctx.arc(cx, cy, R_OUTER, 0, Math.PI * 2);
+        ctx.arc(cx, cy, R_INNER, Math.PI * 2, 0, true);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+        drawPaletteCircleAnnotations(ctx, cx, cy);
+    }
+
+    if (stripCanvas) {
+        const ctx = stripCanvas.getContext('2d');
+        const { width: w, height: h } = stripCanvas;
+        ctx.clearRect(0, 0, w, h);
+        const grad = ctx.createLinearGradient(0, 0, w, 0);
+        colors.forEach((c, i) => grad.addColorStop(i / (colors.length - 1), c));
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+    }
 }

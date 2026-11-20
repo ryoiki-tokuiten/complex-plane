@@ -4,7 +4,7 @@ import { state } from '../../store/state.js';
 import { domainPalettes } from '../../constants/domain-palettes.js';
 import { SURFACE_PALETTES } from '../../constants/surface-palettes.js';
 import { drawDomainPalettePreview, drawSurfacePalettePreview } from '../../rendering/draw-palette-preview.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 
 const GUIDES = {
     domain: {

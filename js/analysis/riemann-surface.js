@@ -20,7 +20,7 @@ function isMultivaluedFunction(functionKey, runtimeState) {
     return true;
 }
 
-export function algebraicExpressionHasBranches(terms, runtimeState) {
+function algebraicExpressionHasBranches(terms, runtimeState) {
     if (!Array.isArray(terms)) throw new Error('Branch analysis requires algebraic terms.');
     return terms.some(term => {
         if (!Array.isArray(term?.factors)) throw new Error('Branch analysis requires algebraic factors.');
@@ -75,7 +75,7 @@ function expressionHasBranches(source, runtimeState) {
     return hasBranches;
 }
 
-export function dynamicExpressionHasBranches(runtimeState) {
+function dynamicExpressionHasBranches(runtimeState) {
     const config = runtimeState?.dynamicPlotting;
     if (!config?.enabled) return false;
     if (config.mode === 'map') return false;

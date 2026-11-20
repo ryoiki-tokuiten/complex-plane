@@ -5,7 +5,7 @@ import { Workspace } from './shell/workspace.jsx';
 import { Overlays } from './shell/overlays.jsx';
 import { PlaneContextMenu } from './components/plane-context-menu.jsx';
 import { Tooltip } from './components/tooltip.jsx';
-import { useAppState } from './state-hooks.js';
+import { useAppState } from './ui-state.js';
 import { themeVariables, themes } from './theme.js';
 
 function Application() {

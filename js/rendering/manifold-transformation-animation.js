@@ -7,124 +7,67 @@ import { getMediaSource, isMediaInputShape } from '../utils/raster-media.js';
 const ANIMATION_DURATION = 4.0;
 const BOUNCE_PAUSE_TIME = 1.0;
 
-const PLANE_CONFIGS = {
-    z: {
-        containerKey: 'zPlaneThreejsContainer',
-        progressKey: 'manifoldTransformationProgressZ',
-        playingKey: 'manifoldTransformationPlayingZ',
-        speedKey: 'manifoldTransformationSpeedZ',
-        generator: generateCurrentInputShapePointSets
-    },
-    w: {
-        containerKey: 'wPlaneThreejsContainer',
-        progressKey: 'manifoldTransformationProgressW',
-        playingKey: 'manifoldTransformationPlayingW',
-        speedKey: 'manifoldTransformationSpeedW',
-        generator: generateCurrentInputShapePointSets
-    }
+const planeConfig = id => {
+    const u = id.toUpperCase();
+    return {
+        containerKey: `${id}PlaneThreejsContainer`,
+        progressKey: `manifoldTransformationProgress${u}`,
+        playingKey: `manifoldTransformationPlaying${u}`,
+        speedKey: `manifoldTransformationSpeed${u}`
+    };
 };
 
 class PlaneController {
-    constructor(id, config) {
+    constructor(id) {
         this.id = id;
-        this.config = config;
+        this.config = planeConfig(id);
         this.renderer = null;
-
         this.direction = 1;
         this.pauseTimer = 0;
-
-        this.cache = {
-            map: null,
-            buildInputs: []
-        };
+        this.buildInputs = [];
     }
 
     init() {
         if (this.renderer) return;
         const container = context.controls[this.config.containerKey];
-        if (!container) return;
-        this.renderer = new ThreeManifoldsRenderer(container, this.id);
+        if (container) this.renderer = new ThreeManifoldsRenderer(container, this.id);
     }
 
     build(map = this.id === 'w' ? resolveActiveMap() : null) {
         if (!this.renderer) return;
-        this.cache.map = map;
-
         this.renderer.setTransform(map);
         this.renderer.setManifold(state.selectedManifold);
 
-        let initialProgress = state[this.config.progressKey] ?? 0;
-        if (!state.manifoldTransformationEnabled && this.id === 'w') {
-            initialProgress = 1.0;
-        }
+        const progress = !state.manifoldTransformationEnabled && this.id === 'w'
+            ? 1.0
+            : (state[this.config.progressKey] ?? 0);
 
         if (isMediaInputShape()) {
             const source = getMediaSource();
-            if (source) {
-                this.renderer.buildRasterManifold(source, initialProgress);
-                return;
-            }
+            if (source) { this.renderer.buildRasterManifold(source, progress); return; }
         }
 
-        // Expanded wide domain parameters for rich grid coverage across entire manifold
-        const range = 14.0;
-        const expandedParams = {
-            ...zPlaneParams,
-            minX: -range,
-            maxX: range,
-            minY: -range,
-            maxY: range
-        };
-
-        const pointSets = this.config.generator(expandedParams, {
-            currentFunction: state.currentFunction,
-            zetaContinuationEnabled: state.zetaContinuationEnabled,
-            curvePoints: 350,
-            gridDensity: Math.max(state.gridDensity, 20)
-        });
-
-        this.renderer.buildGridFromPointSets(pointSets, initialProgress);
+        const pointSets = generateCurrentInputShapePointSets(
+            { ...zPlaneParams, minX: -14, maxX: 14, minY: -14, maxY: 14 },
+            { currentFunction: state.currentFunction, zetaContinuationEnabled: state.zetaContinuationEnabled, curvePoints: 350, gridDensity: Math.max(state.gridDensity, 20) }
+        );
+        this.renderer.buildGridFromPointSets(pointSets, progress);
     }
 
-    updateAnimation(deltaTime) {
-        const isPlaying = state[this.config.playingKey];
-        if (!isPlaying) return false;
+    updateAnimation(dt) {
+        if (!state[this.config.playingKey]) return false;
+        if (this.pauseTimer > 0) { this.pauseTimer -= dt; return true; }
 
-        if (this.pauseTimer > 0) {
-            this.pauseTimer -= deltaTime;
-            return true;
-        }
-
-        const speed = state[this.config.speedKey] || 1.0;
-        const deltaProgress = (deltaTime * speed) / ANIMATION_DURATION;
-        let progress = state[this.config.progressKey] + this.direction * deltaProgress;
-
-        if (progress >= 1.0) {
-            progress = 1.0;
-            this.direction = -1;
-            this.pauseTimer = BOUNCE_PAUSE_TIME;
-        } else if (progress <= 0.0) {
-            progress = 0.0;
-            this.direction = 1;
-            this.pauseTimer = BOUNCE_PAUSE_TIME;
-        }
-
+        let progress = state[this.config.progressKey] + (this.direction * dt * (state[this.config.speedKey] || 1.0)) / ANIMATION_DURATION;
+        if (progress >= 1.0) { progress = 1.0; this.direction = -1; this.pauseTimer = BOUNCE_PAUSE_TIME; }
+        else if (progress <= 0.0) { progress = 0.0; this.direction = 1; this.pauseTimer = BOUNCE_PAUSE_TIME; }
         state[this.config.progressKey] = progress;
         return true;
     }
 
-    updateProbe(probeZ) {
-        if (!this.renderer) return;
-        if (!probeZ) {
-            this.renderer.updateProbe(null);
-            return;
-        }
-        this.renderer.updateProbe(probeZ);
-    }
-
     syncRuntime() {
         const map = this.id === 'w' ? resolveActiveMap() : null;
-        const buildInputs = [
+        const inputs = [
             state.selectedManifold, state.currentInputShape, state.currentFunction,
             state.zetaContinuationEnabled, state.gridDensity, state.gridParameters,
             state.a0, state.b0, state.circleR,
@@ -132,11 +75,10 @@ class PlaneController {
             state.arbitraryShapeTMin, state.arbitraryShapeTMax,
             state.arbitraryShapeClosed, state.arbitraryShapePoints,
             state.gridColor1, state.gridColor2,
-            state.mediaSize, state.mediaAspectRatio, state.mediaVersion,
-            map?.signature
+            state.mediaSize, state.mediaAspectRatio, state.mediaVersion, map?.signature
         ];
-        if (buildInputs.some((value, index) => value !== this.cache.buildInputs[index])) {
-            this.cache.buildInputs = buildInputs;
+        if (inputs.some((v, i) => v !== this.buildInputs[i])) {
+            this.buildInputs = inputs;
             this.build(map);
         }
     }
@@ -147,111 +89,70 @@ class PlaneController {
         if (this.renderer.renderDirty) this.renderer.render();
     }
 
-    resetTemporalState() {
-        this.direction = 1;
-        this.pauseTimer = 0;
-    }
-
     dispose() {
-        if (this.renderer) {
-            this.renderer.dispose();
-            this.renderer = null;
-        }
-        this.cache.buildInputs = [];
+        this.renderer?.dispose();
+        this.renderer = null;
+        this.buildInputs = [];
     }
 }
 
-const controllers = Object.entries(PLANE_CONFIGS).map(([id, config]) => new PlaneController(id, config));
+const controllers = ['z', 'w'].map(id => new PlaneController(id));
+const controllerFor = plane => {
+    const c = controllers.find(item => item.id === plane);
+    if (!c) throw new Error(`Unknown manifold plane: ${plane}.`);
+    return c;
+};
+
 let animationHandle = null;
 let lastFrameTime = 0;
 
-export function initThreeJSRenderers() {
-    for (let i = 0; i < controllers.length; i++) controllers[i].init();
-}
+export const initThreeJSRenderers = () => controllers.forEach(c => c.init());
+export const syncManifoldRenderers = () => controllers.forEach(c => c.syncRuntime());
 
 export function startManifoldTransformationAnimation() {
     if (animationHandle || !state.manifoldTransformationEnabled ||
         (!state.manifoldTransformationPlayingZ && !state.manifoldTransformationPlayingW)) return;
     lastFrameTime = performance.now();
 
-    function animateFrame(timestamp) {
-        if (!state.manifoldTransformationEnabled) {
-            animationHandle = null;
-            return;
-        }
-
-        const rawDelta = (timestamp - lastFrameTime) / 1000;
-        const deltaTime = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(rawDelta, 0.1) : 0.016;
+    const animateFrame = timestamp => {
+        if (!state.manifoldTransformationEnabled) { animationHandle = null; return; }
+        const raw = (timestamp - lastFrameTime) / 1000;
+        const dt = Number.isFinite(raw) && raw > 0 ? Math.min(raw, 0.1) : 0.016;
         lastFrameTime = timestamp;
 
-        let isAnyPlaneMoving = false;
-
-        // 1. Animation Pipeline
-        for (let i = 0; i < controllers.length; i++) {
-            if (controllers[i].updateAnimation(deltaTime)) {
-                isAnyPlaneMoving = true;
-            }
+        let moving = isMediaInputShape() && state.videoIsPlaying;
+        const activeProbe = state.probeActive && state.probeZ ? state.probeZ : null;
+        for (const c of controllers) {
+            if (c.updateAnimation(dt)) moving = true;
+            c.renderer?.updateProbe(activeProbe);
+            c.render(state[c.config.progressKey]);
         }
-
-        if (isMediaInputShape() && state.videoIsPlaying) {
-            isAnyPlaneMoving = true;
-        }
-
-        // 2. Spatial Probe Pipeline
-        const activeProbe = (state.probeActive && state.probeZ) ? state.probeZ : null;
-        for (let i = 0; i < controllers.length; i++) {
-            controllers[i].updateProbe(activeProbe);
-        }
-
-        // 3. WebGL Render Pipeline
-        for (let i = 0; i < controllers.length; i++) {
-            controllers[i].render(state[controllers[i].config.progressKey]);
-        }
-
-        if (!isAnyPlaneMoving) {
-            animationHandle = null;
-            return;
-        }
-
-        animationHandle = requestAnimationFrame(animateFrame);
-    }
+        animationHandle = moving ? requestAnimationFrame(animateFrame) : null;
+    };
     animationHandle = requestAnimationFrame(animateFrame);
 }
 
 export function toggleManifoldTransformationAnimation(plane) {
-    const controller = controllers.find(candidate => candidate.id === plane);
-    if (!controller) throw new Error(`Unknown manifold plane: ${plane}.`);
-    const key = controller.config.playingKey;
-    state[key] = !state[key];
-    if (state.manifoldTransformationPlayingZ || state.manifoldTransformationPlayingW) {
-        startManifoldTransformationAnimation();
-    }
+    const c = controllerFor(plane);
+    state[c.config.playingKey] = !state[c.config.playingKey];
+    if (state.manifoldTransformationPlayingZ || state.manifoldTransformationPlayingW) startManifoldTransformationAnimation();
 }
 
 export function setManifoldTransformationProgress(plane, progress) {
-    const controller = controllers.find(candidate => candidate.id === plane);
-    if (!controller) throw new Error(`Unknown manifold plane: ${plane}.`);
+    const c = controllerFor(plane);
     const value = Math.max(0, Math.min(1, Number(progress)));
-    state[controller.config.playingKey] = false;
-    state[controller.config.progressKey] = value;
-    controller.resetTemporalState();
-    controller.render(value);
+    state[c.config.playingKey] = false;
+    state[c.config.progressKey] = value;
+    c.direction = 1;
+    c.pauseTimer = 0;
+    c.render(value);
 }
 
 export function setManifoldTransformationSpeed(plane, speed) {
-    const config = PLANE_CONFIGS[plane];
-    if (!config) throw new Error(`Unknown manifold plane: ${plane}.`);
-    state[config.speedKey] = Number(speed);
-}
-
-export function syncManifoldRenderers() {
-    for (let i = 0; i < controllers.length; i++) controllers[i].syncRuntime();
+    state[controllerFor(plane).config.speedKey] = Number(speed);
 }
 
 export function disposeThreeJSRenderers() {
-    if (animationHandle) {
-        cancelAnimationFrame(animationHandle);
-        animationHandle = null;
-    }
-    for (let i = 0; i < controllers.length; i++) controllers[i].dispose();
+    if (animationHandle) { cancelAnimationFrame(animationHandle); animationHandle = null; }
+    controllers.forEach(c => c.dispose());
 }

@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import { Ui } from '../ui-element.jsx';
-import { AnimationSpeedSelect } from './animation-speed-select.jsx';
+import { AnimationSpeedSelect } from './ui-controls.jsx';
 
 const COEFFICIENTS = [
     ['A', 'a', 1, 0],

@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import { state } from '../../store/state.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 import { domainPalettes } from '../../constants/domain-palettes.js';
 import { SURFACE_PALETTES } from '../../constants/surface-palettes.js';
 import { themes, applyTheme, persistThemePreferences } from '../theme.js';

@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect } from 'preact/hooks';
 import { mutateState } from '../../store/state.js';
-import { useAppState } from '../state-hooks.js';
+import { useAppState } from '../ui-state.js';
 import { requestDomainRedraw } from '../../rendering/redraw-scheduler.js';
 import { animations, animationSpeed, setAnimationSpeed, stopAnimations, toggleAnimation } from '../animation-controller.js';
 
