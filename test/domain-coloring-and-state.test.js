@@ -39,13 +39,13 @@ test('high-precision BigInt fixed-point and quad-single conversions preserve dee
 test('formally verified domain coloring compiler and CPU evaluator agree with analytic values', () => {
     resetState();
     const compiled = compileMathExpression('z^2 + 1');
-    assert.ok(compiled && typeof compiled.fullGLSL === 'string' && compiled.fullGLSL.length > 0);
+    assert.equal(compiled?.vmProgramKey, 'VM_UNIVERSAL');
     const out = evalAstCPU(parseExpression('z^2 + 1'), { re: 2, im: 3 });
     assert.ok(Math.abs(out.re - (-4)) < 1e-10 && Math.abs(out.im - 12) < 1e-10);
 
     for (const fn of ['sin', 'exp', 'zeta', 'gamma', 'mobius', 'polynomial']) {
         const unified = compileStateToUnifiedExpression({ ...state, currentFunction: fn });
-        assert.ok(unified && typeof unified.fullGLSL === 'string' && unified.fullGLSL.length > 0, `compile ${fn}`);
+        assert.equal(unified?.vmProgramKey, 'VM_UNIVERSAL', `compile ${fn}`);
     }
 
     const rgb = domainColorForValue(1.5, -0.75, state);

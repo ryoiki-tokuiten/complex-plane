@@ -12,7 +12,7 @@ import {
 import { updatePlaneViewportRanges, mapCanvasToWorldCoords, setPlaneViewport } from '../utils/canvas-utils.js';
 import { requireFiniteComplex, requireFiniteNumber } from '../utils/numeric-contracts.js';
 import { requestDomainRedraw as scheduleDomainRedraw, requestUiRedraw } from '../rendering/redraw-scheduler.js';
-import { numberToBigFixed, syncBigIntCameraFromPlaneParams } from '../rendering/domain-coloring.js';
+import { bigFixedToNumber, ensureBigIntCamera, numberToBigFixed } from '../rendering/domain-coloring.js';
 import { setLaplaceSurfaceViewport, updateLaplaceEvaluationPoint, updateLaplaceTransform } from '../analysis/laplace-transform.js';
 import { ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR, MIN_STATE_ZOOM_LEVEL, MAX_STATE_ZOOM_LEVEL } from '../constants/numerical.js';
 import { ORBIT_COLORING_MODES, normalizeOrbitColoringMode } from '../constants/rendering.js';
@@ -303,8 +303,6 @@ function activateFunctionMode(key) {
     redrawDomain(true);
 }
 
-const isDeepZoomViewport = p => (Number.isFinite(p.scaleExp10) && p.scaleExp10 <= -7)
-    || (Number(p.scale?.x) || 0) >= 1e9 || Math.abs(p.origin.x) >= 1e12 || Math.abs(p.origin.y) >= 1e12;
 
 function stampSyncedCamera(p) {
     p._lastSyncedOriginX = p.origin.x;
@@ -362,16 +360,19 @@ function updateProbe(ctx, pos, active = true) {
 function panPlane(ctx, pos) {
     if (Math.hypot(pos.x - ctx.clickStart.x, pos.y - ctx.clickStart.y) > 3) ctx.hasDragged = true;
     const dx = pos.x - ctx.pan.panStart.x, dy = pos.y - ctx.pan.panStart.y;
-    ctx.params.origin.x = ctx.pan.panStartOrigin.x + dx;
-    ctx.params.origin.y = ctx.pan.panStartOrigin.y + dy;
+    if (typeof ctx.pan.panStartCenterBigX !== 'bigint' || typeof ctx.pan.panStartCenterBigY !== 'bigint'
+        || !Number.isFinite(ctx.params.scaleMant) || !Number.isFinite(ctx.params.scaleExp10)) {
+        ensureBigIntCamera(ctx.params);
+        ctx.pan.panStartCenterBigX = ctx.params.centerBigX;
+        ctx.pan.panStartCenterBigY = ctx.params.centerBigY;
+    }
+    const minDim = Math.max(1, Math.min(ctx.params.width || 1, ctx.params.height || 1));
+    ctx.params.centerBigX = ctx.pan.panStartCenterBigX - numberToBigFixed((dx / minDim) * 2.0 * ctx.params.scaleMant, ctx.params.scaleExp10);
+    ctx.params.centerBigY = ctx.pan.panStartCenterBigY + numberToBigFixed((dy / minDim) * 2.0 * ctx.params.scaleMant, ctx.params.scaleExp10);
+    ctx.params.origin.x = clamp(ctx.pan.panStartOrigin.x + dx, -1e304, 1e304);
+    ctx.params.origin.y = clamp(ctx.pan.panStartOrigin.y + dy, -1e304, 1e304);
     updatePlaneViewportRanges(ctx.params);
-    if (isDeepZoomViewport(ctx.params) && typeof ctx.pan.panStartCenterBigX === 'bigint' && typeof ctx.pan.panStartCenterBigY === 'bigint'
-        && Number.isFinite(ctx.params.scaleMant) && Number.isFinite(ctx.params.scaleExp10)) {
-        const minDim = Math.max(1, Math.min(ctx.params.width || 1, ctx.params.height || 1));
-        ctx.params.centerBigX = ctx.pan.panStartCenterBigX - numberToBigFixed((dx / minDim) * 2.0 * ctx.params.scaleMant, ctx.params.scaleExp10);
-        ctx.params.centerBigY = ctx.pan.panStartCenterBigY + numberToBigFixed((dy / minDim) * 2.0 * ctx.params.scaleMant, ctx.params.scaleExp10);
-        stampSyncedCamera(ctx.params);
-    } else syncBigIntCameraFromPlaneParams(ctx.params, true);
+    stampSyncedCamera(ctx.params);
     redrawDomain(true);
 }
 
@@ -379,30 +380,32 @@ function zoomPlaneAt(ctx, pos, factor) {
     const zoomKey = ctx.isZ ? 'zPlaneZoom' : 'wPlaneZoom';
     const oldZoom = requireFiniteNumber(state[zoomKey], `${ctx.planeType}-plane zoom`);
     if (oldZoom < MIN_STATE_ZOOM_LEVEL || oldZoom > MAX_STATE_ZOOM_LEVEL) throw new Error(`${ctx.planeType}-plane zoom is outside the supported range.`);
-    syncBigIntCameraFromPlaneParams(ctx.params);
+    ensureBigIntCamera(ctx.params);
     const nextZoom = clamp(oldZoom * factor, MIN_STATE_ZOOM_LEVEL, MAX_STATE_ZOOM_LEVEL);
-    const world = mapCanvasToWorldCoords(pos.x, pos.y, ctx.params);
-    state[zoomKey] = nextZoom;
     const applied = nextZoom / oldZoom;
-    ctx.params.scale.x = clamp(ctx.params.scale.x * applied, 1e-300, 1e300);
-    ctx.params.scale.y = clamp(ctx.params.scale.y * applied, 1e-300, 1e300);
-    ctx.params.origin.x = clamp(pos.x - world.x * ctx.params.scale.x, -1e304, 1e304);
-    ctx.params.origin.y = clamp(pos.y + world.y * ctx.params.scale.y, -1e304, 1e304);
-    updatePlaneViewportRanges(ctx.params);
+    state[zoomKey] = nextZoom;
 
+    const w = Math.max(1, ctx.params.width || 1), h = Math.max(1, ctx.params.height || 1), minDim = Math.min(w, h);
     const zf = 1 / applied;
-    if (isDeepZoomViewport(ctx.params) && typeof ctx.params.centerBigX === 'bigint' && typeof ctx.params.centerBigY === 'bigint'
-        && Number.isFinite(ctx.params.scaleMant) && Number.isFinite(ctx.params.scaleExp10)) {
-        const w = Math.max(1, ctx.params.width || 1), h = Math.max(1, ctx.params.height || 1), minDim = Math.min(w, h);
-        const offset = (1.0 - zf) * 2.0 * ctx.params.scaleMant;
-        ctx.params.centerBigX += numberToBigFixed(((pos.x - 0.5 * w) / minDim) * offset, ctx.params.scaleExp10);
-        ctx.params.centerBigY += numberToBigFixed(((0.5 * h - pos.y) / minDim) * offset, ctx.params.scaleExp10);
-        let mant = ctx.params.scaleMant * zf, exp = ctx.params.scaleExp10;
-        while (mant >= 10.0) { mant /= 10.0; exp += 1; }
-        while (mant < 1.0 && mant > 0) { mant *= 10.0; exp -= 1; }
-        ctx.params.scaleMant = mant; ctx.params.scaleExp10 = exp;
-        stampSyncedCamera(ctx.params);
-    } else syncBigIntCameraFromPlaneParams(ctx.params, true);
+    const offset = (1.0 - zf) * 2.0 * ctx.params.scaleMant;
+    ctx.params.centerBigX += numberToBigFixed(((pos.x - 0.5 * w) / minDim) * offset, ctx.params.scaleExp10);
+    ctx.params.centerBigY += numberToBigFixed(((0.5 * h - pos.y) / minDim) * offset, ctx.params.scaleExp10);
+    let mant = ctx.params.scaleMant * zf, exp = ctx.params.scaleExp10;
+    while (mant >= 10.0) { mant /= 10.0; exp += 1; }
+    while (mant < 1.0 && mant > 0) { mant *= 10.0; exp -= 1; }
+    ctx.params.scaleMant = mant;
+    ctx.params.scaleExp10 = exp;
+
+    const worldCenterX = bigFixedToNumber(ctx.params.centerBigX);
+    const worldCenterY = bigFixedToNumber(ctx.params.centerBigY);
+    const scaleDenom = mant * Math.pow(10, exp);
+    const nextScale = scaleDenom > 0 ? clamp((0.5 * minDim) / scaleDenom, 1e-300, 1e300) : 1e300;
+    ctx.params.scale.x = nextScale;
+    ctx.params.scale.y = nextScale;
+    ctx.params.origin.x = clamp(0.5 * w - worldCenterX * nextScale, -1e304, 1e304);
+    ctx.params.origin.y = clamp(0.5 * h + worldCenterY * nextScale, -1e304, 1e304);
+    updatePlaneViewportRanges(ctx.params);
+    stampSyncedCamera(ctx.params);
     redrawDomain(true);
 }
 
@@ -834,6 +837,7 @@ export function createFrontendActions() {
                 }
             } else if (c.pan.isPanning) {
                 panPlane(c, pos);
+                return;
             } else if (c.isZ && state.navigationModeEnabled) {
                 state.probeActive = false;
             } else {
@@ -865,7 +869,8 @@ export function createFrontendActions() {
                 requestUiRedraw();
                 return;
             }
-            syncBigIntCameraFromPlaneParams(c.params);
+            ensureBigIntCamera(c.params);
+            hideDynamicTooltip();
             c.pan.isPanning = true; c.pan.panStart.x = pos.x; c.pan.panStart.y = pos.y;
             c.clickStart.x = pos.x; c.clickStart.y = pos.y; c.hasDragged = false;
             c.pan.panStartOrigin.x = c.params.origin.x; c.pan.panStartOrigin.y = c.params.origin.y;

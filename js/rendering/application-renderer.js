@@ -77,7 +77,12 @@ export function renderApplicationFrame(timestamp) {
 
     if (!state.realPlotsEnabled) {
         drawZPlaneContent(timestamp);
-        drawWPlaneContent();
+        const zOnlyDomainDrag = manipulating && !runtime.interaction.panW.isPanning
+            && state.domainColoringEnabled && state.currentInputShape === 'empty_grid'
+            && !state.probeActive && !state.dynamicPlotting?.enabled && !state.taylorSeriesEnabled
+            && !state.riemannSurfaceEnabled && !state.conformalGridEnabled && !state.foldSurface3dEnabled
+            && !state.navigationModeEnabled && !state.showCriticalPoints && !state.cauchyIntegralModeEnabled;
+        if (!zOnlyDomainDrag) drawWPlaneContent();
         if (state.show2DContourPlot && state.riemannSurfaceEnabled) draw2DContourPlot(controls.contour2DCanvas);
     }
 

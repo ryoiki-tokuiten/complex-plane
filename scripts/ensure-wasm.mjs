@@ -51,13 +51,16 @@ try {
 }
 
 
-const bendMainSrc = join(root, 'public', 'bend_complex_plane', 'main.bend');
-const bendProofSrc = join(root, 'public', 'bend_complex_plane', 'PROOF.bend');
+const bendMainSrc = join(root, 'formal-verification', 'main.bend');
+const bendLawsSrc = join(root, 'formal-verification', 'LAWS.bend');
+const bendProofSrc = join(root, 'formal-verification', 'PROOF.bend');
 const bendEngineOut = join(root, 'js', 'rendering', 'bend_engine.mjs');
-const bendProofOut = join(root, 'public', 'bend_complex_plane', 'PROOF.bendtt');
-if (existsSync(bendMainSrc) && existsSync(bendProofSrc)) {
+const bendProofOut = join(root, 'formal-verification', 'PROOF.bendtt');
+if (existsSync(bendMainSrc) && existsSync(bendLawsSrc) && existsSync(bendProofSrc)) {
     const bendHash = createHash('sha256')
         .update(readFileSync(bendMainSrc))
+        .update('\0')
+        .update(readFileSync(bendLawsSrc))
         .update('\0')
         .update(readFileSync(bendProofSrc))
         .digest('hex');

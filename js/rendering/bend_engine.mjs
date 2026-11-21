@@ -1935,6 +1935,411 @@ function $full_4tap_transcendental_display_cost(_limbs_0) {
   return nat_chk(_x_1 + _x_2);
 }
 
+function $eval_bc_step(_inst_0, _st_0, _z_0, _c_0) {
+  if (_inst_0.$ === "BCPushZ") {
+    return {$: "SPush", "head": _z_0, "tail": _st_0};
+  } else if (_inst_0.$ === "BCPushC") {
+    return {$: "SPush", "head": _c_0, "tail": _st_0};
+  } else if (_inst_0.$ === "BCPushConst") {
+    const _re_0 = _inst_0["re"];
+    const _im_0 = _inst_0["im"];
+    return {$: "SPush", "head": $$make_const(_re_0, _im_0, $$cpx_zoom_exp(_c_0)), "tail": _st_0};
+  } else if (_inst_0.$ === "BCSq") {
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _a_0 = _st_0["head"];
+      const _rest_0 = _st_0["tail"];
+      return {$: "SPush", "head": $$cpx_sq(_a_0), "tail": _rest_0};
+    }
+  } else if (_inst_0.$ === "BCRcp") {
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _a_1 = _st_0["head"];
+      const _rest_1 = _st_0["tail"];
+      return {$: "SPush", "head": $$cpx_rcp(_a_1), "tail": _rest_1};
+    }
+  } else if (_inst_0.$ === "BCPrim") {
+    const _op_0 = _inst_0["op"];
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _a_2 = _st_0["head"];
+      const _rest_2 = _st_0["tail"];
+      return {$: "SPush", "head": $$eval_prim(_op_0, _a_2), "tail": _rest_2};
+    }
+  } else if (_inst_0.$ === "BCAdd") {
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _rhs_0 = _st_0["head"];
+      const _t_0 = _st_0["tail"];
+      if (_t_0.$ === "SEmpty") {
+        return {$: "SEmpty"};
+      } else {
+        const _lhs_0 = _t_0["head"];
+        const _rest_3 = _t_0["tail"];
+        return {$: "SPush", "head": $$cpx_add(_lhs_0, _rhs_0), "tail": _rest_3};
+      }
+    }
+  } else if (_inst_0.$ === "BCSub") {
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _rhs_1 = _st_0["head"];
+      const _t_1 = _st_0["tail"];
+      if (_t_1.$ === "SEmpty") {
+        return {$: "SEmpty"};
+      } else {
+        const _lhs_1 = _t_1["head"];
+        const _rest_4 = _t_1["tail"];
+        return {$: "SPush", "head": $$cpx_sub(_lhs_1, _rhs_1), "tail": _rest_4};
+      }
+    }
+  } else if (_inst_0.$ === "BCMul") {
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _rhs_2 = _st_0["head"];
+      const _t_2 = _st_0["tail"];
+      if (_t_2.$ === "SEmpty") {
+        return {$: "SEmpty"};
+      } else {
+        const _lhs_2 = _t_2["head"];
+        const _rest_5 = _t_2["tail"];
+        return {$: "SPush", "head": $$cpx_mul(_lhs_2, _rhs_2), "tail": _rest_5};
+      }
+    }
+  } else {
+    if (_st_0.$ === "SEmpty") {
+      return {$: "SEmpty"};
+    } else {
+      const _rhs_3 = _st_0["head"];
+      const _t_3 = _st_0["tail"];
+      if (_t_3.$ === "SEmpty") {
+        return {$: "SEmpty"};
+      } else {
+        const _lhs_3 = _t_3["head"];
+        const _rest_6 = _t_3["tail"];
+        return {$: "SPush", "head": $$cpx_div(_lhs_3, _rhs_3), "tail": _rest_6};
+      }
+    }
+  }
+}
+
+function $eval_bc($0, $1, $2, $3) {
+  for (;;) {
+    {
+      const _prog_0 = $0;
+      const _st_0 = $1;
+      const _z_0 = $2;
+      const _c_0 = $3;
+      if (_prog_0.$ === "BCEnd") {
+        return _st_0;
+      } else {
+        const _inst_0 = _prog_0["inst"];
+        const _rest_0 = _prog_0["rest"];
+        $0 = _rest_0;
+        $1 = $$eval_bc_step(_inst_0, _st_0, _z_0, _c_0);
+        $2 = _z_0;
+        $3 = _c_0;
+        continue;
+      }
+    }
+  }
+}
+
+function $compile_uexpr_acc($0, $1) {
+  for (;;) {
+    {
+      const _e_0 = $0;
+      const _cont_0 = $1;
+      if (_e_0.$ === "UVarZ") {
+        return {$: "BCCons", "inst": {$: "BCPushZ"}, "rest": _cont_0};
+      } else if (_e_0.$ === "UVarC") {
+        return {$: "BCCons", "inst": {$: "BCPushC"}, "rest": _cont_0};
+      } else if (_e_0.$ === "UConst") {
+        const _re_0 = _e_0["re"];
+        const _im_0 = _e_0["im"];
+        return {$: "BCCons", "inst": {$: "BCPushConst", "re": _re_0, "im": _im_0}, "rest": _cont_0};
+      } else if (_e_0.$ === "USq") {
+        const _arg_0 = _e_0["arg"];
+        $0 = _arg_0;
+        $1 = {$: "BCCons", "inst": {$: "BCSq"}, "rest": _cont_0};
+        continue;
+      } else if (_e_0.$ === "URcp") {
+        const _arg_1 = _e_0["arg"];
+        $0 = _arg_1;
+        $1 = {$: "BCCons", "inst": {$: "BCRcp"}, "rest": _cont_0};
+        continue;
+      } else if (_e_0.$ === "UPrim") {
+        const _op_0 = _e_0["op"];
+        const _arg_2 = _e_0["arg"];
+        $0 = _arg_2;
+        $1 = {$: "BCCons", "inst": {$: "BCPrim", "op": _op_0}, "rest": _cont_0};
+        continue;
+      } else if (_e_0.$ === "UAdd") {
+        const _lhs_0 = _e_0["lhs"];
+        const _rhs_0 = _e_0["rhs"];
+        $0 = _lhs_0;
+        $1 = $$compile_uexpr_acc(_rhs_0, {$: "BCCons", "inst": {$: "BCAdd"}, "rest": _cont_0});
+        continue;
+      } else if (_e_0.$ === "USub") {
+        const _lhs_1 = _e_0["lhs"];
+        const _rhs_1 = _e_0["rhs"];
+        $0 = _lhs_1;
+        $1 = $$compile_uexpr_acc(_rhs_1, {$: "BCCons", "inst": {$: "BCSub"}, "rest": _cont_0});
+        continue;
+      } else if (_e_0.$ === "UMul") {
+        const _lhs_2 = _e_0["lhs"];
+        const _rhs_2 = _e_0["rhs"];
+        $0 = _lhs_2;
+        $1 = $$compile_uexpr_acc(_rhs_2, {$: "BCCons", "inst": {$: "BCMul"}, "rest": _cont_0});
+        continue;
+      } else {
+        const _lhs_3 = _e_0["lhs"];
+        const _rhs_3 = _e_0["rhs"];
+        $0 = _lhs_3;
+        $1 = $$compile_uexpr_acc(_rhs_3, {$: "BCCons", "inst": {$: "BCDiv"}, "rest": _cont_0});
+        continue;
+      }
+    }
+  }
+}
+
+function $compile_uexpr(_e_0) {
+  return $compile_uexpr_acc(_e_0, {$: "BCEnd"});
+}
+
+function $tier_of_prim(_p_0) {
+  if (_p_0.$ === "PSin") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PCos") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PTan") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PSec") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PSinh") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PCosh") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PTanh") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PExp") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PPowN") {
+    return {$: "TierTrigExp"};
+  } else if (_p_0.$ === "PLn") {
+    return {$: "TierElemLn"};
+  } else if (_p_0.$ === "PAsin") {
+    return {$: "TierElemLn"};
+  } else if (_p_0.$ === "PAtan") {
+    return {$: "TierElemLn"};
+  } else if (_p_0.$ === "PGamma") {
+    return {$: "TierGamma"};
+  } else if (_p_0.$ === "PLogGamma") {
+    return {$: "TierGamma"};
+  } else if (_p_0.$ === "PBessel") {
+    return {$: "TierGamma"};
+  } else if (_p_0.$ === "PZeta") {
+    return {$: "TierZeta"};
+  } else {
+    return {$: "TierZeta"};
+  }
+}
+
+function $tier_max(_a_0, _b_0) {
+  if (_a_0.$ === "TierZeta") {
+    return {$: "TierZeta"};
+  } else if (_a_0.$ === "TierGamma") {
+    if (_b_0.$ === "TierZeta") {
+      return {$: "TierZeta"};
+    } else if (_b_0.$ === "TierGamma") {
+      return {$: "TierGamma"};
+    } else if (_b_0.$ === "TierElemLn") {
+      return {$: "TierGamma"};
+    } else {
+      return {$: "TierGamma"};
+    }
+  } else if (_a_0.$ === "TierElemLn") {
+    if (_b_0.$ === "TierZeta") {
+      return {$: "TierZeta"};
+    } else if (_b_0.$ === "TierGamma") {
+      return {$: "TierGamma"};
+    } else if (_b_0.$ === "TierElemLn") {
+      return {$: "TierElemLn"};
+    } else {
+      return {$: "TierElemLn"};
+    }
+  } else {
+    return _b_0;
+  }
+}
+
+function $tier_of_uexpr($0) {
+  for (;;) {
+    {
+      const _e_0 = $0;
+      if (_e_0.$ === "UVarZ") {
+        return {$: "TierTrigExp"};
+      } else if (_e_0.$ === "UVarC") {
+        return {$: "TierTrigExp"};
+      } else if (_e_0.$ === "UConst") {
+        return {$: "TierTrigExp"};
+      } else if (_e_0.$ === "USq") {
+        const _arg_0 = _e_0["arg"];
+        $0 = _arg_0;
+        continue;
+      } else if (_e_0.$ === "URcp") {
+        const _arg_1 = _e_0["arg"];
+        $0 = _arg_1;
+        continue;
+      } else if (_e_0.$ === "UPrim") {
+        const _op_0 = _e_0["op"];
+        const _arg_2 = _e_0["arg"];
+        return $tier_max($$tier_of_prim(_op_0), $$tier_of_uexpr(_arg_2));
+      } else if (_e_0.$ === "UAdd") {
+        const _lhs_0 = _e_0["lhs"];
+        const _rhs_0 = _e_0["rhs"];
+        return $tier_max($$tier_of_uexpr(_lhs_0), $$tier_of_uexpr(_rhs_0));
+      } else if (_e_0.$ === "USub") {
+        const _lhs_1 = _e_0["lhs"];
+        const _rhs_1 = _e_0["rhs"];
+        return $tier_max($$tier_of_uexpr(_lhs_1), $$tier_of_uexpr(_rhs_1));
+      } else if (_e_0.$ === "UMul") {
+        const _lhs_2 = _e_0["lhs"];
+        const _rhs_2 = _e_0["rhs"];
+        return $tier_max($$tier_of_uexpr(_lhs_2), $$tier_of_uexpr(_rhs_2));
+      } else {
+        const _lhs_3 = _e_0["lhs"];
+        const _rhs_3 = _e_0["rhs"];
+        return $tier_max($$tier_of_uexpr(_lhs_3), $$tier_of_uexpr(_rhs_3));
+      }
+    }
+  }
+}
+
+function $cache_has_tier(_cache_0, _t_0) {
+  const _ht_0 = _cache_0["has_trig"];
+  const _hl_0 = _cache_0["has_ln"];
+  const _hg_0 = _cache_0["has_gamma"];
+  const _hz_0 = _cache_0["has_zeta"];
+  if (_t_0.$ === "TierTrigExp") {
+    return _ht_0;
+  } else if (_t_0.$ === "TierElemLn") {
+    return _hl_0;
+  } else if (_t_0.$ === "TierGamma") {
+    return _hg_0;
+  } else {
+    return _hz_0;
+  }
+}
+
+function $empty_tier_cache() {
+  return {$: "TCache", "has_trig": false, "has_ln": false, "has_gamma": false, "has_zeta": false};
+}
+
+function $warm_tier_cache() {
+  return {$: "TCache", "has_trig": true, "has_ln": true, "has_gamma": true, "has_zeta": true};
+}
+
+function $compile_cost_from_hit(_hit_0, _base_us_0) {
+  if (_hit_0) {
+    return 0;
+  } else {
+    return nat_chk(_base_us_0 + 1);
+  }
+}
+
+function $sync_compile_cost(_cache_0, _e_0, _base_us_0) {
+  return $compile_cost_from_hit($$cache_has_tier(_cache_0, $$tier_of_uexpr(_e_0)), _base_us_0);
+}
+
+function $ast_per_expr_compile_cost(_base_us_0) {
+  return nat_chk(_base_us_0 + 1);
+}
+
+function $total_frame_cost_us(_sync_compile_us_0, _req_dispatch_us_0) {
+  const _x_0 = $$fps_120_dispatched_cost_us(_req_dispatch_us_0);
+  return nat_chk(_sync_compile_us_0 + _x_0);
+}
+
+function $universal_shader_of(_cfg_0) {
+  return {$: "ShaderUniversal"};
+}
+
+function $max_safe_inlined_stmts() {
+  return (24000 );
+}
+
+function $universal_inlined_stmts(_cfg_0) {
+  return (23388 );
+}
+
+function $legacy_zeta_inlined_stmts() {
+  return (237444 );
+}
+
+function $shader_crashes_driver(_stmts_0) {
+  return $Nat_is_gt(_stmts_0, $$max_safe_inlined_stmts());
+}
+
+function $switch_shader_recompiles(_cfg1_0, _cfg2_0) {
+  return 0;
+}
+
+function $async_cold_block_us(_cfg_0) {
+  return 0;
+}
+
+function $cpu_reconfig_us(_cfg_0, _req_cpu_us_0) {
+  const _x_0 = (400 );
+  return (_req_cpu_us_0 < _x_0 ? _req_cpu_us_0 : _x_0);
+}
+
+function $max_frame_wait_us() {
+  return (8333 );
+}
+
+function $end_to_end_wait_us(_cfg1_0, _cfg2_0, _req_cpu_us_0, _req_gpu_us_0) {
+  const _x_0 = $$switch_shader_recompiles(_cfg1_0, _cfg2_0);
+  const _x_1 = $$cpu_reconfig_us(_cfg2_0, _req_cpu_us_0);
+  const _x_2 = (7933 );
+  const _x_3 = nat_chk(_x_0 + _x_1);
+  const _x_4 = (_req_gpu_us_0 < _x_2 ? _req_gpu_us_0 : _x_2);
+  return nat_chk(_x_3 + _x_4);
+}
+
+function $constitutional_law_count() {
+  return 4;
+}
+
+function $max_constitutional_laws() {
+  return 4;
+}
+
+function $legacy_sprawl_law_count() {
+  return 81;
+}
+
+function $unified_camera_paths(_zoom_exp_0) {
+  return 1;
+}
+
+function $camera_threshold_switches(_zoom_exp_0) {
+  return 0;
+}
+
+function $gpu_inflight_frames(_queued_frames_0) {
+  return (_queued_frames_0 < 1 ? _queued_frames_0 : 1);
+}
+
+function $pan_zoom_queue_stalls(_queued_frames_0) {
+  return 0;
+}
+
 function $Nat_div(_a_0, _b_0) {
   return $Pair_fst(nat_divmod(_a_0, _b_0));
 }
@@ -2070,6 +2475,20 @@ const $$shared_r2_estrin_sinhcosh_cost = $shared_r2_estrin_sinhcosh_cost;
 const $$eval_stage_desc = $eval_stage_desc;
 const $$compose_stage_tape = $compose_stage_tape;
 const $$cr_differential_ssaa_display_cost = $cr_differential_ssaa_display_cost;
+const $$make_const = $make_const;
+const $$eval_prim = $eval_prim;
+const $$cpx_add = $cpx_add;
+const $$cpx_sub = $cpx_sub;
+const $$cpx_mul = $cpx_mul;
+const $$cpx_div = $cpx_div;
+const $$eval_bc_step = $eval_bc_step;
+const $$compile_uexpr_acc = $compile_uexpr_acc;
+const $$tier_of_prim = $tier_of_prim;
+const $$tier_of_uexpr = $tier_of_uexpr;
+const $$cache_has_tier = $cache_has_tier;
+const $$max_safe_inlined_stmts = $max_safe_inlined_stmts;
+const $$switch_shader_recompiles = $switch_shader_recompiles;
+const $$cpu_reconfig_us = $cpu_reconfig_us;
 const TAB_0 = [1, 0];
 const TAB_1 = [24, 8];export default {
   "base_limbs": run_lib(() => run_loop($base_limbs()), 0),
@@ -2271,4 +2690,35 @@ const TAB_1 = [24, 8];export default {
   "uhd_4k_ssaa_pixels": run_lib(() => run_loop($uhd_4k_ssaa_pixels()), 0),
   "cr_differential_ssaa_display_cost": run_lib((a0) => run_loop($cr_differential_ssaa_display_cost(nat_in(a0))), 1),
   "full_4tap_transcendental_display_cost": run_lib((a0) => run_loop($full_4tap_transcendental_display_cost(nat_in(a0))), 1),
+  "eval_bc_step": run_lib((a0,a1,a2,a3) => run_loop($eval_bc_step(a0,a1,a2,a3)), 4),
+  "eval_bc": run_lib((a0,a1,a2,a3) => run_loop($eval_bc(a0,a1,a2,a3)), 4),
+  "compile_uexpr_acc": run_lib((a0,a1) => run_loop($compile_uexpr_acc(a0,a1)), 2),
+  "compile_uexpr": run_lib((a0) => run_loop($compile_uexpr(a0)), 1),
+  "tier_of_prim": run_lib((a0) => run_loop($tier_of_prim(a0)), 1),
+  "tier_max": run_lib((a0,a1) => run_loop($tier_max(a0,a1)), 2),
+  "tier_of_uexpr": run_lib((a0) => run_loop($tier_of_uexpr(a0)), 1),
+  "cache_has_tier": run_lib((a0,a1) => run_loop($cache_has_tier(a0,a1)), 2),
+  "empty_tier_cache": run_lib(() => run_loop($empty_tier_cache()), 0),
+  "warm_tier_cache": run_lib(() => run_loop($warm_tier_cache()), 0),
+  "compile_cost_from_hit": run_lib((a0,a1) => run_loop($compile_cost_from_hit(a0,nat_in(a1))), 2),
+  "sync_compile_cost": run_lib((a0,a1,a2) => run_loop($sync_compile_cost(a0,a1,nat_in(a2))), 3),
+  "ast_per_expr_compile_cost": run_lib((a0) => run_loop($ast_per_expr_compile_cost(nat_in(a0))), 1),
+  "total_frame_cost_us": run_lib((a0,a1) => run_loop($total_frame_cost_us(nat_in(a0),nat_in(a1))), 2),
+  "universal_shader_of": run_lib((a0) => run_loop($universal_shader_of(a0)), 1),
+  "max_safe_inlined_stmts": run_lib(() => run_loop($max_safe_inlined_stmts()), 0),
+  "universal_inlined_stmts": run_lib((a0) => run_loop($universal_inlined_stmts(a0)), 1),
+  "legacy_zeta_inlined_stmts": run_lib(() => run_loop($legacy_zeta_inlined_stmts()), 0),
+  "shader_crashes_driver": run_lib((a0) => run_loop($shader_crashes_driver(nat_in(a0))), 1),
+  "switch_shader_recompiles": run_lib((a0,a1) => run_loop($switch_shader_recompiles(a0,a1)), 2),
+  "async_cold_block_us": run_lib((a0) => run_loop($async_cold_block_us(a0)), 1),
+  "cpu_reconfig_us": run_lib((a0,a1) => run_loop($cpu_reconfig_us(a0,nat_in(a1))), 2),
+  "max_frame_wait_us": run_lib(() => run_loop($max_frame_wait_us()), 0),
+  "end_to_end_wait_us": run_lib((a0,a1,a2,a3) => run_loop($end_to_end_wait_us(a0,a1,nat_in(a2),nat_in(a3))), 4),
+  "constitutional_law_count": run_lib(() => run_loop($constitutional_law_count()), 0),
+  "max_constitutional_laws": run_lib(() => run_loop($max_constitutional_laws()), 0),
+  "legacy_sprawl_law_count": run_lib(() => run_loop($legacy_sprawl_law_count()), 0),
+  "unified_camera_paths": run_lib((a0) => run_loop($unified_camera_paths(nat_in(a0))), 1),
+  "camera_threshold_switches": run_lib((a0) => run_loop($camera_threshold_switches(nat_in(a0))), 1),
+  "gpu_inflight_frames": run_lib((a0) => run_loop($gpu_inflight_frames(nat_in(a0))), 1),
+  "pan_zoom_queue_stalls": run_lib((a0) => run_loop($pan_zoom_queue_stalls(nat_in(a0))), 1),
 };

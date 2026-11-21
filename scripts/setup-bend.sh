@@ -18,5 +18,5 @@ fi
 echo "$(bend version)"
 
 # 2. Prove it works: all laws must check
-bend public/bend_complex_plane/PROOF.bend | tail -3
+bend formal-verification/PROOF.bend | tail -3
 echo "Bend OK. Now: npm install && npm run verify:bend && npm test"

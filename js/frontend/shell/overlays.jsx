@@ -61,8 +61,8 @@ export function Overlays({ contextPanel = '' }) {
                                 <label for="domain_res_scale_select" class="compact-text">Render Quality (SSAA):</label>
                                 <Ui as="select" id="domain_res_scale_select" class="control-select" data-tooltip="Hardware supersampling resolution scale for domain coloring">
                                     <option value="1">1× Standard</option>
-                                    <option value="1.5">1.5× High SSAA</option>
-                                    <option value="2" selected>2× Ultra SSAA</option>
+                                    <option value="1.5" selected>1.5× High SSAA</option>
+                                    <option value="2">2× Ultra SSAA</option>
                                     <option value="3">3× Extreme SSAA</option>
                                 </Ui>
                             </div>

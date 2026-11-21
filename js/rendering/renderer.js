@@ -296,8 +296,10 @@ export function drawZPlaneContent(timestamp) {
         );
     } else {
         invalidateCache(zFlowCache);
-        const cacheEnabled = !state.navigationModeEnabled && !state.vectorFieldEnabled && !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled) && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panZ);
-        renderThroughCache(zPlanarInputCache, zCtx, zPlaneParams, planarCacheKey(false, zPlaneParams, map), cacheEnabled, ctx => drawPlanarInputShape(ctx, zPlaneParams));
+        if (state.currentInputShape !== 'empty_grid') {
+            const cacheEnabled = !state.navigationModeEnabled && !state.vectorFieldEnabled && !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled) && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panZ);
+            renderThroughCache(zPlanarInputCache, zCtx, zPlaneParams, planarCacheKey(false, zPlaneParams, map), cacheEnabled, ctx => drawPlanarInputShape(ctx, zPlaneParams));
+        }
         if (state.radialDiscreteStepsEnabled || baseExpressionHasBranches(state)) drawPlanarInputOverlays(zCtx, zPlaneParams);
     }
 
@@ -441,14 +443,14 @@ export function drawWPlaneContent(options = {}) {
             drawGrid(ctx, params, { targetCount: state.gridDensity, ...getCanvasGridColors() });
         }
 
-        const cacheEnabled = !state.manifold3dViewEnabled && !state.navigationModeEnabled && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panZ) && !isPanning(runtime.interaction.panW);
+        const cacheEnabled = !state.manifold3dViewEnabled && !state.navigationModeEnabled && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panW);
         if (state.taylorSeriesEnabled && map.presentation !== 'derivative' && !state.navigationModeEnabled) {
             const drawTaylor = c => drawPlanarTaylorApproximation(c, params, state.currentFunction, state.taylorSeriesCenter, state.taylorSeriesOrder, state.gridColor2, state.gridColor1, { includeAxes: false });
             renderThroughCache(wPlanarCache, ctx, params, planarCacheKey(true, params, map), cacheEnabled, drawTaylor, drawTaylor);
         } else if (state.navigationModeEnabled) {
             invalidateCache(wPlanarCache);
             drawNavigationLayer(ctx, params, map.evaluate);
-        } else {
+        } else if (state.currentInputShape !== 'empty_grid') {
             if (!Number.isInteger(map.stage)) throw new Error('W-plane transformed rendering requires a resolved native map stage.');
             const drawChunk = (cCtx, _key, fresh) => {
                 if (fresh || !wPlanarCache.renderJob) { wPlanarCache.renderJob = createPlanarTransformedShapeRenderJob(map); wPlanarCache.nextPointSet = 0; }

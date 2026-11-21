@@ -11,8 +11,8 @@
     "lint": "vite build",
     "preview": "vite preview",
     "test": "node --import ./test/setup.js --test test/*.test.js",
-    "verify:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend public/bend_complex_plane/PROOF.bend && PATH=\"$HOME/.bend/bin:$PATH\" node benchmark_harness.mjs",
-    "build:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend public/bend_complex_plane/PROOF.bend -o public/bend_complex_plane/PROOF.bendtt && PATH=\"$HOME/.bend/bin:$PATH\" bend public/bend_complex_plane/main.bend -o js/rendering/bend_engine.mjs",
+    "verify:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/PROOF.bend && PATH=\"$HOME/.bend/bin:$PATH\" node benchmark_harness.mjs",
+    "build:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/PROOF.bend -o formal-verification/PROOF.bendtt && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/main.bend -o js/rendering/bend_engine.mjs",
     "build:wasm": "node scripts/ensure-wasm.mjs --force"
   },
   "repository": {

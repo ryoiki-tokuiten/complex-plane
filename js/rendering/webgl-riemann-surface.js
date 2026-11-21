@@ -2,51 +2,104 @@ import { state, zPlaneParams } from '../store/state.js';
 import { getCanvasBackgroundColor } from '../frontend/theme.js';
 import { computeTaylorSeriesCoefficients } from '../native/map-runtime.js';
 import { ZETA_REFLECTION_POINT_RE } from '../constants/numerical.js';
-import { buildComplexMathLibraryGLSL, createWebGLProgramShared, getWebGLFunctionIdShared } from './webgl-shared.js';
 import {
-  buildDynamicAggregateGLSL, dynamicAggregateGLSLSignature, isDynamicAggregateGLSLActive,
-  compileCustomExpressionToGLSL, createGlslExpressionHelpers
+  buildComplexMathLibraryGLSL,
+  createWebGLProgramShared,
+  getWebGLFunctionIdShared,
+  WebGLProgramPipeline
+} from './webgl-shared.js';
+import {
+  buildDynamicAggregateGLSL,
+  dynamicAggregateGLSLSignature,
+  isDynamicAggregateGLSLActive,
+  createGlslExpressionHelpers
 } from '../math/expression/glsl.js';
-import { parseExpression, collectExpressionDependencies } from '../math/expression/index.js';
 import {
-  getBranchWindowLabel, getSurfaceComponentLabel, getVisibleBranchIndices, baseExpressionHasBranches
+  BC_OP,
+  BC_LIMITS,
+  compileStateToBytecode
+} from '../math/expression/gpu-bytecode.js';
+import {
+  getBranchWindowLabel,
+  getSurfaceComponentLabel,
+  getVisibleBranchIndices,
+  baseExpressionHasBranches
 } from '../analysis/riemann-surface.js';
 import { orbitColoringModeId } from '../constants/rendering.js';
 import { createDomainPaletteGlslSource, getDomainPaletteShaderId } from '../constants/domain-palettes.js';
-import { DOMAIN_DYNAMICS_GLSL, DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH, normalizeDomainDynamicsChainCount } from '../constants/domain-dynamics.js';
-import { requireVisibleViewport, requireFiniteComplex, requireFiniteNumber, requireInteger } from '../utils/numeric-contracts.js';
+import {
+  DOMAIN_DYNAMICS_GLSL,
+  DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH,
+  normalizeDomainDynamicsChainCount
+} from '../constants/domain-dynamics.js';
+import {
+  requireVisibleViewport,
+  requireFiniteComplex,
+  requireFiniteNumber,
+  requireInteger
+} from '../utils/numeric-contracts.js';
 import { publishRiemannSurfaceHud } from '../frontend/ui-state.js';
 
 const DEFAULT_CAMERA = Object.freeze({ rotX: -0.82, rotY: 0.62, distance: 3.8 });
 const LIMITS = Object.freeze({
-  minStage: 1, maxStage: DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH,
-  minResolution: 42, maxResolution: 1024, uint16MaxResolution: 254,
-  resolutionBase: 256, resolutionScale: 16,
-  minDistance: 0.001, maxDistance: 100, maxPixelRatio: 4,
-  branchCutPixels: 0.8, minBranchCutWidth: 1e-7, minHeightClip: 1e-7
+  minStage: 1,
+  maxStage: DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH,
+  minResolution: 42,
+  maxResolution: 1024,
+  resolutionBase: 256,
+  resolutionScale: 16,
+  minDistance: 0.001,
+  maxDistance: 100,
+  maxPixelRatio: 4,
+  branchCutPixels: 0.8,
+  minBranchCutWidth: 1e-7,
+  minHeightClip: 1e-7
 });
 const CHAIN_MODE_IDS = Object.freeze({ recursion: 1, zero_seed: 2 });
 const SURFACE_COMPONENT_IDS = Object.freeze({ real: 1, imaginary: 2, magnitude: 3, phase: 4 });
-const WEBGL_BASIC_FN_NAMES = new Set([
-  'sin', 'cos', 'tan', 'sec', 'exp', 'ln', 'mobius', 'polynomial',
-  'zeta', 'sinh', 'tanh', 'power', 'asin', 'atan', 'gamma', 'loggamma', 'bessel'
-]);
 const TAYLOR_MAX_ORDER = 15;
 const TAYLOR_COEFFICIENT_COUNT = TAYLOR_MAX_ORDER + 1;
 const SURFACE_PALETTE_GLSL = createDomainPaletteGlslSource('surfacePaletteColor');
 const ZERO_COMPLEX = Object.freeze({ re: 0, im: 0 });
+const UNIVERSAL_SIGNATURE = 'RIEMANN_UNIVERSAL';
 
-const UNIFORM_NAMES = Object.freeze({
-  uViewBounds: 'u_viewBounds', uModelView: 'u_modelView', uProjection: 'u_projection',
-  uFunctionParams: 'u_functionParams', uMobiusAB: 'u_mobiusAB', uMobiusCD: 'u_mobiusCD',
-  uIntParams: 'u_intParams', uRenderParams: 'u_renderParams', uDomainParams: 'u_domainParams',
-  uDomainIntParams: 'u_domainIntParams', uBranchParams: 'u_branchParams',
-  uChainSeed: 'u_chainSeed', uTaylorCenter: 'u_taylorCenter',
-  uExpBase: 'u_expBase', uLogBase: 'u_logBase', uBesselOrder: 'u_besselOrder',
-  uBranchCutAngle: 'u_branchCutAngle', uContourParams: 'u_contourParams'
+// std140 UBO layout for Riemann Surface shared GPU Stack Bytecode VM:
+// ivec4 u_bcMeta (4 words) + ivec4 u_bcInstr[MAX_OPS] + vec4 u_bcConst[MAX_CONSTS]
+const RIEMANN_BC_UBO_WORDS = 4 + BC_LIMITS.MAX_OPS * 4 + BC_LIMITS.MAX_CONSTS * 4;
+const RIEMANN_BC_UBO_BYTES = RIEMANN_BC_UBO_WORDS * 4;
+const RIEMANN_BC_OFF = Object.freeze({
+  META: 0,
+  INSTR: 4,
+  CONST: 4 + BC_LIMITS.MAX_OPS * 4
 });
 
-const PACKED_SURFACE_UNIFORMS_GLSL = `uniform vec4 u_functionParams;
+const UNIFORM_NAMES = Object.freeze({
+  uViewBounds: 'u_viewBounds',
+  uModelView: 'u_modelView',
+  uProjection: 'u_projection',
+  uFunctionParams: 'u_functionParams',
+  uMobiusAB: 'u_mobiusAB',
+  uMobiusCD: 'u_mobiusCD',
+  uIntParams: 'u_intParams',
+  uRenderParams: 'u_renderParams',
+  uDomainParams: 'u_domainParams',
+  uDomainIntParams: 'u_domainIntParams',
+  uBranchParams: 'u_branchParams',
+  uChainSeed: 'u_chainSeed',
+  uTaylorCenter: 'u_taylorCenter',
+  uExpBase: 'u_expBase',
+  uLogBase: 'u_logBase',
+  uBesselOrder: 'u_besselOrder',
+  uBranchCutAngle: 'u_branchCutAngle',
+  uContourParams: 'u_contourParams'
+});
+
+const PACKED_SURFACE_UNIFORMS_GLSL = `layout(std140) uniform RiemannBytecodeBlock {
+  ivec4 u_bcMeta;
+  ivec4 u_bcInstr[${BC_LIMITS.MAX_OPS}];
+  vec4 u_bcConst[${BC_LIMITS.MAX_CONSTS}];
+};
+uniform vec4 u_functionParams;
 uniform vec4 u_mobiusAB;
 uniform vec4 u_mobiusCD;
 uniform vec4 u_intParams;
@@ -105,89 +158,31 @@ const remember = (cache, key, val, limit) => {
   return val;
 };
 
-function algebraicTermsArray(appState) {
-  if (!Array.isArray(appState?.algebraicChainingTerms)) throw new Error('Riemann algebraic rendering requires an algebraic term array.');
-  return appState.algebraicChainingTerms;
-}
-
-const algFnId = fn => (!fn || fn === 'none') ? 0 : fn === 'c' ? -1 : getWebGLFunctionIdShared(fn, true);
-const algFlags = f => (f?.reciprocal ? 1 : 0) + (f?.log ? 2 : 0) + (f?.exp ? 4 : 0);
-const iterLimit = appState => appState.chainingEnabled ? normalizeDomainDynamicsChainCount(appState.chainCount) : 1;
-
-function determineUsedGLSLMathFunctions(appState) {
-  const usedFids = new Set();
-  const addFunc = fn => { if (WEBGL_BASIC_FN_NAMES.has(fn)) usedFids.add(getWebGLFunctionIdShared(fn, true)); };
-  if (isDynamicAggregateGLSLActive(appState) && appState.dynamicPlotting?.term?.expression) {
-    collectExpressionDependencies(parseExpression(appState.dynamicPlotting.term.expression)).functions.forEach(addFunc);
-  } else if (appState.currentFunction !== 'algebraic_chaining') {
-    addFunc(appState.currentFunction);
-  } else {
-    collectExpressionDependencies(parseExpression(appState.algebraicChainingZExpr || 'z')).functions.forEach(addFunc);
-    algebraicTermsArray(appState).forEach((term, i) => {
-      if (!Array.isArray(term?.factors)) throw new Error(`Riemann algebraic term ${i} requires a factor array.`);
-      term.factors.forEach(f => { addFunc(f?.func); addFunc(f?.chainedFunc); });
-    });
+function buildRiemannBytecodeEvaluatorGLSL() {
+  return `
+vec2 complexPowIntSimple(vec2 z, int n) {
+  if (n == 0) return vec2(1.0, 0.0);
+  vec2 base = n < 0 ? complexDiv(vec2(1.0, 0.0), z) : z;
+  int e = n < 0 ? -n : n;
+  vec2 acc = vec2(1.0, 0.0);
+  for (int bit = 0; bit < 8; bit++) {
+    if (e <= 0) break;
+    if ((e & 1) == 1) acc = complexMul(acc, base);
+    e >>= 1;
+    if (e > 0) base = complexMul(base, base);
   }
-  return { usedFids, useZeta: usedFids.has(11), useGamma: usedFids.has(20) || usedFids.has(21), useBessel: usedFids.has(22), usePoly: usedFids.has(9) };
+  return acc;
+}`;
 }
 
-function buildAlgebraicUniformDeclarations(appState) {
-  return algebraicTermsArray(appState).flatMap((term, ti) => {
-    if (!Array.isArray(term?.factors)) throw new Error(`Riemann algebraic term ${ti} requires a factor array.`);
-    return [
-      `uniform vec2 u_algTermCoeff_${ti};`,
-      ...term.factors.map((f, fi) => f?.func && f.func !== 'none' ? `uniform vec4 u_algFactorInfo_${ti}_${fi};` : '')
-    ];
-  }).filter(Boolean).join('\n');
-}
-
-function buildAlgebraicBranchBody(appState) {
-  const terms = algebraicTermsArray(appState);
-  const zExpr = appState?.algebraicChainingZExpr;
-  if (typeof zExpr !== 'string' || !zExpr.trim()) throw new Error('Riemann algebraic rendering requires a z expression.');
-  const steps = [];
-  if (zExpr !== 'z') {
-    const glsl = compileCustomExpressionToGLSL(zExpr, fn => getWebGLFunctionIdShared(fn, true), { sheet: true });
-    if (glsl && glsl !== 'z') steps.push(`    z = ${glsl};`);
-  }
-  steps.push('    vec2 sum = vec2(0.0);');
-  terms.forEach((term, ti) => {
-    if (!Array.isArray(term?.factors)) throw new Error(`Riemann algebraic term ${ti} requires a factor array.`);
-    const factors = term.factors.map((f, fi) => !f?.func || f.func === 'none' ? '' : `      {
-        vec2 factorValue = z; vec2 tempValue = vec2(0.0);
-        vec4 factorInfo = u_algFactorInfo_${ti}_${fi};
-        float factorFlags = floor(factorInfo.w + 0.5);
-        if (abs(factorInfo.y) > 0.5) {
-          if (factorInfo.y < -1.5) return false;
-          if (factorInfo.y < -0.5) factorValue = c;
-          else { if (!evaluateBasicOnSheet(factorInfo.y, factorValue, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, tempValue)) return false; factorValue = tempValue; }
-        }
-        if (factorInfo.x < -1.5) return false;
-        if (factorInfo.x < -0.5) factorValue = c;
-        else { if (!evaluateBasicOnSheet(factorInfo.x, factorValue, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, tempValue)) return false; factorValue = tempValue; }
-        if (abs(factorInfo.z - 1.0) >= 1.0e-9) {
-          bool isInt = abs(factorInfo.z - floor(factorInfo.z + 0.5)) < 1.0e-9;
-          if (!complexPowRealOnSheet(factorValue, factorInfo.z, isInt ? 0.0 : branchIndex, isInt ? 0.0 : branchCutWidth, tempValue)) return false;
-          factorValue = tempValue;
-        }
-        if (mod(factorFlags, 2.0) >= 0.5) { if (dot(factorValue, factorValue) < 1.0e-20) return false; factorValue = complexDiv(vec2(1.0, 0.0), factorValue); }
-        if (mod(floor(factorFlags / 2.0), 2.0) >= 0.5) { if (!complexLnOnSheet(factorValue, branchIndex, branchCutWidth, tempValue)) return false; factorValue = tempValue; }
-        if (mod(floor(factorFlags / 4.0), 2.0) >= 0.5) factorValue = complexExpWithBase(factorValue);
-        termValue = complexMul(termValue, factorValue);
-      }`).filter(Boolean).join('\n');
-    steps.push(`    { vec2 termValue = u_algTermCoeff_${ti};\n${factors}\n      sum = complexAdd(sum, termValue); }`);
-  });
-  steps.push('    mapped = sum;', '    return isFiniteVec2Compat(mapped);');
-  return steps.join('\n');
-}
-
-function buildSurfaceMathGLSL(appState, used) {
-  const has = id => !used.usedFids || used.usedFids.has(id);
-  const dynamic = buildDynamicAggregateGLSL(appState, fn => getWebGLFunctionIdShared(fn, true));
-  return `const int RIEMANN_SURFACE_ITERATION_LIMIT = ${iterLimit(appState)};
-${buildComplexMathLibraryGLSL(used)}
+function buildSurfaceMathGLSL(appState, isDynamic) {
+  const allFuncs = { usedFids: null, useZeta: true, useGamma: true, useBessel: true, usePoly: true };
+  const dynamic = isDynamic
+    ? buildDynamicAggregateGLSL(appState, fn => getWebGLFunctionIdShared(fn, true))
+    : { source: '' };
+  return `const int RIEMANN_SURFACE_MAX_ITER = ${DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH};
+${buildComplexMathLibraryGLSL(allFuncs)}
 ${DOMAIN_DYNAMICS_GLSL}
-${buildAlgebraicUniformDeclarations(appState)}
 bool pointTouchesActiveBranchCut(vec2 z, float branchCutWidth) {
   if (branchCutWidth <= 0.0) return false;
   vec2 ray = vec2(cos(u_branchCutAngle), sin(u_branchCutAngle));
@@ -222,75 +217,206 @@ bool complexPowRealOnSheet(vec2 z, float exponent, float branchIndex, float bran
   value = complexExp(vec2(exponent * lg.x, exponent * lg.y));
   return isFiniteVec2Compat(value);
 }
+${buildRiemannBytecodeEvaluatorGLSL()}
 bool evaluateBasicOnSheet(float functionId, vec2 z, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped) {
   float fId = floor(functionId + 0.5);
-  ${has(6) ? 'if (abs(fId - 6.0) < 0.5) return complexLnOnSheet(z, branchIndex, branchCutWidth, mapped);' : ''}
-  ${has(15) ? 'if (abs(fId - 15.0) < 0.5) return complexPowRealOnSheet(z, fracPower, branchIndex, branchCutWidth, mapped);' : ''}
-  ${has(18) ? 'if (abs(fId - 18.0) < 0.5) { float p = mod(abs(branchIndex), 2.0) < 0.5 ? 1.0 : -1.0; mapped = p * complexArcsin(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }' : ''}
-  ${has(19) ? 'if (abs(fId - 19.0) < 0.5) { mapped = complexArctan(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }' : ''}
-  ${has(21) ? 'if (abs(fId - 21.0) < 0.5) { mapped = complexLogGamma(z) + vec2(0.0, branchIndex * TWO_PI); return isFiniteVec2Compat(mapped); }' : ''}
-  ${has(22) ? 'if (abs(fId - 22.0) < 0.5) { mapped = complexMul(complexBesselJ(z, u_besselOrder), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), u_besselOrder))); return isFiniteVec2Compat(mapped); }' : ''}
+  if (abs(fId - 6.0) < 0.5) return complexLnOnSheet(z, branchIndex, branchCutWidth, mapped);
+  if (abs(fId - 15.0) < 0.5) return complexPowRealOnSheet(z, fracPower, branchIndex, branchCutWidth, mapped);
+  if (abs(fId - 18.0) < 0.5) { float p = mod(abs(branchIndex), 2.0) < 0.5 ? 1.0 : -1.0; mapped = p * complexArcsin(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }
+  if (abs(fId - 19.0) < 0.5) { mapped = complexArctan(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }
+  if (abs(fId - 21.0) < 0.5) { mapped = complexLogGamma(z) + vec2(0.0, branchIndex * TWO_PI); return isFiniteVec2Compat(mapped); }
+  if (abs(fId - 22.0) < 0.5) { mapped = complexMul(complexBesselJ(z, u_besselOrder), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), u_besselOrder))); return isFiniteVec2Compat(mapped); }
   return evaluateBasicFuncShared(fId, z, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
 }
 bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, float useTaylor, vec2 taylorCenter, int taylorOrder, vec2 taylorCoefficients[${TAYLOR_COEFFICIENT_COUNT}], out vec2 mapped) {
   if (useTaylor > 0.5) { mapped = evaluateTaylorSurface(z, taylorCenter, taylorOrder, taylorCoefficients); return isFiniteVec2Compat(mapped); }
   float fId = floor(functionId + 0.5);
   if (abs(fId - 17.0) < 0.5) return evaluateDynamicAggregateOnSheet(z, c, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
-  if (abs(fId - 16.0) < 0.5) {\n${buildAlgebraicBranchBody(appState)}\n  }
-  return evaluateBasicOnSheet(fId, z, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
+  bool isBc = abs(fId - 16.0) < 0.5;
+  int totalIters = isBc ? min(u_bcMeta.x, ${BC_LIMITS.MAX_OPS}) : 1;
+  vec2 acc = z;
+  vec2 zReg = z;
+  vec2 s0 = vec2(0.0); vec2 s1 = vec2(0.0); vec2 s2 = vec2(0.0); vec2 s3 = vec2(0.0);
+  vec2 s4 = vec2(0.0); vec2 s5 = vec2(0.0); vec2 s6 = vec2(0.0); vec2 s7 = vec2(0.0);
+  int sp = 0;
+  int hasAcc = isBc ? 0 : 1;
+  vec2 tmp = vec2(0.0);
+
+  for (int pc = 0; pc < ${BC_LIMITS.MAX_OPS}; pc++) {
+    if (pc >= totalIters) break;
+    float callFid = -1.0;
+    float callZetaCont = zetaCont;
+
+    if (!isBc) {
+      callFid = fId;
+    } else {
+      ivec4 inst = u_bcInstr[pc];
+      int op = inst.x;
+      int arg = inst.y;
+      if (op == ${BC_OP.PUSH_Z} || op == ${BC_OP.PUSH_C} || op == ${BC_OP.PUSH_CONST} || op == ${BC_OP.PUSH_Z_REG}) {
+        if (hasAcc == 1) {
+          if (sp == 0) s0 = acc;
+          else if (sp == 1) s1 = acc;
+          else if (sp == 2) s2 = acc;
+          else if (sp == 3) s3 = acc;
+          else if (sp == 4) s4 = acc;
+          else if (sp == 5) s5 = acc;
+          else if (sp == 6) s6 = acc;
+          else s7 = acc;
+          sp++;
+        }
+        if (op == ${BC_OP.PUSH_Z}) acc = z;
+        else if (op == ${BC_OP.PUSH_C}) acc = c;
+        else if (op == ${BC_OP.PUSH_Z_REG}) acc = zReg;
+        else acc = u_bcConst[clamp(arg, 0, ${BC_LIMITS.MAX_CONSTS - 1})].xy;
+        hasAcc = 1;
+      } else if (op == ${BC_OP.STORE_Z_REG}) {
+        zReg = acc;
+        if (sp > 0) {
+          sp--;
+          if (sp == 0) acc = s0;
+          else if (sp == 1) acc = s1;
+          else if (sp == 2) acc = s2;
+          else if (sp == 3) acc = s3;
+          else if (sp == 4) acc = s4;
+          else if (sp == 5) acc = s5;
+          else if (sp == 6) acc = s6;
+          else acc = s7;
+        } else {
+          hasAcc = 0;
+        }
+      } else if (op == ${BC_OP.ADD} || op == ${BC_OP.SUB} || op == ${BC_OP.MUL} || op == ${BC_OP.DIV} || op == ${BC_OP.POW_COMPLEX} || op == ${BC_OP.BESSEL_2}) {
+        sp--;
+        vec2 lhs = s0;
+        if (sp == 1) lhs = s1;
+        else if (sp == 2) lhs = s2;
+        else if (sp == 3) lhs = s3;
+        else if (sp == 4) lhs = s4;
+        else if (sp == 5) lhs = s5;
+        else if (sp == 6) lhs = s6;
+        else if (sp == 7) lhs = s7;
+        if (op == ${BC_OP.ADD}) acc = lhs + acc;
+        else if (op == ${BC_OP.SUB}) acc = lhs - acc;
+        else if (op == ${BC_OP.MUL}) acc = complexMul(lhs, acc);
+        else if (op == ${BC_OP.DIV}) {
+          if (dot(acc, acc) < 1.0e-20) return false;
+          acc = complexDiv(lhs, acc);
+        } else if (op == ${BC_OP.POW_COMPLEX}) {
+          if (abs(acc.y) < 1.0e-6) {
+            bool isInt = abs(acc.x - floor(acc.x + 0.5)) < 1.0e-6;
+            if (!complexPowRealOnSheet(lhs, acc.x, isInt ? 0.0 : branchIndex, isInt ? 0.0 : branchCutWidth, tmp)) return false;
+            acc = tmp;
+          } else {
+            if (!complexNaturalLnOnSheet(lhs, branchIndex, branchCutWidth, tmp)) return false;
+            acc = complexExp(complexMul(acc, tmp));
+          }
+        } else if (op == ${BC_OP.BESSEL_2}) {
+          acc = complexMul(complexBesselJ(acc, lhs), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), lhs)));
+        }
+      } else if (op == ${BC_OP.NEG}) {
+        acc = -acc;
+      } else if (op == ${BC_OP.SQ}) {
+        acc = complexMul(acc, acc);
+      } else if (op == ${BC_OP.RCP}) {
+        if (dot(acc, acc) < 1.0e-20) return false;
+        acc = complexDiv(vec2(1.0, 0.0), acc);
+      } else if (op == ${BC_OP.POW_INT}) {
+        acc = complexPowIntSimple(acc, arg);
+      } else if (op == ${BC_OP.COS}) { callFid = 1.0;
+      } else if (op == ${BC_OP.SIN}) { callFid = 2.0;
+      } else if (op == ${BC_OP.TAN}) { callFid = 3.0;
+      } else if (op == ${BC_OP.SEC}) { callFid = 4.0;
+      } else if (op == ${BC_OP.EXP_BASE}) { callFid = 5.0;
+      } else if (op == ${BC_OP.LN_CONFIG}) { callFid = 6.0;
+      } else if (op == ${BC_OP.MOBIUS}) { callFid = 8.0;
+      } else if (op == ${BC_OP.POLYNOMIAL}) { callFid = 9.0;
+      } else if (op == ${BC_OP.ZETA}) { callFid = 11.0; callZetaCont = 0.0;
+      } else if (op == ${BC_OP.ZETA_AC}) { callFid = 11.0; callZetaCont = 1.0;
+      } else if (op == ${BC_OP.SINH}) { callFid = 12.0;
+      } else if (op == ${BC_OP.TANH}) { callFid = 14.0;
+      } else if (op == ${BC_OP.POW_REAL_PARAM}) { callFid = 15.0;
+      } else if (op == ${BC_OP.ASIN}) { callFid = 18.0;
+      } else if (op == ${BC_OP.ATAN}) { callFid = 19.0;
+      } else if (op == ${BC_OP.GAMMA}) { callFid = 20.0;
+      } else if (op == ${BC_OP.LOGGAMMA}) { callFid = 21.0;
+      } else if (op == ${BC_OP.BESSEL}) { callFid = 22.0;
+      } else if (op == ${BC_OP.COSH}) {
+        acc = complexCosh(acc);
+      } else if (op == ${BC_OP.EXP}) {
+        acc = complexExp(acc);
+      } else if (op == ${BC_OP.SQRT}) {
+        if (!complexPowRealOnSheet(acc, 0.5, branchIndex, branchCutWidth, tmp)) return false;
+        acc = tmp;
+      } else if (op == ${BC_OP.CONJ}) {
+        acc = vec2(acc.x, -acc.y);
+      } else if (op == ${BC_OP.ABS}) {
+        acc = vec2(length(acc), 0.0);
+      } else if (op == ${BC_OP.RE}) {
+        acc = vec2(acc.x, 0.0);
+      } else if (op == ${BC_OP.IM}) {
+        acc = vec2(acc.y, 0.0);
+      } else if (op == ${BC_OP.ARG}) {
+        acc = vec2(atan(acc.y, acc.x), 0.0);
+      } else if (op == ${BC_OP.LN}) {
+        if (!complexNaturalLnOnSheet(acc, branchIndex, branchCutWidth, tmp)) return false;
+        acc = tmp;
+      } else if (op == ${BC_OP.TAYLOR}) {
+        acc = evaluateTaylorSurface(acc, taylorCenter, taylorOrder, taylorCoefficients);
+      }
+    }
+
+    if (callFid > 0.0) {
+      if (!evaluateBasicOnSheet(callFid, acc, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, callZetaCont, zetaRefl, fracPower, tmp)) return false;
+      acc = tmp;
+    }
+    if (hasAcc == 1 && !isFiniteVec2Compat(acc)) return false;
+  }
+  mapped = hasAcc == 1 ? acc : vec2(0.0);
+  return isFiniteVec2Compat(mapped);
 }
 bool evaluateSurfaceStage(vec2 z, vec2 c, int stage, int chainMode, float functionId, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, float useTaylor, vec2 taylorCenter, int taylorOrder, vec2 taylorCoefficients[${TAYLOR_COEFFICIENT_COUNT}], out vec2 mapped) {
-  if (chainMode == 2) {
-    mapped = u_chainSeed;
-    for (int i = 0; i < RIEMANN_SURFACE_ITERATION_LIMIT; i++) {
-      if (i >= stage) break;
-      if (!evaluateSurfaceBase(mapped, c, functionId, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, useTaylor, taylorCenter, taylorOrder, taylorCoefficients, mapped) || !isFiniteVec2Compat(mapped)) return false;
-    }
-    return isFiniteVec2Compat(mapped);
-  }
-  if (!evaluateSurfaceBase(z, c, functionId, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, useTaylor, taylorCenter, taylorOrder, taylorCoefficients, mapped)) return false;
-  for (int i = 1; i < RIEMANN_SURFACE_ITERATION_LIMIT; i++) {
-    if (i >= stage) break;
+  mapped = (chainMode == 2) ? u_chainSeed : z;
+  int totalIters = (chainMode == 2) ? stage : max(stage, 1);
+  for (int i = 0; i < RIEMANN_SURFACE_MAX_ITER; i++) {
+    if (i >= totalIters) break;
     if (!evaluateSurfaceBase(mapped, c, functionId, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, useTaylor, taylorCenter, taylorOrder, taylorCoefficients, mapped) || !isFiniteVec2Compat(mapped)) return false;
   }
   return isFiniteVec2Compat(mapped);
 }`;
 }
 
-function getProgramSignature(appState) {
-  if (!appState || typeof appState !== 'object') throw new TypeError('Riemann surface program generation requires application state.');
-  const algebraic = algebraicTermsArray(appState);
-  const algebraicZ = appState.algebraicChainingZExpr;
-  if (typeof algebraicZ !== 'string' || !algebraicZ.trim()) throw new Error('Riemann surface program generation requires an algebraic z expression.');
-  const algSig = `[${algebraic.map(t => {
-    if (!Array.isArray(t?.factors)) throw new Error('Riemann algebraic signature requires factor arrays.');
-    return `{"factors":[${t.factors.map(f => f?.func && f.func !== 'none' ? '{"active":true}' : '{"func":"none"}').join(',')}]}`;
-  }).join(',')}]`;
-  const dynSig = isDynamicAggregateGLSLActive(appState) ? dynamicAggregateGLSLSignature(appState) : '';
-  const fids = Array.from(determineUsedGLSLMathFunctions(appState).usedFids).sort((a, b) => a - b).join(',');
-  return `az:${algebraicZ}|a:${algSig}|d:${dynSig}|i:${iterLimit(appState)}|f[${fids}]`;
+export function getRiemannProgramSignature(appState = state) {
+  if (!appState || typeof appState !== 'object') {
+    throw new TypeError('Riemann surface program generation requires application state.');
+  }
+  if (isDynamicAggregateGLSLActive(appState)) {
+    return `RIEMANN_DYNAMIC:${dynamicAggregateGLSLSignature(appState)}`;
+  }
+  return UNIVERSAL_SIGNATURE;
 }
 
-function buildMathLibrary(appState, signature = getProgramSignature(appState)) {
+function buildMathLibrary(appState, signature = getRiemannProgramSignature(appState)) {
   const cached = SHADER_LIBRARY_CACHE.get(signature);
   if (cached) return cached;
-  return remember(SHADER_LIBRARY_CACHE, signature, buildSurfaceMathGLSL(appState, determineUsedGLSLMathFunctions(appState)), 256);
+  const isDynamic = signature !== UNIVERSAL_SIGNATURE;
+  return remember(SHADER_LIBRARY_CACHE, signature, buildSurfaceMathGLSL(appState, isDynamic), 32);
 }
 
 function buildVertexShader(appState, signature) {
-  return `precision highp float;
+  return `#version 300 es
+precision highp float;
 precision highp int;
-attribute vec2 a_grid;
+in vec2 a_grid;
 uniform vec4 u_viewBounds;
 uniform mat4 u_modelView;
 uniform mat4 u_projection;
 ${PACKED_SURFACE_UNIFORMS_GLSL}
-varying vec3 v_color;
-varying vec3 v_normal;
-varying vec3 v_viewPosition;
-varying float v_valid;
-varying vec2 v_z;
-varying float v_heightVal;
+out vec3 v_color;
+out vec3 v_normal;
+out vec3 v_viewPosition;
+out float v_valid;
+out vec2 v_z;
+out float v_heightVal;
 ${buildMathLibrary(appState, signature)}
 ${SURFACE_PALETTE_GLSL}
 float surfaceHeight(vec2 value) {
@@ -310,18 +436,24 @@ vec3 surfaceColor(vec2 value) {
 }
 bool mapSurfacePoint(vec2 z, out vec2 mapped, out float height) {
   if (pointTouchesActiveBranchCut(z, u_branchCutWidth)) return false;
-  bool ok;
-  if (u_derivativeMode > 0.5) {
-    float h = 1.0e-6 * max(1.0, max(abs(z.x), abs(z.y)));
-    vec2 rv = vec2(0.0); vec2 lv = vec2(0.0);
-    bool rOk = evaluateSurfaceStage(z + vec2(h, 0.0), z + vec2(h, 0.0), u_stage, u_chainMode, u_functionId, u_branchIndex, u_branchCutWidth, u_mobiusA, u_mobiusB, u_mobiusC, u_mobiusD, u_polyDegree, u_polyCoeffs, u_zetaContinuationEnabled, u_zetaReflectionBoundary, u_fracPower, u_useTaylor, u_taylorCenter, u_taylorOrder, u_taylorCoefficients, rv);
-    bool lOk = evaluateSurfaceStage(z - vec2(h, 0.0), z - vec2(h, 0.0), u_stage, u_chainMode, u_functionId, u_branchIndex, u_branchCutWidth, u_mobiusA, u_mobiusB, u_mobiusC, u_mobiusD, u_polyDegree, u_polyCoeffs, u_zetaContinuationEnabled, u_zetaReflectionBoundary, u_fracPower, u_useTaylor, u_taylorCenter, u_taylorOrder, u_taylorCoefficients, lv);
-    ok = rOk && lOk;
-    mapped = (rv - lv) / (2.0 * h);
-  } else {
-    ok = evaluateSurfaceStage(z, z, u_stage, u_chainMode, u_functionId, u_branchIndex, u_branchCutWidth, u_mobiusA, u_mobiusB, u_mobiusC, u_mobiusD, u_polyDegree, u_polyCoeffs, u_zetaContinuationEnabled, u_zetaReflectionBoundary, u_fracPower, u_useTaylor, u_taylorCenter, u_taylorOrder, u_taylorCoefficients, mapped);
+  float h = 1.0e-6 * max(1.0, max(abs(z.x), abs(z.y)));
+  vec2 rv = vec2(0.0);
+  bool deriv = u_derivativeMode > 0.5;
+  for (int d = 0; d < 2; d++) {
+    vec2 zArg = deriv ? (z + vec2(d == 0 ? h : -h, 0.0)) : z;
+    vec2 val = vec2(0.0);
+    bool ok = evaluateSurfaceStage(zArg, zArg, u_stage, u_chainMode, u_functionId, u_branchIndex, u_branchCutWidth, u_mobiusA, u_mobiusB, u_mobiusC, u_mobiusD, u_polyDegree, u_polyCoeffs, u_zetaContinuationEnabled, u_zetaReflectionBoundary, u_fracPower, u_useTaylor, u_taylorCenter, u_taylorOrder, u_taylorCoefficients, val);
+    if (!ok) return false;
+    if (!deriv) {
+      mapped = val;
+      break;
+    }
+    if (d == 0) {
+      rv = val;
+    } else {
+      mapped = (rv - val) / (2.0 * h);
+    }
   }
-  if (!ok) return false;
   height = clamp(surfaceHeight(mapped) / max(u_heightClip, 1.0e-4), -1.0, 1.0) * u_heightScale;
   return isFiniteFloatCompat(height);
 }
@@ -341,8 +473,18 @@ void main() {
 }
 
 function buildFragmentShader(appState, signature) {
-  const dynamicsEnabled = iterLimit(appState) > 1;
-  const dynamicsGLSL = dynamicsEnabled ? `${buildMathLibrary(appState, signature)}
+  return `#version 300 es
+precision highp float;
+precision highp int;
+${PACKED_SURFACE_UNIFORMS_GLSL}
+in vec3 v_color;
+in vec3 v_normal;
+in vec3 v_viewPosition;
+in float v_valid;
+in vec2 v_z;
+in float v_heightVal;
+out vec4 outColor;
+${buildMathLibrary(appState, signature)}
 ${SURFACE_PALETTE_GLSL}
 vec4 applySurfaceTone(vec3 baseColor, float lightnessBase, float bf) {
   float l = clamp((0.5 + (lightnessBase - 0.5) * u_domainContrast) * u_domainBrightness * bf, 0.05, 0.95);
@@ -367,7 +509,7 @@ vec4 iteratedDynamicsColor(vec2 param, int chainMode, float bf) {
   vec2 cur = chainMode == 2 ? u_chainSeed : param, lastF = cur, ev = cur;
   float si = float(u_chainCount), ei = float(u_chainCount);
   bool escaped = false, converged = false;
-  for (int i = 0; i < RIEMANN_SURFACE_ITERATION_LIMIT; i++) {
+  for (int i = 0; i < RIEMANN_SURFACE_MAX_ITER; i++) {
     if (i >= u_chainCount) break;
     vec2 nxt = vec2(0.0);
     bool ok = evaluateSurfaceBase(cur, param, u_functionId, u_branchIndex, u_branchCutWidth, u_mobiusA, u_mobiusB, u_mobiusC, u_mobiusD, u_polyDegree, u_polyCoeffs, u_zetaContinuationEnabled, u_zetaReflectionBoundary, u_fracPower, u_useTaylor, u_taylorCenter, u_taylorOrder, u_taylorCoefficients, nxt);
@@ -387,19 +529,7 @@ vec4 iteratedDynamicsColor(vec2 param, int chainMode, float bf) {
     if (converged) return dynamicsPhaseEventColor(ev, convergenceIntensity(ei), bf);
   }
   return dynamicsValueColor(cur, bf);
-}` : '';
-
-  return `#extension GL_OES_standard_derivatives : enable
-precision highp float;
-precision highp int;
-${PACKED_SURFACE_UNIFORMS_GLSL}
-varying vec3 v_color;
-varying vec3 v_normal;
-varying vec3 v_viewPosition;
-varying float v_valid;
-varying vec2 v_z;
-varying float v_heightVal;
-${dynamicsGLSL}
+}
 vec3 shadeSurface(vec3 color, vec3 normal, vec3 vp) {
   vec3 albedo = max(color, vec3(0.0)), viewDir = normalize(-vp);
   vec3 keyDir = vec3(0.565685, 0.707107, 0.424264), fillDir = vec3(-0.588348, 0.196116, -0.784465);
@@ -413,9 +543,11 @@ vec3 shadeSurface(vec3 color, vec3 normal, vec3 vp) {
 }
 void main() {
   if (v_valid < 0.995) discard;
-  if (u_wirePass > 0.5) { gl_FragColor = vec4(mix(v_color, vec3(0.92, 0.88, 1.0), 0.7), 0.42); return; }
+  if (u_wirePass > 0.5) { outColor = vec4(mix(v_color, vec3(0.92, 0.88, 1.0), 0.7), 0.42); return; }
   vec3 baseColor = v_color;
-  ${dynamicsEnabled ? 'if (u_orbitColoringMode != 0 && (u_chainMode == 1 || u_chainMode == 2)) baseColor = iteratedDynamicsColor(v_z, u_chainMode, 1.0).rgb;' : ''}
+  if (u_chainCount > 1 && u_orbitColoringMode != 0 && (u_chainMode == 1 || u_chainMode == 2)) {
+    baseColor = iteratedDynamicsColor(v_z, u_chainMode, 1.0).rgb;
+  }
   vec3 n = normalize(cross(dFdx(v_viewPosition), dFdy(v_viewPosition)));
   if (dot(n, normalize(v_normal)) < 0.0) n = -n;
   vec3 finalColor = shadeSurface(baseColor, n, v_viewPosition);
@@ -427,13 +559,20 @@ void main() {
       finalColor = mix(finalColor, vec3(0.06), (1.0 - smoothstep(max(0.0, u_contourThickness - 0.75), u_contourThickness + 0.75, dist)) * 0.55);
     }
   }
-  gl_FragColor = vec4(finalColor, 0.88);
+  outColor = vec4(finalColor, 0.88);
 }`;
 }
 
-const CONTINUATION_VS = `precision highp float; attribute vec3 a_position; uniform mat4 u_modelView; uniform mat4 u_projection;
+const CONTINUATION_VS = `#version 300 es
+precision highp float;
+in vec3 a_position;
+uniform mat4 u_modelView;
+uniform mat4 u_projection;
 void main() { gl_Position = u_projection * u_modelView * vec4(a_position, 1.0); gl_PointSize = 6.0; }`;
-const CONTINUATION_FS = `precision highp float; void main() { gl_FragColor = vec4(0.133, 0.827, 0.933, 1.0); }`;
+const CONTINUATION_FS = `#version 300 es
+precision highp float;
+out vec4 outColor;
+void main() { outColor = vec4(0.133, 0.827, 0.933, 1.0); }`;
 
 function writeModelViewMatrix(out, cam) {
   const cx = Math.cos(cam.rotX), sx = Math.sin(cam.rotX), cy = Math.cos(cam.rotY), sy = Math.sin(cam.rotY);
@@ -487,17 +626,25 @@ class RiemannSurfaceRenderer {
     const canvas = document.createElement('canvas');
     canvas.className = 'riemann-surface-canvas hidden';
     canvas.setAttribute('aria-label', 'Interactive GPU Riemann surface');
-    const gl = canvas.getContext('webgl', { antialias: true, alpha: false, depth: true, premultipliedAlpha: false, powerPreference: 'high-performance' });
-    if (!gl) throw new Error('WebGL context unavailable for Riemann surface.');
-    gl.getExtension('OES_standard_derivatives');
-    this.uint32Indices = Boolean(gl.getExtension('OES_element_index_uint'));
+    const gl = canvas.getContext('webgl2', {
+      antialias: true,
+      alpha: false,
+      depth: true,
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: true,
+      powerPreference: 'high-performance'
+    });
+    if (!gl) throw new Error('WebGL2 context unavailable for Riemann surface.');
     baseCanvas.parentElement.appendChild(canvas);
 
     this.baseCanvas = baseCanvas;
     this.canvas = canvas;
     this.gl = gl;
-    this.programCache = new Map();
+    this.pipeline = new WebGLProgramPipeline(gl);
     this.meshCache = new Map();
+    this.bcUboBuf = new ArrayBuffer(RIEMANN_BC_UBO_BYTES);
+    this.bcUboI32 = new Int32Array(this.bcUboBuf);
+    this.bcUboF32 = new Float32Array(this.bcUboBuf);
     this.modelViewMatrix = new Float32Array(16);
     this.projectionMatrix = new Float32Array(16);
     this.polyCoeffData = new Float32Array(22);
@@ -516,7 +663,7 @@ class RiemannSurfaceRenderer {
     this.#installEvents();
     if (!this.#rebuildProgram()) {
       this.dispose();
-      throw new Error('Failed to compile initial Riemann surface WebGL program.');
+      throw new Error('Failed to compile initial Riemann surface WebGL2 program.');
     }
   }
 
@@ -556,8 +703,7 @@ class RiemannSurfaceRenderer {
     this.#on(this.canvas, 'webglcontextlost', e => { e.preventDefault(); this.contextLost = true; this.hide(); });
     this.#on(this.canvas, 'webglcontextrestored', () => {
       this.contextLost = false;
-      this.gl.getExtension('OES_standard_derivatives');
-      this.uint32Indices = Boolean(this.gl.getExtension('OES_element_index_uint'));
+      this.pipeline = new WebGLProgramPipeline(this.gl);
       this.#resetGpuState();
       if (state.riemannSurfaceEnabled && this.lastOptions) {
         this.show();
@@ -567,8 +713,13 @@ class RiemannSurfaceRenderer {
   }
 
   #resetGpuState() {
+    const gl = this.gl;
     this.meshCache.clear();
-    this.programCache.clear();
+    this.pipeline?.dispose();
+    this.pipeline = new WebGLProgramPipeline(gl);
+    this.bcUbo = gl.createBuffer();
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.bcUbo);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.bcUboBuf, gl.DYNAMIC_DRAW);
     this.program = this.locations = this.mesh = null;
     this.continuationProgram = this.continuationLocations = this.continuationBuffer = null;
     this.drawStateConfigured = false;
@@ -577,24 +728,29 @@ class RiemannSurfaceRenderer {
     this.viewportWidth = this.viewportHeight = 0;
   }
 
-  #rebuildProgram(signature = getProgramSignature(state)) {
+  #buildLocations(gl, program) {
+    const blockIdx = gl.getUniformBlockIndex(program, 'RiemannBytecodeBlock');
+    if (blockIdx !== gl.INVALID_INDEX) {
+      gl.uniformBlockBinding(program, blockIdx, 0);
+    }
+    const locations = { aGrid: gl.getAttribLocation(program, 'a_grid') };
+    for (const [k, name] of Object.entries(UNIFORM_NAMES)) {
+      locations[k] = gl.getUniformLocation(program, name);
+    }
+    locations.uPolyCoeffs = gl.getUniformLocation(program, 'u_polyCoeffs[0]');
+    locations.uTaylorCoefficients = gl.getUniformLocation(program, 'u_taylorCoefficients[0]');
+    return { program, locations };
+  }
+
+  #rebuildProgram(signature = getRiemannProgramSignature(state)) {
     const gl = this.gl;
     if (this.contextLost || gl.isContextLost()) { this.contextLost = true; return false; }
-    let entry = this.programCache.get(signature);
-    if (!entry) {
-      const program = createWebGLProgramShared(gl, buildVertexShader(state, signature), buildFragmentShader(state, signature));
-      if (!program) return false;
-      const locations = { aGrid: gl.getAttribLocation(program, 'a_grid') };
-      for (const [k, name] of Object.entries(UNIFORM_NAMES)) locations[k] = gl.getUniformLocation(program, name);
-      locations.uPolyCoeffs = gl.getUniformLocation(program, 'u_polyCoeffs[0]');
-      locations.uTaylorCoefficients = gl.getUniformLocation(program, 'u_taylorCoefficients[0]');
-      locations.algebraicTerms = algebraicTermsArray(state).map((t, ti) => ({
-        coeff: gl.getUniformLocation(program, `u_algTermCoeff_${ti}`),
-        factors: t.factors.map((f, fi) => f?.func && f.func !== 'none' ? gl.getUniformLocation(program, `u_algFactorInfo_${ti}_${fi}`) : null)
-      }));
-      entry = { program, locations };
-      this.programCache.set(signature, entry);
-    }
+    const entry = this.pipeline.getOrCompileSync(
+      signature,
+      () => [buildVertexShader(state, signature), buildFragmentShader(state, signature)],
+      (ctx, prog) => this.#buildLocations(ctx, prog)
+    );
+    if (!entry) return false;
     this.program = entry.program;
     this.locations = entry.locations;
     this.programSignature = signature;
@@ -604,8 +760,11 @@ class RiemannSurfaceRenderer {
   }
 
   #ensureMesh() {
-    const requested = clamp(LIMITS.resolutionBase + requireInteger(state.riemannSurfaceResolution, 'Riemann surface resolution') * LIMITS.resolutionScale, LIMITS.minResolution, LIMITS.maxResolution);
-    const res = this.uint32Indices ? requested : Math.min(requested, LIMITS.uint16MaxResolution);
+    const res = clamp(
+      LIMITS.resolutionBase + requireInteger(state.riemannSurfaceResolution, 'Riemann surface resolution') * LIMITS.resolutionScale,
+      LIMITS.minResolution,
+      LIMITS.maxResolution
+    );
     if (this.mesh?.resolution === res) return true;
     let mesh = this.meshCache.get(res);
     if (!mesh) {
@@ -623,9 +782,15 @@ class RiemannSurfaceRenderer {
       const lb = upload(gl.ELEMENT_ARRAY_BUFFER, lines);
       if (!vb || !tb || !lb) { gl.deleteBuffer(vb); gl.deleteBuffer(tb); gl.deleteBuffer(lb); return false; }
       mesh = {
-        resolution: res, invResolution: 1 / res, vertexBuffer: vb, triangleBuffer: tb, lineBuffer: lb,
-        triangleCount: triangles.length, triangleIndexType: triangles instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
-        lineCount: lines.length, lineIndexType: lines instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT
+        resolution: res,
+        invResolution: 1 / res,
+        vertexBuffer: vb,
+        triangleBuffer: tb,
+        lineBuffer: lb,
+        triangleCount: triangles.length,
+        triangleIndexType: triangles instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+        lineCount: lines.length,
+        lineIndexType: lines instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT
       };
       this.meshCache.set(res, mesh);
     }
@@ -652,12 +817,42 @@ class RiemannSurfaceRenderer {
     return true;
   }
 
+  #uploadBytecodeUbo() {
+    if (state.currentFunction !== 'algebraic_chaining' || isDynamicAggregateGLSLActive(state)) {
+      return;
+    }
+    const bc = compileStateToBytecode(state, { taylorActive: false });
+    this.bcUboI32[RIEMANN_BC_OFF.META] = bc.opCount;
+    this.bcUboI32[RIEMANN_BC_OFF.META + 1] = bc.constCount;
+    this.bcUboI32[RIEMANN_BC_OFF.META + 2] = 0;
+    this.bcUboI32[RIEMANN_BC_OFF.META + 3] = 0;
+    for (let i = 0; i < bc.opCount; i++) {
+      const base = RIEMANN_BC_OFF.INSTR + i * 4;
+      this.bcUboI32[base] = bc.ops[i];
+      this.bcUboI32[base + 1] = bc.args[i];
+      this.bcUboI32[base + 2] = 0;
+      this.bcUboI32[base + 3] = 0;
+    }
+    for (let i = 0; i < bc.constCount; i++) {
+      const base = RIEMANN_BC_OFF.CONST + i * 4;
+      this.bcUboF32[base] = bc.constRe[i];
+      this.bcUboF32[base + 1] = bc.constIm[i];
+      this.bcUboF32[base + 2] = 0;
+      this.bcUboF32[base + 3] = 0;
+    }
+    const gl = this.gl;
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.bcUbo);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.bcUboBuf);
+  }
+
   #setUniforms(options) {
     const { gl, locations: loc, mesh } = this;
     requireVisibleViewport(zPlaneParams, 'Riemann surface viewport');
     const [xMin, xMax] = zPlaneParams.currentVisXRange;
     const [yMin, yMax] = zPlaneParams.currentVisYRange;
     this.branchCutScale = Math.min(Math.abs(xMax - xMin), Math.abs(yMax - yMin)) * mesh.invResolution * LIMITS.branchCutPixels;
+
+    this.#uploadBytecodeUbo();
 
     gl.uniform4f(loc.uViewBounds, xMin, xMax, yMin, yMax);
     if (this.forceUniformRefresh || this.modelViewDirty) {
@@ -669,7 +864,13 @@ class RiemannSurfaceRenderer {
       this.projectionDirty = false;
     }
 
-    gl.uniform4f(loc.uFunctionParams, getWebGLFunctionIdShared(state.currentFunction), state.zetaContinuationEnabled ? 1 : 0, ZETA_REFLECTION_POINT_RE, requireFiniteNumber(state.fractionalPowerN, 'Riemann fractional power'));
+    gl.uniform4f(
+      loc.uFunctionParams,
+      getWebGLFunctionIdShared(state.currentFunction),
+      state.zetaContinuationEnabled ? 1 : 0,
+      ZETA_REFLECTION_POINT_RE,
+      requireFiniteNumber(state.fractionalPowerN, 'Riemann fractional power')
+    );
     const expB = requireFiniteComplex(state.expBase, 'Riemann exponential base');
     const logB = requireFiniteComplex(state.logBase, 'Riemann logarithm base');
     const besO = requireFiniteComplex(state.besselOrder, 'Riemann Bessel order');
@@ -678,8 +879,10 @@ class RiemannSurfaceRenderer {
     gl.uniform2f(loc.uBesselOrder, besO.re, besO.im);
     gl.uniform1f(loc.uBranchCutAngle, requireFiniteNumber(state.branchCutAngle, 'Riemann branch-cut angle'));
 
-    const mA = requireFiniteComplex(state.mobiusA, 'Riemann Möbius a'), mB = requireFiniteComplex(state.mobiusB, 'Riemann Möbius b');
-    const mC = requireFiniteComplex(state.mobiusC, 'Riemann Möbius c'), mD = requireFiniteComplex(state.mobiusD, 'Riemann Möbius d');
+    const mA = requireFiniteComplex(state.mobiusA, 'Riemann Möbius a');
+    const mB = requireFiniteComplex(state.mobiusB, 'Riemann Möbius b');
+    const mC = requireFiniteComplex(state.mobiusC, 'Riemann Möbius c');
+    const mD = requireFiniteComplex(state.mobiusD, 'Riemann Möbius d');
     gl.uniform4f(loc.uMobiusAB, mA.re, mA.im, mB.re, mB.im);
     gl.uniform4f(loc.uMobiusCD, mC.re, mC.im, mD.re, mD.im);
 
@@ -693,17 +896,6 @@ class RiemannSurfaceRenderer {
       this.polyCoeffData[i * 2 + 1] = c.im;
     }
     if (loc.uPolyCoeffs) gl.uniform2fv(loc.uPolyCoeffs, this.polyCoeffData);
-
-    const terms = algebraicTermsArray(state);
-    loc.algebraicTerms.forEach((tLoc, ti) => {
-      const coeff = requireFiniteComplex(terms[ti]?.coeff, `Riemann algebraic coefficient ${ti}`);
-      if (tLoc.coeff) gl.uniform2f(tLoc.coeff, coeff.re, coeff.im);
-      tLoc.factors.forEach((fLoc, fi) => {
-        if (!fLoc) return;
-        const f = terms[ti].factors[fi];
-        gl.uniform4f(fLoc, algFnId(f?.func), algFnId(f?.chainedFunc), requireFiniteNumber(f?.power, `Riemann algebraic factor ${ti}:${fi} power`), algFlags(f));
-      });
-    });
 
     const tOrder = requireInteger(state.taylorSeriesOrder, 'Riemann Taylor order');
     if (tOrder < 0 || tOrder > TAYLOR_MAX_ORDER) throw new Error(`Riemann Taylor order must be between zero and ${TAYLOR_MAX_ORDER}.`);
@@ -797,7 +989,7 @@ class RiemannSurfaceRenderer {
     this.boundGridMesh = this.boundGridProgram = null;
   }
 
-  draw(options = this.lastOptions, signature = getProgramSignature(state)) {
+  draw(options = this.lastOptions, signature = getRiemannProgramSignature(state)) {
     if (!options || !this.visible) return false;
     if (this.contextLost || this.gl.isContextLost()) { this.contextLost = true; return false; }
     this.lastOptions = options;
@@ -879,8 +1071,8 @@ class RiemannSurfaceRenderer {
     const gl = this.gl;
     this.meshCache.forEach(m => { gl.deleteBuffer(m.vertexBuffer); gl.deleteBuffer(m.triangleBuffer); gl.deleteBuffer(m.lineBuffer); });
     this.meshCache.clear();
-    this.programCache.forEach(e => gl.deleteProgram(e.program));
-    this.programCache.clear();
+    this.pipeline?.dispose();
+    if (this.bcUbo) gl.deleteBuffer(this.bcUbo);
     if (this.continuationProgram) gl.deleteProgram(this.continuationProgram);
     if (this.continuationBuffer) gl.deleteBuffer(this.continuationBuffer);
     this.canvas.remove();
@@ -905,7 +1097,7 @@ if (typeof window !== 'undefined') {
 
 export function renderRiemannSurface(baseCanvas, options = {}) {
   if (!baseCanvas) throw new Error('Riemann surface rendering requires a target canvas.');
-  const signature = getProgramSignature(state);
+  const signature = getRiemannProgramSignature(state);
   if (isDynamicAggregateGLSLActive(state)) {
     let valid = DYNAMIC_VALIDATION_CACHE.get(signature);
     if (valid === undefined) {

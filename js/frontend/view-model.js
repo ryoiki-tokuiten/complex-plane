@@ -705,7 +705,7 @@ function updateTitlesAndGlobalUI() {
         setHidden('domainColoringOptionsDiv', !state.domainColoringEnabled && state.contextMenuPanel !== 'domain');
         setHidden('orbitColoringModeGroup', !(state.domainColoringEnabled && state.chainingEnabled));
         setValue('orbitColoringModeSelect', normalizeOrbitColoringMode(state.orbitColoringMode));
-        setValue('domainResScaleSelect', String(state.domainResScale || 2));
+        setValue('domainResScaleSelect', String(state.domainResScale || 1.5));
         setChecked('domainShowModulusCb', state.domainShowModulus !== false);
         setChecked('domainShowPhaseCb', Boolean(state.domainShowPhase));
         setChecked('showDomainColoringKeyCb', state.domainColoringKeyVisible);

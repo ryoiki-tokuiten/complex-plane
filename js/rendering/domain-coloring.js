@@ -2,9 +2,17 @@ import bendEngine from './bend_engine.mjs';
 import { state, context, subscribeState, zPlaneParams } from '../store/state.js';
 import { domainPalettes, getDomainPaletteStops } from '../constants/domain-palettes.js';
 import { parseExpression } from '../math/expression/parser.js';
+import {
+    BC_OP,
+    BC_LIMITS,
+    compileAstToBytecode,
+    compileStateToBytecode,
+    bytecodeSignature
+} from '../math/expression/gpu-bytecode.js';
 import { computeTaylorSeriesCoefficients } from '../native/map-runtime.js';
 import { requireFiniteNumber } from '../utils/numeric-contracts.js';
 import { requestDomainRedraw } from './redraw-scheduler.js';
+import { WebGLProgramPipeline } from './webgl-shared.js';
 
 // ============================================================================
 // 1. 384-BIT / 115-DIGIT DETACHED-EXPONENT BIGINT + 96-BIT QUAD-SINGLE CAMERA
@@ -128,21 +136,6 @@ export function glslFloat(v) {
     return s.includes('.') || s.includes('e') || s.includes('E') ? s : `${s}.0`;
 }
 
-export function qsVec4Literal(val) {
-    const q = splitDoubleToQS(val);
-    return `vec4(${glslFloat(q[0])}, ${glslFloat(q[1])}, ${glslFloat(q[2])}, ${glslFloat(q[3])})`;
-}
-
-export function cqsRealLiteral(val) {
-    return `cqs(${qsVec4Literal(val)}, vec4(0.0))`;
-}
-
-export function cqsComplexLiteral(re, im) {
-    const qr = splitDoubleToQS(re);
-    const qi = splitDoubleToQS(im);
-    return `cqs(vec4(${glslFloat(qr[0])}, ${glslFloat(qr[1])}, ${glslFloat(qr[2])}, ${glslFloat(qr[3])}), vec4(${glslFloat(qi[0])}, ${glslFloat(qi[1])}, ${glslFloat(qi[2])}, ${glslFloat(qi[3])}))`;
-}
-
 const _splitBufF32 = new Float32Array(1);
 const _splitBufU32 = new Uint32Array(_splitBufF32.buffer);
 function preSplitVec3GLSL(v0, v1, v2) {
@@ -185,6 +178,7 @@ export const GLSL_CDS_CORE = `
   const float PI = 3.14159265358979323846;
   const float TAU = 6.28318530717958647692;
   uniform float u_zero;
+  uniform uint u_zeroBits;
 
   const vec4 QS_ONE       = vec4(1.0, 0.0, 0.0, 0.0);
   const vec4 QS_PIO2      = vec4(1.5707963705062866, -4.371138828673793e-8, -1.7288452101912154e-15, -2.21341947e-23);
@@ -235,17 +229,17 @@ export const GLSL_CDS_CORE = `
   }
 
   float fence1(float x) {
-    return x + u_zero;
+    return uintBitsToFloat(floatBitsToUint(x) ^ u_zeroBits);
   }
 
   vec3 fence3(vec3 x) {
-    return x + u_zero;
+    return uintBitsToFloat(floatBitsToUint(x) ^ uvec3(u_zeroBits));
   }
 
   void two_sum(float a, float b, out float s, out float e) {
     s = fence1(a + b);
     float v = fence1(s - a);
-    e = (a - fence1(s - v)) + (b - v);
+    e = uintBitsToFloat(floatBitsToUint(a - fence1(s - v)) ^ u_zeroBits) + uintBitsToFloat(floatBitsToUint(b - v) ^ u_zeroBits);
   }
 
   void split1(float a, out float hi, out float lo) {
@@ -266,29 +260,6 @@ export const GLSL_CDS_CORE = `
     err = e3 + al * bl;
   }
 
-  void two_prod(float a, float b, out float p, out float err) {
-    float ah, al, bh, bl;
-    split1(a, ah, al);
-    split1(b, bh, bl);
-    tp_fast(a, ah, al, b, bh, bl, p, err);
-  }
-
-  // Law 45: 6-Pass Zero-Hole-Safe Knuth-Exact Hida-Li-Bailey 4-Limb Renormalization
-  vec4 qs_renorm(vec4 c) {
-    float s2, t3, s1, t2, r0, t1;
-    two_sum(c.z, c.w, s2, t3);
-    two_sum(c.y, s2, s1, t2);
-    two_sum(c.x, s1, r0, t1);
-
-    float u1, e2, u2, e3, r1, d2;
-    two_sum(t1, t2, u1, e2);
-    two_sum(e2, t3, u2, e3);
-    two_sum(u1, u2, r1, d2);
-    float r2 = fence1(d2 + e3);
-    float r3 = e3 - fence1(r2 - d2);
-    return vec4(r0, r1, r2, r3);
-  }
-
   // Fast 2-Pass Pre-Ordered Limb Renormalization (10 ops vs 14 ops when |c0| >= |c1| >= |c2| >= |c3|)
   vec4 qs_renorm_fast(float c0, float c1, float c2, float c3) {
     float s2, t3, s1, t2, r0, t1, u1, e2, u2, e3, r1, d2;
@@ -302,9 +273,6 @@ export const GLSL_CDS_CORE = `
     float r3 = e3 - fence1(r2 - d2);
     return vec4(r0, r1, r2, r3);
   }
-
-  vec4 qs_set(float a) { return vec4(a, 0.0, 0.0, 0.0); }
-  vec4 qs_neg(vec4 a)  { return -a; }
 
   vec4 qs_add(vec4 a, vec4 b) {
     float s0, e0, s1, e1, s2, e2;
@@ -520,41 +488,6 @@ export const GLSL_CDS_CORE = `
     return qs_sum_sq_presplit(a, ah, al, b, bh, bl);
   }
 
-  vec4 qs_diff_sq_presplit(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl) {
-    float a00, ae00, a01, ae01, a02, ae02, a11, ae11;
-    tp_fast(a.x, ah.x, al.x, a.x, ah.x, al.x, a00, ae00);
-    tp_fast(a.x, ah.x, al.x, a.y, ah.y, al.y, a01, ae01);
-    tp_fast(a.x, ah.x, al.x, a.z, ah.z, al.z, a02, ae02);
-    tp_fast(a.y, ah.y, al.y, a.y, ah.y, al.y, a11, ae11);
-
-    float b00, be00, b01, be01, b02, be02, b11, be11;
-    tp_fast(b.x, bh.x, bl.x, b.x, bh.x, bl.x, b00, be00);
-    tp_fast(b.x, bh.x, bl.x, b.y, bh.y, bl.y, b01, be01);
-    tp_fast(b.x, bh.x, bl.x, b.z, bh.z, bl.z, b02, be02);
-    tp_fast(b.y, bh.y, bl.y, b.y, bh.y, bl.y, b11, be11);
-
-    float s0, e0, u1a, c1a, u1b, c1b, u1c, c1c, t1, c1d;
-    two_sum(a00, -b00, s0, e0);
-    two_sum(2.0 * a01, -2.0 * b01, u1a, c1a);
-    two_sum(ae00, -be00, u1b, c1b);
-    two_sum(u1a, u1b, u1c, c1c);
-    two_sum(u1c, e0, t1, c1d);
-
-    float u2a, c2a, u2b, c2b, u2c, c2c, c1s1, ec1s1, c1s2, ec1s2, c1all, ec1all, m2a, em2a, m2b, em2b, t2, em2c;
-    two_sum(2.0 * a02, -2.0 * b02, u2a, c2a);
-    two_sum(a11, -b11, u2b, c2b);
-    two_sum(2.0 * ae01, -2.0 * be01, u2c, c2c);
-    two_sum(c1a, c1b, c1s1, ec1s1);
-    two_sum(c1c, c1d, c1s2, ec1s2);
-    two_sum(c1s1, c1s2, c1all, ec1all);
-    two_sum(u2a, u2b, m2a, em2a);
-    two_sum(u2c, c1all, m2b, em2b);
-    two_sum(m2a, m2b, t2, em2c);
-
-    float t3 = 2.0 * (a.x * a.w + a.y * a.z + ae02 - b.x * b.w - b.y * b.z - be02) + ae11 - be11 + c2a + c2b + c2c + ec1s1 + ec1s2 + ec1all + em2a + em2b + em2c;
-    return qs_renorm_fast(s0, t1, t2, t3);
-  }
-
   vec4 qs_mul_f_presplit(vec4 a, vec3 ah, vec3 al, float b) {
     float bh, bl;
     split1(b, bh, bl);
@@ -574,55 +507,6 @@ export const GLSL_CDS_CORE = `
     vec3 ah, al;
     split3(a.xyz, ah, al);
     return qs_mul_f_presplit(a, ah, al, b);
-  }
-
-  vec4 qs_div(vec4 a, vec4 b) {
-    float yn = 1.0 / b.x;
-    vec3 bh, bl;
-    split3(b.xyz, bh, bl);
-    float q0 = a.x * yn;
-    float q0h, q0l, p0, e0, p1, e1, p2, e2;
-    split1(q0, q0h, q0l);
-    tp_fast(b.x, bh.x, bl.x, q0, q0h, q0l, p0, e0);
-    tp_fast(b.y, bh.y, bl.y, q0, q0h, q0l, p1, e1);
-    tp_fast(b.z, bh.z, bl.z, q0, q0h, q0l, p2, e2);
-
-    float d0 = fence1(a.x - p0);
-    float d1, d1e, d2, d2e;
-    two_sum(a.y, -p1, d1, d1e);
-    two_sum(a.z, -p2, d2, d2e);
-    float m1, m1e, m2, m2e, n1, n1e, m2s, m2se, r0a, r1a, r1b, r2a, r0, rt1, r1, r2;
-    two_sum(d1, -e0, m1, m1e);
-    two_sum(d0, m1, r0a, r1a);
-    two_sum(d2, -e1, m2, m2e);
-    two_sum(d1e, m1e, n1, n1e);
-    two_sum(m2, n1, m2s, m2se);
-    two_sum(r1a, m2s, r1b, r2a);
-    float r2b = r2a + (a.w - b.w * q0 - e2 + d2e + m2e + n1e + m2se);
-    two_sum(r0a, r1b, r0, rt1);
-    two_sum(rt1, r2b, r1, r2);
-
-    float q1 = r0 * yn;
-    float q1h, q1l, g0, ge0, g1, ge1;
-    split1(q1, q1h, q1l);
-    tp_fast(b.x, bh.x, bl.x, q1, q1h, q1l, g0, ge0);
-    tp_fast(b.y, bh.y, bl.y, q1, q1h, q1l, g1, ge1);
-    float h0 = fence1(r0 - g0);
-    float s1, s1e, u0, u0e, r1_0a, r1_1a, r1_0, r1_1;
-    two_sum(r1, -g1, s1, s1e);
-    two_sum(h0, s1, u0, u0e);
-    two_sum(u0, -ge0, r1_0a, r1_1a);
-    float r1_1b = r1_1a + (r2 - b.z * q1 + s1e - ge1 + u0e);
-    two_sum(r1_0a, r1_1b, r1_0, r1_1);
-
-    float q2 = r1_0 * yn;
-    float q2h, q2l, m0, me0;
-    split1(q2, q2h, q2l);
-    tp_fast(b.x, bh.x, bl.x, q2, q2h, q2l, m0, me0);
-    float k0 = fence1(r1_0 - m0);
-    float r2_top = k0 + (r1_1 - b.y * q2 - me0);
-    float q3 = r2_top * yn;
-    return qs_renorm_fast(q0, q1, q2, q3);
   }
 
   vec4 qs_rcp(vec4 b) {
@@ -738,11 +622,7 @@ export const GLSL_CDS_CORE = `
     return cqs(qs_add_f(a, z.re), z.im);
   }
 
-  cqs cds_add_re(cqs z, vec4 a) {
-    return cqs(qs_add(z.re, a), z.im);
-  }
-
-  // Law 73: Fused Single-Renorm Complex Multiplication (eliminates 4 intermediate qs_renorm_fast passes)
+  // Fused Single-Renorm Complex Multiplication (eliminates 4 intermediate qs_renorm_fast passes)
   cqs cds_mul(cqs a, cqs b) {
     vec3 arh, arl, aih, ail, brh, brl, bih, bil;
     split3(a.re.xyz, arh, arl);
@@ -755,45 +635,7 @@ export const GLSL_CDS_CORE = `
     );
   }
 
-  cqs cds_mul_presplit_lhs(cqs a, vec3 arh, vec3 arl, vec3 aih, vec3 ail, cqs b) {
-    vec3 brh, brl, bih, bil;
-    split3(b.re.xyz, brh, brl);
-    split3(b.im.xyz, bih, bil);
-    return cqs(
-      qs_sub_mul_presplit(a.re, arh, arl, b.re, brh, brl, a.im, aih, ail, b.im, bih, bil),
-      qs_add_mul_pair_presplit(a.re, arh, arl, b.im, bih, bil, a.im, aih, ail, b.re, brh, brl)
-    );
-  }
-
-  cqs cds_sq_presplit(cqs z, vec3 xh, vec3 xl, vec3 yh, vec3 yl) {
-    return cqs(
-      qs_diff_sq_presplit(z.re, xh, xl, z.im, yh, yl),
-      qs_mul_presplit_both(z.re, xh, xl, z.im, yh, yl) * 2.0
-    );
-  }
-
-  cqs cds_sq(cqs z) {
-    vec3 xh, xl, yh, yl;
-    split3(z.re.xyz, xh, xl);
-    split3(z.im.xyz, yh, yl);
-    return cds_sq_presplit(z, xh, xl, yh, yl);
-  }
-
-  cqs cds_mul_f(cqs a, float s) {
-    return cqs(qs_mul_f(a.re, s), qs_mul_f(a.im, s));
-  }
-
-  cqs cds_mul_qs_presplit(cqs a, vec4 s, vec3 sh, vec3 sl) {
-    return cqs(qs_mul_presplit_lhs(s, sh, sl, a.re), qs_mul_presplit_lhs(s, sh, sl, a.im));
-  }
-
-  cqs cds_mul_qs(cqs a, vec4 s) {
-    vec3 sh, sl;
-    split3(s.xyz, sh, sl);
-    return cds_mul_qs_presplit(a, s, sh, sl);
-  }
-
-  // Law 64: Pre-Split Exponent-Scaled Fused Sum-of-Squares Complex Reciprocal & Division
+  // Pre-Split Exponent-Scaled Fused Sum-of-Squares Complex Reciprocal
   cqs cds_rcp(cqs b) {
     float m = max(abs(b.re.x), abs(b.im.x));
     if (m == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
@@ -812,23 +654,30 @@ export const GLSL_CDS_CORE = `
     );
   }
 
-  cqs cds_div(cqs a, cqs b) {
-    return cds_mul(a, cds_rcp(b));
-  }
-
-  cqs cds_pow_int(cqs z, int n) {
-    if (n == 0) return cqs(QS_ONE, vec4(0.0));
-    if (n == 1) return z;
-    int p = min(abs(n), 64);
-    int bitLim = 7 + int(u_zero);
+  cqs cds_pow_int_pos(cqs z, int pIn) {
+    if (pIn == 0) return cqs(QS_ONE, vec4(0.0));
+    if (pIn == 1) return z;
+    int p = min(pIn, 64);
+    int stepLim = 14 + int(u_zero);
     cqs res = cqs(QS_ONE, vec4(0.0)), base = z;
-    for (int bit = 0; bit < bitLim; bit++) {
+    int phase = 0;
+    for (int it = 0; it < stepLim; it++) {
       if (p <= 0) break;
-      if ((p & 1) == 1) res = cds_mul(res, base);
-      p >>= 1;
-      if (p > 0) base = cds_sq(base);
+      bool doMul = (phase == 1) || ((p & 1) == 1);
+      if (doMul) {
+        cqs ma = base;
+        if (phase == 0) ma = res;
+        cqs prod = cds_mul(ma, base);
+        if (phase == 0) res = prod;
+        else base = prod;
+      }
+      if (phase == 0) {
+        p >>= 1;
+        phase = 1;
+      } else {
+        phase = 0;
+      }
     }
-    if (n < 0) return cds_rcp(res);
     return res;
   }
 
@@ -947,22 +796,12 @@ export const GLSL_CDS_TRIG_EXP = `
     shr = qs_mul_presplit_lhs(shu, shuh, shul, chu) * 2.0;
   }
 
-  vec4 qs_exp(vec4 x) {
-    if (x.x == 0.0) return QS_ONE;
-    if (x.x > 88.0) return vec4(3.402823e38, 0.0, 0.0, 0.0);
-    if (x.x < -87.0) return vec4(0.0);
-    float k = clamp(round(x.x * 1.4426950408889634), -125.0, 125.0);
-    vec4 r = (k == 0.0) ? x : qs_sub(x, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, k));
-    vec4 shr, chm1;
-    qs_sinh_cosh_unit(r, shr, chm1);
-    return qs_add_f(1.0, qs_add(shr, chm1)) * exp2(k);
-  }
-
-  // V2 Division-Free qs_sinh_cosh (Law 64)
-  void qs_sinh_cosh(vec4 x, out vec4 sh, out vec4 ch) {
+  // V2 Division-Free qs_sinh_cosh_exp (single qs_sinh_cosh_unit shared across exp, sinh, cosh, tanh, sin, cos, tan, sec)
+  void qs_sinh_cosh_exp(vec4 x, out vec4 sh, out vec4 ch, out vec4 ex) {
     if (abs(x.x) <= 1.7763568e-15) {
       sh = x;
       ch = QS_ONE;
+      ex = qs_add_f(1.0, x);
       return;
     }
     float k = clamp(round(x.x * 1.4426950408889634), -125.0, 125.0);
@@ -973,115 +812,43 @@ export const GLSL_CDS_TRIG_EXP = `
     if (k == 0.0) {
       sh = shr;
       ch = chr;
+      ex = qs_add(chr, shr);
     } else {
       vec4 ep, em;
       qs_add_sub(chr, shr, ep, em);
-      ep *= exp2(k);
+      ex = ep * exp2(k);
       em *= exp2(-k);
       vec4 s2, d2;
-      qs_add_sub(ep, em, s2, d2);
+      qs_add_sub(ex, em, s2, d2);
       sh = d2 * 0.5;
       ch = s2 * 0.5;
     }
   }
 
-  cqs cds_exp(cqs z) {
-    vec4 r = qs_exp(z.re);
-    vec4 sy, cy;
-    qs_sincos(z.im, sy, cy);
-    vec3 rh, rl;
-    split3(r.xyz, rh, rl);
-    return cqs(qs_mul_presplit_lhs(r, rh, rl, cy), qs_mul_presplit_lhs(r, rh, rl, sy));
-  }
-
-  cqs cds_sin(cqs z) {
-    vec4 sx, cx, shy, chy;
-    qs_sincos(z.re, sx, cx);
-    qs_sinh_cosh(z.im, shy, chy);
-    return cqs(qs_mul(sx, chy), qs_mul(cx, shy));
-  }
-
-  cqs cds_cos(cqs z) {
-    vec4 sx, cx, shy, chy;
-    qs_sincos(z.re, sx, cx);
-    qs_sinh_cosh(z.im, shy, chy);
-    return cqs(qs_mul(cx, chy), -qs_mul(sx, shy));
-  }
-
-  // Law 49 & Law 64: Direct Fused Sum-of-Squares Single-Pass cds_sec (cos^2(x) + sinh^2(y))
-  cqs cds_sec(cqs z) {
-    if (abs(z.im.x) > 85.0) {
-      return cqs(vec4(0.0), vec4(0.0));
-    }
-    vec4 sx, cx, shy, chy;
-    qs_sincos(z.re, sx, cx);
-    qs_sinh_cosh(z.im, shy, chy);
-    float m = max(abs(cx.x), abs(shy.x));
-    if (m == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
-    uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
-    float invScale = uintBitsToFloat(0x7F000000u - expBits);
-    vec4 cxs = cx * invScale;
-    vec4 shys = shy * invScale;
-    vec3 cxsh, cxsl, shysh, shysl, dh, dl;
-    split3(cxs.xyz, cxsh, cxsl);
-    split3(shys.xyz, shysh, shysl);
-    vec4 invD = qs_rcp(qs_sum_sq_presplit(cxs, cxsh, cxsl, shys, shysh, shysl)) * invScale;
-    split3(invD.xyz, dh, dl);
-    vec4 cxsInvD = qs_mul_presplit_both(cxs, cxsh, cxsl, invD, dh, dl);
-    vec4 shysInvD = qs_mul_presplit_both(shys, shysh, shysl, invD, dh, dl);
-    return cqs(qs_mul(chy, cxsInvD), qs_mul(sx, shysInvD));
-  }
-
-  // Law 64: V2 Pre-Split Pole-Exact Fused Sum-of-Squares Single-Pass cds_tan
-  cqs cds_tan(cqs z) {
-    if (abs(z.im.x) > 28.0) {
-      return cqs(vec4(0.0), vec4(sign(z.im.x), 0.0, 0.0, 0.0));
-    }
-    vec4 sx, cx, shy, chy;
-    qs_sincos(z.re, sx, cx);
-    qs_sinh_cosh(z.im, shy, chy);
-    float m = max(abs(cx.x), abs(shy.x));
-    if (m == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
-    uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
-    float invScale = uintBitsToFloat(0x7F000000u - expBits);
-    vec4 cxs = cx * invScale;
-    vec4 shys = shy * invScale;
-    vec3 cxsh, cxsl, shysh, shysl, dh, dl;
-    split3(cxs.xyz, cxsh, cxsl);
-    split3(shys.xyz, shysh, shysl);
-    vec4 invD = qs_rcp(qs_sum_sq_presplit(cxs, cxsh, cxsl, shys, shysh, shysl)) * invScale;
-    split3(invD.xyz, dh, dl);
-    vec4 cxsInvD = qs_mul_presplit_both(cxs, cxsh, cxsl, invD, dh, dl);
-    vec4 shysInvD = qs_mul_presplit_both(shys, shysh, shysl, invD, dh, dl);
-    return cqs(qs_mul(sx, cxsInvD), qs_mul(chy, shysInvD));
-  }
-
-  cqs cds_sinh(cqs z) {
-    cqs w = cds_sin(cqs(-z.im, z.re));
-    return cqs(w.im, -w.re);
-  }
-
-  cqs cds_cosh(cqs z) {
-    return cds_cos(cqs(-z.im, z.re));
-  }
-
-  cqs cds_tanh(cqs z) {
-    if (abs(z.re.x) > 28.0) {
-      return cqs(vec4(sign(z.re.x), 0.0, 0.0, 0.0), vec4(0.0));
-    }
-    cqs w = cds_tan(cqs(-z.im, z.re));
-    return cqs(w.im, -w.re);
-  }
-
-  // Law 67 & Law 68: Unified Single-Call-Site Stage-Table VM Dispatcher for Trig/Hyperbolic/Exp Primitives
+  // Unified Single-Call-Site Trig/Hyperbolic/Exp/SinPi Micro-Kernel (1 qs_sincos + 1 qs_sinh_cosh_unit + 2 qs_mul)
   cqs cds_trig_hyp_vm(int opId, cqs z) {
-    if (opId == 8) return cds_exp(z);
+    if (opId == 8) {
+      if (z.re.x > 88.0) return cqs(vec4(3.402823e38, 0.0, 0.0, 0.0), vec4(0.0));
+      if (z.re.x < -87.0) return cqs(vec4(0.0), vec4(0.0));
+    }
     bool isHyp = (opId >= 5 && opId <= 7);
+    bool isExp = (opId == 8);
+    bool isSinPi = (opId == 18);
+    float parity = 1.0;
     cqs arg = z;
     if (isHyp) {
       arg = cqs(-z.im, z.re);
+    } else if (isExp) {
+      arg = cqs(z.im, z.re);
+    } else if (isSinPi) {
+      float k = round(z.re.x);
+      parity = (abs(k) < 16777216.0 && mod(abs(k), 2.0) == 1.0) ? -1.0 : 1.0;
+      arg = cqs(
+        qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, qs_add_f(-k, z.re)),
+        qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, z.im)
+      );
     }
-    int baseOp = (opId == 5) ? 1 : ((opId == 6) ? 2 : ((opId == 7) ? 3 : opId));
+    int baseOp = isSinPi ? 1 : ((opId == 5) ? 1 : ((opId == 6) ? 2 : ((opId == 7) ? 3 : opId)));
     if (baseOp == 3 && abs(arg.im.x) > 28.0) {
       cqs wAsym = cqs(vec4(0.0), vec4(sign(arg.im.x), 0.0, 0.0, 0.0));
       if (isHyp) return cqs(wAsym.im, -wAsym.re);
@@ -1090,15 +857,17 @@ export const GLSL_CDS_TRIG_EXP = `
     if (baseOp == 4 && abs(arg.im.x) > 85.0) {
       return cqs(vec4(0.0), vec4(0.0));
     }
-    vec4 sx, cx, shy, chy;
+    vec4 sx, cx, shy, chy, ex;
     qs_sincos(arg.re, sx, cx);
-    qs_sinh_cosh(arg.im, shy, chy);
-    cqs res;
-    if (baseOp == 1) {
-      res = cqs(qs_mul(sx, chy), qs_mul(cx, shy));
+    qs_sinh_cosh_exp(arg.im, shy, chy, ex);
+
+    vec4 a1 = sx, b1 = chy, a2 = cx, b2 = shy;
+    float s1 = parity, s2 = parity;
+    if (isExp) {
+      a1 = ex; b1 = cx; a2 = ex; b2 = sx; s1 = 1.0; s2 = 1.0;
     } else if (baseOp == 2) {
-      res = cqs(qs_mul(cx, chy), -qs_mul(sx, shy));
-    } else {
+      a1 = cx; b1 = chy; a2 = sx; b2 = shy; s1 = 1.0; s2 = -1.0;
+    } else if (baseOp == 3 || baseOp == 4) {
       float m = max(abs(cx.x), abs(shy.x));
       if (m == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
       uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
@@ -1110,32 +879,15 @@ export const GLSL_CDS_TRIG_EXP = `
       split3(shys.xyz, shysh, shysl);
       vec4 invD = qs_rcp(qs_sum_sq_presplit(cxs, cxsh, cxsl, shys, shysh, shysl)) * invScale;
       split3(invD.xyz, dh, dl);
-      vec4 cxsInvD = qs_mul_presplit_both(cxs, cxsh, cxsl, invD, dh, dl);
-      vec4 shysInvD = qs_mul_presplit_both(shys, shysh, shysl, invD, dh, dl);
-      if (baseOp == 3) {
-        res = cqs(qs_mul(sx, cxsInvD), qs_mul(chy, shysInvD));
-      } else {
-        res = cqs(qs_mul(chy, cxsInvD), qs_mul(sx, shysInvD));
-      }
+      b1 = qs_mul_presplit_both(cxs, cxsh, cxsl, invD, dh, dl);
+      b2 = qs_mul_presplit_both(shys, shysh, shysl, invD, dh, dl);
+      if (baseOp == 3) { a1 = sx; a2 = chy; }
+      else             { a1 = chy; a2 = sx; }
+      s1 = 1.0; s2 = 1.0;
     }
+    cqs res = cqs(qs_mul(a1, b1) * s1, qs_mul(a2, b2) * s2);
     if (opId == 5 || opId == 7) return cqs(res.im, -res.re);
     return res;
-  }
-
-  cqs cds_exp_fast(cqs z) {
-    return cds_exp(z);
-  }
-
-  cqs cds_sin_pi_fast(cqs z) {
-    float k = round(z.re.x);
-    float parity = (abs(k) < 16777216.0 && mod(abs(k), 2.0) == 1.0) ? -1.0 : 1.0;
-    vec4 x_red = qs_add_f(-k, z.re);
-    vec4 px = qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, x_red);
-    vec4 py = qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, z.im);
-    vec4 sx, cx, shy, chy;
-    qs_sincos(px, sx, cx);
-    qs_sinh_cosh(py, shy, chy);
-    return cqs(qs_mul(sx, chy) * parity, qs_mul(cx, shy) * parity);
   }
 `;
 
@@ -1254,7 +1006,7 @@ export const GLSL_CDS_LN_POW = `
     return qs_add_f(a0, corr);
   }
 
-  // V2 Direct Half-Log Fused Norm-Squared cds_ln (eliminates qs_sqrt from cds_ln, Law 64)
+  // V2 Direct Half-Log Fused Norm-Squared cds_ln (single call site shared by ln, ln_branch, arg, asin, atan, pow, gamma, loggamma, zeta_ac)
   cqs cds_ln(cqs z) {
     float m = max(abs(z.re.x), abs(z.im.x));
     if (m == 0.0) return cqs(vec4(-1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
@@ -1267,59 +1019,10 @@ export const GLSL_CDS_LN_POW = `
     vec4 lnNorm = qs_add(qs_ln(norm2) * 0.5, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, float(exp2)));
     return cqs(lnNorm, qs_atan2(z.im, z.re));
   }
-
-  cqs cds_ln_branch(cqs z, float branchAngle) {
-    cqs w = cds_ln(z);
-    float arg = w.im.x;
-    float shift = 0.0;
-    if (arg > branchAngle) {
-      shift = -ceil((arg - branchAngle) / TAU);
-    } else if (arg <= branchAngle - TAU) {
-      shift = floor((branchAngle - arg) / TAU);
-    }
-    if (shift != 0.0) {
-      w.im = qs_add(w.im, qs_mul_f(QS_TAU, shift));
-    }
-    return w;
-  }
-
-  cqs cds_asin(cqs z) {
-    cqs root = cds_sqrt(cds_sub(cqs(QS_ONE, vec4(0.0)), cds_sq(z)));
-    cqs lg = cds_ln(cqs(qs_sub(root.re, z.im), qs_add(root.im, z.re)));
-    return cqs(lg.im, -lg.re);
-  }
-
-  // Law 66: Single-Log Fused Half-Angle cds_atan (cuts inlined qs_ln and qs_atan2 calls from 2 to 1)
-  cqs cds_atan(cqs z) {
-    vec4 x2 = qs_sq(z.re);
-    vec4 y2 = qs_sq(z.im);
-    vec4 ypo = qs_add_f(1.0, z.im);
-    vec4 ymo = qs_add_f(1.0, -z.im);
-    vec4 dp = qs_add(qs_sq(ypo), x2);
-    vec4 dm = qs_add(qs_sq(ymo), x2);
-    vec4 re = qs_atan2(z.re * -2.0, qs_sub(qs_add_f(1.0, -y2), x2)) * -0.5;
-    vec4 im = qs_ln(qs_div(dp, dm)) * 0.25;
-    return cqs(re, im);
-  }
-
-  // Law 66: 96-Bit 4-Limb Complex Logarithm Helper
-  cqs cds_ln_fast(cqs z) {
-    return cds_ln(z);
-  }
 `;
 
-export const GLSL_CDS_POW_FN = `
-  cqs cds_pow(cqs z, cqs w) {
-    if (z.re.x == 0.0 && z.im.x == 0.0) {
-      if (w.re.x > 0.0) return cqs(vec4(0.0), vec4(0.0));
-      if (w.re.x == 0.0 && w.im.x == 0.0) return cqs(QS_ONE, vec4(0.0));
-      return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
-    }
-    return cds_exp(cds_mul(w, cds_ln(z)));
-  }
-`;
-
-export const GLSL_CDS_LOGGAMMA_CORE = `
+// Pure-Arithmetic Special-Function Series Helpers (ZERO ln, ZERO exp, ZERO sincos calls -> zero IR explosion)
+export const GLSL_CDS_SPECIAL_ARITH = `
   const vec4 QS_HALF_LN2PI_G = vec4(0.9189385175704956, 1.563136243269908e-8, -7.59732863278564e-16, 0.0);
   const vec4 QS_LNPI_G = vec4(1.1447298526763916, 3.3167379188546396e-8, -1.542566595456794e-15, 0.0);
   const float LANCZOS_C[8] = float[8](
@@ -1333,8 +1036,8 @@ export const GLSL_CDS_LOGGAMMA_CORE = `
     1.5056327154708997e-7
   );
 
-  // Law 65 & Law 66: Unified Single-Branch 96-Bit Lanczos LogGamma Core (Hoisted Im^2 & Unroll-Guarded Loop)
-  cqs cds_loggamma_rhp(cqs z) {
+  // Pure 8-term Lanczos arithmetic sum (zero transcendentals; callers feed result to the single cds_ln site)
+  cqs cds_lanczos_sum(cqs z) {
     vec4 im2 = qs_sq(z.im);
     vec4 sumRe = QS_ONE;
     vec4 sumW = vec4(0.0);
@@ -1346,241 +1049,9 @@ export const GLSL_CDS_LOGGAMMA_CORE = `
       sumRe = qs_add(sumRe, qs_mul(w, dx));
       sumW = qs_add(sumW, w);
     }
-    vec4 sumIm = -qs_mul(z.im, sumW);
-    cqs t = cds_add_f(z, 6.5);
-    cqs log_t = cds_ln_fast(t);
-    cqs log_sum = cds_ln_fast(cqs(sumRe, sumIm));
-    cqs product = cds_mul(cds_add_f(z, -0.5), log_t);
-    return cds_add(cds_sub(cds_add_re(product, QS_HALF_LN2PI_G), t), log_sum);
-  }
-
-  cqs cds_loggamma(cqs z) {
-    bool reflect = (z.re.x < 0.5);
-    cqs z_eval;
-    if (reflect) {
-      z_eval = cds_add_f(cds_neg(z), 1.0);
-    } else {
-      z_eval = z;
-    }
-    cqs lg_rhp = cds_loggamma_rhp(z_eval);
-    if (!reflect) return lg_rhp;
-    cqs sine_log = cds_ln_fast(cds_sin_pi_fast(z));
-    return cqs(qs_sub(qs_sub(QS_LNPI_G, sine_log.re), lg_rhp.re), -qs_add(sine_log.im, lg_rhp.im));
+    return cqs(sumRe, -qs_mul(z.im, sumW));
   }
 `;
-
-export const GLSL_CDS_GAMMA_FN = `
-  cqs cds_gamma(cqs z) {
-    bool reflect = (z.re.x < 0.5);
-    cqs z_eval;
-    if (reflect) {
-      z_eval = cds_add_f(cds_neg(z), 1.0);
-    } else {
-      z_eval = z;
-    }
-    cqs g_rhp = cds_exp_fast(cds_loggamma_rhp(z_eval));
-    if (!reflect) return g_rhp;
-    cqs sine = cds_sin_pi_fast(z);
-    return cds_div(cqs(QS_PI, vec4(0.0)), cds_mul(sine, g_rhp));
-  }
-`;
-
-export const GLSL_CDS_BESSEL_FN = `
-  // Law 66: Pre-Split 96-Bit Bessel J_nu(z) with Order-Zero Fast-Path & Unroll-Guarded Loop
-  cqs cds_bessel(cqs z, cqs order) {
-    float signFactor = 1.0;
-    cqs nu = order;
-    if (abs(nu.im.x) < 1e-14 && floor(nu.re.x) == nu.re.x && nu.re.x < 0.0) {
-      if (mod(abs(nu.re.x), 2.0) != 0.0) signFactor = -1.0;
-      nu = cds_neg(nu);
-    }
-    if (z.re.x == 0.0 && z.im.x == 0.0) {
-      if (nu.re.x == 0.0 && nu.im.x == 0.0) return cqs(QS_ONE * signFactor, vec4(0.0));
-      if (nu.re.x > 0.0) return cqs(vec4(0.0), vec4(0.0));
-      return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
-    }
-    cqs term;
-    if (nu.re.x == 0.0 && nu.im.x == 0.0 && nu.re.y == 0.0 && nu.im.y == 0.0) {
-      term = cqs(QS_ONE, vec4(0.0));
-    } else {
-      cqs half_log = cds_ln_fast(cds_scale(z, 0.5));
-      cqs lg = cds_loggamma(cds_add_f(nu, 1.0));
-      term = cds_exp_fast(cds_sub(cds_mul(nu, half_log), lg));
-    }
-    cqs sum = term;
-    cqs step = cds_scale(cds_neg(cds_sq(z)), 0.25);
-    vec3 srh, srl, sih, sil;
-    split3(step.re.xyz, srh, srl);
-    split3(step.im.xyz, sih, sil);
-    bool realOrder = (nu.im.x == 0.0 && nu.im.y == 0.0 && nu.im.z == 0.0 && nu.im.w == 0.0);
-    int kLim = 28 + int(u_zero);
-    for (int k = 0; k < kLim; k++) {
-      float k1 = float(k + 1);
-      term = cds_mul_presplit_lhs(step, srh, srl, sih, sil, term);
-      if (realOrder) {
-        vec4 denom = qs_mul_f(qs_add_f(k1, nu.re), k1);
-        vec4 invD = qs_rcp(denom);
-        vec3 dh, dl;
-        split3(invD.xyz, dh, dl);
-        term = cqs(qs_mul_presplit_lhs(invD, dh, dl, term.re), qs_mul_presplit_lhs(invD, dh, dl, term.im));
-      } else {
-        cqs denom = cds_mul_f(cds_add_f(nu, k1), k1);
-        term = cds_div(term, denom);
-      }
-      sum = cds_add(sum, term);
-      float tm = max(abs(term.re.x), abs(term.im.x));
-      float sm = max(1.0, max(abs(sum.re.x), abs(sum.im.x)));
-      if (tm <= 1e-29 * sm) break;
-    }
-    return cds_scale(sum, signFactor);
-  }
-`;
-
-export const GLSL_CDS_GAMMA_BESSEL = `${GLSL_CDS_LOGGAMMA_CORE}\n${GLSL_CDS_GAMMA_FN}\n${GLSL_CDS_BESSEL_FN}`;
-
-export const GLSL_CDS_ZETA_PRIME_POW = `
-  cqs cds_prime_pow_presplit(cqs neg_s, vec3 nrh, vec3 nrl, vec3 nih, vec3 nil, vec4 ln_p, vec3 lph, vec3 lpl) {
-    vec4 re = qs_mul_presplit_both(neg_s.re, nrh, nrl, ln_p, lph, lpl);
-    vec4 im = qs_mul_presplit_both(neg_s.im, nih, nil, ln_p, lph, lpl);
-    return cds_exp_fast(cqs(re, im));
-  }
-`;
-
-export const GLSL_CDS_ZETA_BASE = `
-  // Law 52: Pre-Split t2 Reuse across Composite Terms t4 = t2^2, t6 = t2*t3, t8 = t2*t4
-  cqs cds_zeta(cqs s) {
-    cqs neg_s = cds_neg(s);
-    vec3 nrh, nrl, nih, nil, t2rh, t2rl, t2ih, t2il;
-    split3(neg_s.re.xyz, nrh, nrl);
-    split3(neg_s.im.xyz, nih, nil);
-    cqs t2 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN2, QS_LN2_H, QS_LN2_L);
-    split3(t2.re.xyz, t2rh, t2rl);
-    split3(t2.im.xyz, t2ih, t2il);
-    cqs t3 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN3, QS_LN3_H, QS_LN3_L);
-    cqs t4 = cds_sq_presplit(t2, t2rh, t2rl, t2ih, t2il);
-    cqs t5 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN5, QS_LN5_H, QS_LN5_L);
-    cqs t6 = cds_mul_presplit_lhs(t2, t2rh, t2rl, t2ih, t2il, t3);
-    cqs t7 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN7, QS_LN7_H, QS_LN7_L);
-    cqs t8 = cds_mul_presplit_lhs(t2, t2rh, t2rl, t2ih, t2il, t4);
-
-    cqs sum = cds_add_f(cds_add(cds_add(t2, t3), cds_add(cds_add(t4, t5), cds_add(t6, cds_add(t7, t8)))), 1.0);
-    cqs n1s = cds_scale(t8, 8.0);
-    cqs tail = cds_div(n1s, cds_add_f(s, -1.0));
-    return cds_sub(cds_add(sum, tail), cds_scale(n1s, 0.0625));
-  }
-`;
-
-export const GLSL_CDS_ZETA_AC = `
-  cqs cds_zeta_rhp(cqs s) {
-    cqs neg_s = cds_neg(s);
-    vec3 nrh, nrl, nih, nil, t2rh, t2rl, t2ih, t2il;
-    split3(neg_s.re.xyz, nrh, nrl);
-    split3(neg_s.im.xyz, nih, nil);
-    cqs t2 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN2, QS_LN2_H, QS_LN2_L);
-    split3(t2.re.xyz, t2rh, t2rl);
-    split3(t2.im.xyz, t2ih, t2il);
-    cqs t3 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN3, QS_LN3_H, QS_LN3_L);
-    cqs t4 = cds_sq_presplit(t2, t2rh, t2rl, t2ih, t2il);
-    cqs t5 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN5, QS_LN5_H, QS_LN5_L);
-    cqs t6 = cds_mul_presplit_lhs(t2, t2rh, t2rl, t2ih, t2il, t3);
-    cqs t7 = cds_prime_pow_presplit(neg_s, nrh, nrl, nih, nil, QS_LN7, QS_LN7_H, QS_LN7_L);
-    cqs t8 = cds_mul_presplit_lhs(t2, t2rh, t2rl, t2ih, t2il, t4);
-
-    cqs eta = cds_add_f(cds_mul_f(t2, BORWEIN_W[1]), BORWEIN_W[0]);
-    eta = cds_add(eta, cds_mul_f(t3, BORWEIN_W[2]));
-    eta = cds_add(eta, cds_mul_f(t4, BORWEIN_W[3]));
-    eta = cds_add(eta, cds_mul_f(t5, BORWEIN_W[4]));
-    eta = cds_add(eta, cds_mul_f(t6, BORWEIN_W[5]));
-    eta = cds_add(eta, cds_mul_f(t7, BORWEIN_W[6]));
-    eta = cds_add(eta, cds_scale(t8, BORWEIN_W[7]));
-
-    cqs denom = cds_add_f(cds_scale(t2, -2.0), 1.0);
-    return cds_div(eta, denom);
-  }
-
-  // Law 65 & Law 66: Unified Single-Branch 96-Bit cds_zeta_ac with 4-Limb Stirling Reflection
-  cqs cds_zeta_ac(cqs s) {
-    bool reflect = (s.re.x < 0.45);
-    cqs oms = cds_add_f(cds_neg(s), 1.0);
-    cqs s_eval;
-    if (reflect) {
-      s_eval = oms;
-    } else {
-      s_eval = s;
-    }
-    cqs z_rhp = cds_zeta_rhp(s_eval);
-    if (!reflect) return z_rhp;
-
-    cqs zs = cds_add_f(oms, 4.0);
-    cqs invZs = cds_rcp(zs);
-    cqs invZs2 = cds_sq(invZs);
-    const vec4 QS_HALF_LN2PI = vec4(0.9189385175704956, 1.563136243269908e-8, -7.59732863278564e-16, 0.0);
-    const vec4 QS_INV12 = vec4(0.0833333358168602, -2.4835268656582607e-9, 8.270454847999707e-17, 2.75681828e-24);
-    const vec4 QS_INV360 = vec4(0.0027777778450399637, -6.726218534625204e-11, -1.07855606e-18, 0.0);
-    cqs stirling = cds_add_re(cds_mul(invZs, cds_add_re(cds_mul_qs(invZs2, -QS_INV360), QS_INV12)), QS_HALF_LN2PI);
-
-    cqs logG = cds_add(
-      cds_sub(cds_mul(cds_add_f(zs, -0.5), cds_ln_fast(zs)), zs),
-      stirling
-    );
-    cqs combinedExp = cds_exp_fast(cds_add(cds_add_re(cds_mul_qs_presplit(cds_neg(oms), QS_LN2PI, QS_LN2PI_H, QS_LN2PI_L), QS_LN2), logG));
-
-    // Euler quartic identity: oms*(oms+1)*(oms+2)*(oms+3) = (oms^2 + 3*oms + 1)^2 - 1
-    cqs q = cds_add_f(cds_add(cds_sq(oms), cds_mul_f(oms, 3.0)), 1.0);
-    cqs p = cds_add_f(cds_sq(q), -1.0);
-    cqs sinHalfPiS = cds_sin_pi_fast(cds_scale(s, 0.5));
-    return cds_mul(cds_div(combinedExp, p), cds_mul(sinHalfPiS, z_rhp));
-  }
-`;
-
-export const GLSL_CDS_ZETA = `${GLSL_CDS_ZETA_PRIME_POW}\n${GLSL_CDS_ZETA_BASE}\n${GLSL_CDS_ZETA_AC}`;
-
-export const GLSL_CDS_CHAIN_MACRO = `
-  // Law 47 & Law 72: Collapsed Unary Chain Loop Evaluators with 96-Bit Fixed-Point / Cycle-2 / Contraction Early Exit
-  #define DEFINE_CDS_CHAIN(NAME, OP) \\
-  cqs NAME(cqs z, int n) { \\
-    if (n <= 0) return z; \\
-    int lim = min(n, 4096); \\
-    cqs w = z; \\
-    cqs prev = cqs(vec4(1e38), vec4(1e38)); \\
-    for (int i = 0; i < lim; i++) { \\
-      if (cds_invalid(w)) break; \\
-      cqs wn = OP(w); \\
-      if (wn.re.xyz == w.re.xyz && wn.im.xyz == w.im.xyz && abs(wn.re.w - w.re.w) <= abs(w.re.w) * 2e-7 && abs(wn.im.w - w.im.w) <= abs(w.im.w) * 2e-7) { w = wn; break; } \\
-      if (wn.re.xyz == prev.re.xyz && wn.im.xyz == prev.im.xyz && abs(wn.re.w - prev.re.w) <= abs(prev.re.w) * 2e-7 && abs(wn.im.w - prev.im.w) <= abs(prev.im.w) * 2e-7) { \\
-        if (((lim - 1 - i) & 1) == 0) w = wn; \\
-        break; \\
-      } \\
-      prev = w; \\
-      w = wn; \\
-    } \\
-    return w; \\
-  }
-
-  cqs cds_conj_chain(cqs z, int n) {
-    if ((n & 1) == 1) return cds_conj(z);
-    return z;
-  }
-`;
-
-export const CHAINABLE_OPS = [
-    'cds_sin',
-    'cds_cos',
-    'cds_tan',
-    'cds_sec',
-    'cds_sinh',
-    'cds_cosh',
-    'cds_tanh',
-    'cds_exp',
-    'cds_ln',
-    'cds_asin',
-    'cds_atan',
-    'cds_gamma',
-    'cds_loggamma',
-    'cds_sqrt',
-    'cds_zeta',
-    'cds_zeta_ac'
-];
 
 export const STAGE_OP_IDS = Object.freeze({
     none: 0,
@@ -1603,64 +1074,562 @@ export const STAGE_OP_IDS = Object.freeze({
     cds_loggamma: 17
 });
 
-// Law 50, Law 51, Law 63, Law 66, Law 67, Law 68, Law 75 & Law 76:
-// Dead-Code-Eliminated (DCE) Flat Single-Loop GLSL Compute Shader Builder with Universal Multi-Stage Tape VM Uniforms
-export function buildComputeShader(compiled) {
-    const innerExpr = compiled.innerGLSL || compiled.fullGLSL || 'z';
-    const exprScan = `${innerExpr} ${compiled.outerChainFn || ''}`;
-    const vmFamily = compiled.vmFamily || null;
-    const isTapeVm = Boolean(vmFamily);
-    const isTrigVm = vmFamily === 'VM_TRIG_EXP';
-    const isElemLnVm = vmFamily === 'VM_ELEM_LN_TAPE';
-    const isZetaVm = vmFamily === 'VM_ZETA_TAPE';
-    const isGammaVm = vmFamily === 'VM_GAMMA_TAPE';
+const BC_UBO_OFF = Object.freeze({
+    META: 0,                                                       // ivec4: bcLen, evalMode, isDerivative, usesCCoord
+    HORNER_META: 4,                                                // vec4: radiusSq, hasRadius, hornerOrder, hasCenter
+    HORNER_CENTER_RE: 8,
+    HORNER_CENTER_IM: 12,
+    INSTR: 16,                                                     // ivec4[MAX_OPS]
+    CONST_RE: 16 + BC_LIMITS.MAX_OPS * 4,                          // vec4[MAX_CONSTS]
+    CONST_IM: 16 + BC_LIMITS.MAX_OPS * 4 + BC_LIMITS.MAX_CONSTS * 4, // vec4[MAX_CONSTS]
+    HORNER_RE: 16 + BC_LIMITS.MAX_OPS * 4 + BC_LIMITS.MAX_CONSTS * 8, // vec4[16]
+    HORNER_IM: 16 + BC_LIMITS.MAX_OPS * 4 + BC_LIMITS.MAX_CONSTS * 8 + 64 // vec4[16]
+});
+const BC_UBO_SLOT_COUNT = BC_UBO_OFF.HORNER_IM + 64;
+const BC_UBO_BYTES = BC_UBO_SLOT_COUNT * 4;
 
-    const needsCCoord = /\bc_coord\b/.test(innerExpr);
-    const needsZetaAc = isZetaVm || /\bcds_zeta_ac\b/.test(exprScan);
-    const needsZetaFn = isZetaVm || /\bcds_zeta\b/.test(exprScan);
-    const needsZeta = Boolean(compiled.isZeta) || needsZetaFn || needsZetaAc;
-    const needsGamma = isGammaVm || isZetaVm || /\bcds_gamma\b/.test(exprScan);
-    const needsBessel = /\bcds_bessel\b/.test(exprScan);
-    const needsLogGamma = isGammaVm || /\bcds_loggamma\b/.test(exprScan) || needsGamma || needsBessel;
-    const needsPow = /\bcds_pow\b/.test(exprScan);
-    const needsLn = isElemLnVm || /\bcds_(ln|ln_branch|asin|atan)\b/.test(exprScan) || needsPow || needsLogGamma || needsZeta;
-    const needsTrigExp = isTapeVm || /\bcds_(sin|cos|tan|sec|sinh|cosh|tanh|exp)\b/.test(exprScan) || needsPow || needsLogGamma || needsZeta;
-    const needsSincos = needsTrigExp || needsLn;
+function buildBytecodeVmGLSL() {
+    return `
+    cqs eval_bytecode_vm(cqs z_in, cqs c_coord, int stepInCycle) {
+      cqs acc = z_in;
+      cqs zReg = z_in;
+      cqs s0 = cqs(vec4(0.0), vec4(0.0));
+      cqs s1 = s0; cqs s2 = s0; cqs s3 = s0;
+      cqs s4 = s0; cqs s5 = s0; cqs s6 = s0; cqs s7 = s0;
+      int sp = 0;
+      int hasAcc = 0;
+      int isBc = u_bcMeta.y;
+      int startStage = (stepInCycle == 0) ? 0 : u_numInnerStages;
+      int totalIters = (isBc == 1) ? min(u_bcMeta.x, ${BC_LIMITS.MAX_OPS}) : (u_numInnerStages - startStage + 1);
+      int pcLim = totalIters + int(u_zero);
 
-    const activeChains = [];
-    if (!isTapeVm) {
-        for (const op of CHAINABLE_OPS) {
-            if (innerExpr.includes(`${op}_chain`)) {
-                activeChains.push(`DEFINE_CDS_CHAIN(${op}_chain, ${op})`);
+      for (int pc = 0; pc < pcLim; pc++) {
+        int callStageOp = 0;
+        int callStageCount = 1;
+        int callPowInt = 1;
+        int postLnMode = 0;
+        cqs stageAux = cqs(vec4(0.0), vec4(0.0));
+        bool doRcp = false;
+        bool doMul = false;
+        bool doAdd = false;
+        cqs mulLhs = acc;
+        cqs addLhs = acc;
+        cqs addRhs = acc;
+
+        if (isBc == 0) {
+          int s = startStage + pc;
+          int idx = clamp(s, 0, 7);
+          callStageOp = (s < u_numInnerStages) ? u_innerStageOps[idx] : u_vmOuterOp;
+          callStageCount = (s < u_numInnerStages) ? u_innerStageCounts[idx] : 1;
+          callPowInt = (s < u_numInnerStages) ? u_innerStagePows[idx] : ((stepInCycle == u_outerChainCount - 1) ? u_outerPowExp : 1);
+        } else {
+          ivec4 inst = u_bcInstr[pc];
+          int op = inst.x;
+          int arg = inst.y;
+
+          if (op == ${BC_OP.PUSH_Z} || op == ${BC_OP.PUSH_C} || op == ${BC_OP.PUSH_CONST} || op == ${BC_OP.PUSH_Z_REG} || op == ${BC_OP.DUP}) {
+            if (hasAcc == 1) {
+              if (sp == 0) s0 = acc;
+              else if (sp == 1) s1 = acc;
+              else if (sp == 2) s2 = acc;
+              else if (sp == 3) s3 = acc;
+              else if (sp == 4) s4 = acc;
+              else if (sp == 5) s5 = acc;
+              else if (sp == 6) s6 = acc;
+              else s7 = acc;
+              sp++;
             }
+            if (op == ${BC_OP.PUSH_Z}) {
+              acc = z_in;
+            } else if (op == ${BC_OP.PUSH_C}) {
+              acc = c_coord;
+            } else if (op == ${BC_OP.PUSH_Z_REG}) {
+              acc = zReg;
+            } else if (op == ${BC_OP.PUSH_CONST}) {
+              int ci = clamp(arg, 0, ${BC_LIMITS.MAX_CONSTS - 1});
+              acc = cqs(u_bcConstRe[ci], u_bcConstIm[ci]);
+            }
+            hasAcc = 1;
+          } else if (op == ${BC_OP.SWAP}) {
+            cqs tmp = acc;
+            int topIdx = sp - 1;
+            if (topIdx == 0) { acc = s0; s0 = tmp; }
+            else if (topIdx == 1) { acc = s1; s1 = tmp; }
+            else if (topIdx == 2) { acc = s2; s2 = tmp; }
+            else if (topIdx == 3) { acc = s3; s3 = tmp; }
+            else if (topIdx == 4) { acc = s4; s4 = tmp; }
+            else if (topIdx == 5) { acc = s5; s5 = tmp; }
+            else if (topIdx == 6) { acc = s6; s6 = tmp; }
+            else { acc = s7; s7 = tmp; }
+          } else if (op == ${BC_OP.STORE_Z_REG}) {
+            zReg = acc;
+            if (sp > 0) {
+              sp--;
+              if (sp == 0) acc = s0;
+              else if (sp == 1) acc = s1;
+              else if (sp == 2) acc = s2;
+              else if (sp == 3) acc = s3;
+              else if (sp == 4) acc = s4;
+              else if (sp == 5) acc = s5;
+              else if (sp == 6) acc = s6;
+              else acc = s7;
+            } else {
+              hasAcc = 0;
+            }
+          } else if (op == ${BC_OP.ADD} || op == ${BC_OP.SUB} || op == ${BC_OP.MUL} || op == ${BC_OP.MUL_POW} || op == ${BC_OP.DIV} || op == ${BC_OP.BESSEL_SERIES}) {
+            sp--;
+            cqs lhs = s0;
+            if (sp == 1) lhs = s1;
+            else if (sp == 2) lhs = s2;
+            else if (sp == 3) lhs = s3;
+            else if (sp == 4) lhs = s4;
+            else if (sp == 5) lhs = s5;
+            else if (sp == 6) lhs = s6;
+            else if (sp == 7) lhs = s7;
+            if (op == ${BC_OP.ADD}) {
+              doAdd = true; addLhs = lhs; addRhs = acc;
+            } else if (op == ${BC_OP.SUB}) {
+              doAdd = true; addLhs = lhs; addRhs = cds_neg(acc);
+            } else if (op == ${BC_OP.MUL} || op == ${BC_OP.MUL_POW}) {
+              if (op == ${BC_OP.MUL_POW} && lhs.re.x < -1e30 && lhs.im.x == 0.0) {
+                if (acc.re.x > 0.0) acc = cqs(vec4(-100.0, 0.0, 0.0, 0.0), vec4(0.0));
+                else if (acc.re.x == 0.0 && acc.im.x == 0.0) acc = cqs(vec4(0.0), vec4(0.0));
+                else acc = cqs(vec4(100.0, 0.0, 0.0, 0.0), vec4(0.0));
+              } else {
+                doMul = true; mulLhs = lhs;
+              }
+            } else if (op == ${BC_OP.DIV}) {
+              doRcp = true; doMul = true; mulLhs = lhs;
+            } else {
+              stageAux = acc;
+              acc = lhs;
+              callStageOp = 19;
+            }
+          } else if (op == ${BC_OP.NEG}) {
+            acc = cds_neg(acc);
+          } else if (op == ${BC_OP.SQ}) {
+            doMul = true; mulLhs = acc;
+          } else if (op == ${BC_OP.RCP}) {
+            doRcp = true;
+          } else if (op == ${BC_OP.POW_INT}) {
+            callPowInt = arg;
+          } else if (op == ${BC_OP.SIN}) {
+            callStageOp = 1;
+          } else if (op == ${BC_OP.COS}) {
+            callStageOp = 2;
+          } else if (op == ${BC_OP.TAN}) {
+            callStageOp = 3;
+          } else if (op == ${BC_OP.SEC}) {
+            callStageOp = 4;
+          } else if (op == ${BC_OP.SINH}) {
+            callStageOp = 5;
+          } else if (op == ${BC_OP.COSH}) {
+            callStageOp = 6;
+          } else if (op == ${BC_OP.TANH}) {
+            callStageOp = 7;
+          } else if (op == ${BC_OP.EXP}) {
+            callStageOp = 8;
+          } else if (op == ${BC_OP.LN}) {
+            callStageOp = 9;
+          } else if (op == ${BC_OP.LN_BRANCH}) {
+            callStageOp = 9;
+            postLnMode = 1;
+          } else if (op == ${BC_OP.ARG}) {
+            callStageOp = 9;
+            postLnMode = 2;
+          } else if (op == ${BC_OP.ASIN}) {
+            callStageOp = 10;
+          } else if (op == ${BC_OP.ATAN}) {
+            callStageOp = 11;
+          } else if (op == ${BC_OP.SQRT}) {
+            callStageOp = 12;
+          } else if (op == ${BC_OP.CONJ}) {
+            callStageOp = 13;
+          } else if (op == ${BC_OP.ZETA}) {
+            callStageOp = 14;
+          } else if (op == ${BC_OP.ZETA_AC}) {
+            callStageOp = 15;
+          } else if (op == ${BC_OP.GAMMA}) {
+            callStageOp = 16;
+          } else if (op == ${BC_OP.LOGGAMMA}) {
+            callStageOp = 17;
+          } else if (op == ${BC_OP.ABS}) {
+            acc = cqs(qs_hypot(acc.re, acc.im), vec4(0.0));
+          } else if (op == ${BC_OP.RE}) {
+            acc = cqs(acc.re, vec4(0.0));
+          } else if (op == ${BC_OP.IM}) {
+            acc = cqs(acc.im, vec4(0.0));
+          } else if (op == ${BC_OP.POLYNOMIAL} || op == ${BC_OP.TAYLOR}) {
+            int hOrd = clamp(int(u_hornerMeta.z), 0, ${BC_LIMITS.MAX_TAYLOR_ORDER});
+            cqs dz = acc;
+            if (u_hornerMeta.w > 0.5) {
+              dz = cds_add(acc, cds_neg(cqs(u_hornerCenterRe, u_hornerCenterIm)));
+            }
+            cqs hAcc = cqs(u_hornerCoeffRe[hOrd], u_hornerCoeffIm[hOrd]);
+            int kStart = hOrd - 1 + int(u_zero);
+            for (int k = kStart; k >= 0; k--) {
+              hAcc = cds_add(cds_mul(hAcc, dz), cqs(u_hornerCoeffRe[k], u_hornerCoeffIm[k]));
+            }
+            if (u_hornerMeta.y > 0.5) {
+              hAcc = cds_mask_radius(hAcc, acc, u_hornerCenterRe.x, u_hornerCenterIm.x, u_hornerMeta.x);
+            }
+            acc = hAcc;
+          }
         }
-    }
 
-    const vmDispatcherGLSL = isTapeVm
-        ? `
-    cqs cds_stage_op_vm(int opId, cqs z) {
-      if (opId <= 8) return cds_trig_hyp_vm(opId, z);
-      ${
-          needsLn
-              ? `if (opId == 9) return cds_ln(z);
-      if (opId == 10) return cds_asin(z);
-      if (opId == 11) return cds_atan(z);`
-              : ''
+        if (callStageOp > 0) {
+          acc = cds_stage_chain_vm(callStageOp, acc, stageAux, callStageCount);
+          if (postLnMode == 1) {
+            float a0 = acc.im.x;
+            float sh = 0.0;
+            if (a0 > u_branchCutAngle) sh = -ceil((a0 - u_branchCutAngle) / TAU);
+            else if (a0 <= u_branchCutAngle - TAU) sh = floor((u_branchCutAngle - a0) / TAU);
+            if (sh != 0.0) acc.im = qs_add(acc.im, qs_mul_f(QS_TAU, sh));
+          } else if (postLnMode == 2) {
+            acc = cqs(acc.im, vec4(0.0));
+          }
+        }
+        if (callPowInt != 1) {
+          acc = cds_pow_int_pos(acc, abs(callPowInt));
+          if (callPowInt < 0) doRcp = true;
+        }
+        if (doRcp) acc = cds_rcp(acc);
+        if (doMul) acc = cds_mul(mulLhs, acc);
+        if (doAdd) acc = cds_add(addLhs, addRhs);
       }
-      if (opId == 12) return cds_sqrt(z);
+      return acc;
+    }`;
+}
+
+// Single-Call-Site Universal 96-Bit Compute Shader Builder (1 shader covers ALL 20 functions,
+// parameters, Taylor, AC, OC, AC+OC, and custom expressions with <= 1 static call site per op)
+export function buildUniversalComputeShader() {
+    const vmDispatcherGLSL = `
+    cqs cds_stage_op_vm(int opId, cqs z, cqs aux) {
       if (opId == 13) return cds_conj(z);
-      ${needsZetaFn ? `if (opId == 14) return cds_zeta(z);` : ''}
-      ${needsZetaAc ? `if (opId == 15) return cds_zeta_ac(z);` : ''}
-      ${needsGamma ? `if (opId == 16) return cds_gamma(z);` : ''}
-      ${needsLogGamma ? `if (opId == 17) return cds_loggamma(z);` : ''}
+      if (opId == 19 && z.re.x == 0.0 && z.im.x == 0.0) return cqs(QS_ONE, vec4(0.0));
+
+      const vec4 QS_INV12 = vec4(0.0833333358168602, -2.4835268656582607e-9, 8.270454847999707e-17, 2.75681828e-24);
+      const vec4 QS_INV360 = vec4(0.0027777778450399637, -6.726218534625204e-11, -1.07855606e-18, 0.0);
+      cqs r0 = cqs(vec4(0.0), vec4(0.0));
+      cqs r1 = r0; cqs r2 = r0; cqs r3 = r0; cqs r4 = r0; cqs r5 = r0;
+      cqs neg_s = r0;
+      bool reflect = false;
+      int bK = 1;
+      int bSub = 0;
+      int spLim = 1 + int(u_zero);
+
+      if (opId == 10 || opId == 11) {
+        spLim = 5 + int(u_zero);
+      } else if (opId == 14 || opId == 15) {
+        reflect = (opId == 15) && (z.re.x < 0.45);
+        spLim = (reflect ? 36 : 19) + int(u_zero);
+      } else if (opId == 16 || opId == 17) {
+        reflect = (z.re.x < 0.5);
+        spLim = (reflect ? 12 : 8) + int(u_zero);
+      } else if (opId == 19) {
+        spLim = 145 + int(u_zero);
+      }
+
+      for (int sp = 0; sp < spLim; sp++) {
+        int doTrig = 0;
+        bool doLn = false;
+        bool doSqrt = false;
+        bool doRcp = false;
+        bool doMul = false;
+        bool doAdd = false;
+        cqs tArg = z;
+        cqs lArg = z;
+        cqs sqArg = z;
+        cqs rcpArg = z;
+        cqs mA = z; cqs mB = z;
+        cqs aA = z; cqs aB = z;
+
+        if (opId <= 8) {
+          doTrig = opId;
+        } else if (opId == 9) {
+          doLn = true;
+        } else if (opId == 12) {
+          doSqrt = true;
+        } else if (opId == 10) {
+          if (sp == 0) { doMul = true; mA = z; mB = z; }
+          else if (sp == 1) { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_neg(r0); }
+          else if (sp == 2) { doSqrt = true; sqArg = r0; }
+          else if (sp == 3) { doAdd = true; aA = r0; aB = cqs(-z.im, z.re); }
+          else { doLn = true; lArg = r0; }
+        } else if (opId == 11) {
+          if (sp == 0) { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cqs(-z.im, z.re); }
+          else if (sp == 1) { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cqs(z.im, -z.re); }
+          else if (sp == 2) { doRcp = true; rcpArg = r1; }
+          else if (sp == 3) { doMul = true; mA = r0; mB = r1; }
+          else { doLn = true; lArg = r0; }
+        } else if (opId == 14 || opId == 15) {
+          if (sp == 0) {
+            doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_neg(z);
+          } else if (sp == 1) {
+            doMul = true; mA = neg_s; mB = cqs(QS_LN2, vec4(0.0));
+          } else if (sp == 2) {
+            doTrig = 8; tArg = r4;
+            doMul = true; mA = neg_s; mB = cqs(QS_LN3, vec4(0.0));
+          } else if (sp == 3) {
+            doTrig = 8; tArg = r4;
+            doMul = true; mA = r0; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[1], 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 4) {
+            doAdd = true; aA = r3; aB = r4;
+            doMul = true; mA = r2; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[2], 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 5) {
+            doAdd = true; aA = r3; aB = r4;
+            doMul = true; mA = r0; mB = r0;
+          } else if (sp == 6) {
+            doMul = true; mA = r5; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[3], 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 7) {
+            doAdd = true; aA = r3; aB = r4;
+            doMul = true; mA = neg_s; mB = cqs(QS_LN5, vec4(0.0));
+          } else if (sp == 8) {
+            doTrig = 8; tArg = r4;
+            doMul = true; mA = r0; mB = r2;
+          } else if (sp == 9) {
+            doMul = true; mA = r4; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[4], 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 10) {
+            doAdd = true; aA = r3; aB = r4;
+            doMul = true; mA = r2; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[5], 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 11) {
+            doAdd = true; aA = r3; aB = r4;
+            doMul = true; mA = neg_s; mB = cqs(QS_LN7, vec4(0.0));
+          } else if (sp == 12) {
+            doTrig = 8; tArg = r4;
+            doMul = true; mA = r0; mB = r5;
+          } else if (sp == 13) {
+            doMul = true; mA = r4; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[6], 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 14) {
+            doAdd = true; aA = r3; aB = r4;
+            if (opId == 14) { doRcp = true; rcpArg = cds_neg(r1); }
+          } else if (sp == 15) {
+            if (opId == 14) {
+              doAdd = true; aA = r3; aB = r5;
+              doMul = true; mA = cds_scale(r5, 8.0); mB = r2;
+            } else {
+              doAdd = true; aA = r3; aB = cds_scale(r5, BORWEIN_W[7]);
+            }
+          } else if (sp == 16) {
+            if (opId == 14) { doAdd = true; aA = r3; aB = r2; }
+            else { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_scale(r0, -2.0); }
+          } else if (sp == 17) {
+            if (opId == 14) { doAdd = true; aA = r3; aB = cds_scale(r5, -0.5); }
+            else { doRcp = true; rcpArg = r4; }
+          } else if (sp == 18) {
+            doMul = true; mA = r3; mB = r4;
+          } else if (sp == 19) {
+            doAdd = true; aA = r1; aB = cqs(vec4(4.0, 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 20) {
+            doLn = true; lArg = r2;
+            doRcp = true; rcpArg = r2;
+            doAdd = true; aA = r2; aB = cqs(vec4(-0.5, 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 21) {
+            doMul = true; mA = r5; mB = r3;
+          } else if (sp == 22) {
+            doAdd = true; aA = r3; aB = cds_neg(r2);
+            doMul = true; mA = r4; mB = r4;
+          } else if (sp == 23) {
+            doMul = true; mA = r5; mB = cqs(-QS_INV360, vec4(0.0));
+            doAdd = true; aA = r3; aB = cqs(QS_HALF_LN2PI_G, vec4(0.0));
+          } else if (sp == 24) {
+            doAdd = true; aA = r5; aB = cqs(QS_INV12, vec4(0.0));
+          } else if (sp == 25) {
+            doMul = true; mA = r4; mB = r5;
+          } else if (sp == 26) {
+            doAdd = true; aA = r3; aB = r5;
+            doMul = true; mA = cds_neg(r1); mB = cqs(QS_LN2PI, vec4(0.0));
+          } else if (sp == 27) {
+            doAdd = true; aA = r4; aB = cqs(QS_LN2, vec4(0.0));
+          } else if (sp == 28) {
+            doAdd = true; aA = r3; aB = r4;
+            doMul = true; mA = r1; mB = r1;
+          } else if (sp == 29) {
+            doTrig = 8; tArg = r3;
+            doMul = true; mA = r1; mB = cqs(vec4(3.0, 0.0, 0.0, 0.0), vec4(0.0));
+            doAdd = true; aA = r4; aB = cqs(QS_ONE, vec4(0.0));
+          } else if (sp == 30) {
+            doTrig = 18; tArg = cds_scale(z, 0.5);
+            doAdd = true; aA = r4; aB = r5;
+          } else if (sp == 31) {
+            doMul = true; mA = r4; mB = r4;
+          } else if (sp == 32) {
+            doAdd = true; aA = r4; aB = cqs(vec4(-1.0, 0.0, 0.0, 0.0), vec4(0.0));
+            doMul = true; mA = r2; mB = r0;
+          } else if (sp == 33) {
+            doRcp = true; rcpArg = r4;
+          } else if (sp == 34) {
+            doMul = true; mA = r3; mB = r4;
+          } else {
+            doMul = true; mA = r3; mB = r0;
+          }
+        } else if (opId == 16 || opId == 17) {
+          if (sp == 0) {
+            if (reflect) { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_neg(z); }
+          } else if (sp == 1) {
+            doAdd = true; aA = r0; aB = cqs(vec4(6.5, 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 2) {
+            doLn = true; lArg = r4;
+            doAdd = true; aA = r0; aB = cqs(vec4(-0.5, 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (sp == 3) {
+            doMul = true; mA = r2; mB = r1;
+            doLn = true; lArg = cds_lanczos_sum(r0);
+          } else if (sp == 4) {
+            doAdd = true; aA = r1; aB = cqs(QS_HALF_LN2PI_G, vec4(0.0));
+          } else if (sp == 5) {
+            doAdd = true; aA = r1; aB = cds_neg(r4);
+          } else if (sp == 6) {
+            doAdd = true; aA = r1; aB = r2;
+          } else if (sp == 7) {
+            if (opId == 16) { doTrig = 8; tArg = r2; }
+            else { doTrig = 18; tArg = z; }
+          } else if (sp == 8) {
+            if (opId == 16) { doTrig = 18; tArg = z; }
+            else { doLn = true; lArg = r3; }
+          } else if (sp == 9) {
+            if (opId == 16) { doMul = true; mA = r1; mB = r3; }
+            else { doAdd = true; aA = r1; aB = r2; }
+          } else if (sp == 10) {
+            if (opId == 16) { doRcp = true; rcpArg = r1; }
+            else { doAdd = true; aA = cqs(QS_LNPI_G, vec4(0.0)); aB = cds_neg(r1); }
+          } else {
+            doMul = true; mA = cqs(QS_PI, vec4(0.0)); mB = r1;
+          }
+        } else if (opId == 19) {
+          if (sp == 0) {
+            doMul = true; mA = z; mB = z;
+          } else if (bSub == 0) {
+            doMul = true; mA = r0; mB = r1;
+            doAdd = true; aA = aux; aB = cqs(vec4(float(bK), 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (bSub == 1) {
+            doMul = true; mA = r3; mB = cqs(vec4(float(bK), 0.0, 0.0, 0.0), vec4(0.0));
+          } else if (bSub == 2) {
+            doRcp = true; rcpArg = r3;
+          } else if (bSub == 3) {
+            doMul = true; mA = r1; mB = r3;
+          } else {
+            doAdd = true; aA = r2; aB = r1;
+          }
+        }
+
+        cqs tRes = r0;
+        if (doTrig > 0) tRes = cds_trig_hyp_vm(doTrig, tArg);
+        cqs lRes = r0;
+        if (doLn) lRes = cds_ln(lArg);
+        cqs sqRes = r0;
+        if (doSqrt) sqRes = cds_sqrt(sqArg);
+        cqs rcpRes = r0;
+        if (doRcp) rcpRes = cds_rcp(rcpArg);
+        cqs mRes = r0;
+        if (doMul) mRes = cds_mul(mA, mB);
+        cqs aRes = r0;
+        if (doAdd) aRes = cds_add(aA, aB);
+
+        if (opId <= 8) return tRes;
+        if (opId == 9) return lRes;
+        if (opId == 12) return sqRes;
+        if (opId == 10) {
+          if (sp == 0) r0 = mRes;
+          else if (sp == 1) r0 = aRes;
+          else if (sp == 2) r0 = sqRes;
+          else if (sp == 3) r0 = aRes;
+          else return cqs(lRes.im, -lRes.re);
+        } else if (opId == 11) {
+          if (sp == 0) r0 = aRes;
+          else if (sp == 1) r1 = aRes;
+          else if (sp == 2) r1 = rcpRes;
+          else if (sp == 3) r0 = mRes;
+          else return cqs(lRes.im * 0.5, -lRes.re * 0.5);
+        } else if (opId == 14 || opId == 15) {
+          if (sp == 0) {
+            r1 = aRes;
+            if (opId == 14) r3 = cqs(QS_ONE, vec4(0.0));
+            else r3 = cqs(vec4(BORWEIN_W[0], 0.0, 0.0, 0.0), vec4(0.0));
+            if (reflect) neg_s = cds_neg(r1);
+            else neg_s = cds_neg(z);
+          } else if (sp == 1) { r4 = mRes; }
+          else if (sp == 2) { r0 = tRes; r4 = mRes; }
+          else if (sp == 3) { r2 = tRes; r4 = mRes; }
+          else if (sp == 4) { r3 = aRes; r4 = mRes; }
+          else if (sp == 5) { r3 = aRes; r5 = mRes; }
+          else if (sp == 6) { r4 = mRes; }
+          else if (sp == 7) { r3 = aRes; r4 = mRes; }
+          else if (sp == 8) { r4 = tRes; r2 = mRes; }
+          else if (sp == 9) { r4 = mRes; }
+          else if (sp == 10) { r3 = aRes; r4 = mRes; }
+          else if (sp == 11) { r3 = aRes; r4 = mRes; }
+          else if (sp == 12) { r4 = tRes; r5 = mRes; }
+          else if (sp == 13) { r4 = mRes; }
+          else if (sp == 14) { r3 = aRes; if (opId == 14) r2 = rcpRes; }
+          else if (sp == 15) { r3 = aRes; if (opId == 14) r2 = mRes; }
+          else if (sp == 16) { if (opId == 14) r3 = aRes; else r4 = aRes; }
+          else if (sp == 17) { if (opId == 14) return aRes; else r4 = rcpRes; }
+          else if (sp == 18) { r0 = mRes; if (!reflect) return r0; }
+          else if (sp == 19) { r2 = aRes; }
+          else if (sp == 20) { r3 = lRes; r4 = rcpRes; r5 = aRes; }
+          else if (sp == 21) { r3 = mRes; }
+          else if (sp == 22) { r3 = aRes; r5 = mRes; }
+          else if (sp == 23) { r5 = mRes; r3 = aRes; }
+          else if (sp == 24) { r5 = aRes; }
+          else if (sp == 25) { r5 = mRes; }
+          else if (sp == 26) { r3 = aRes; r4 = mRes; }
+          else if (sp == 27) { r4 = aRes; }
+          else if (sp == 28) { r3 = aRes; r4 = mRes; }
+          else if (sp == 29) { r3 = tRes; r5 = mRes; r4 = aRes; }
+          else if (sp == 30) { r2 = tRes; r4 = aRes; }
+          else if (sp == 31) { r4 = mRes; }
+          else if (sp == 32) { r4 = aRes; r0 = mRes; }
+          else if (sp == 33) { r4 = rcpRes; }
+          else if (sp == 34) { r3 = mRes; }
+          else { return mRes; }
+        } else if (opId == 16 || opId == 17) {
+          if (sp == 0) { if (reflect) r0 = aRes; else r0 = z; }
+          else if (sp == 1) { r4 = aRes; }
+          else if (sp == 2) { r1 = lRes; r2 = aRes; }
+          else if (sp == 3) { r1 = mRes; r2 = lRes; }
+          else if (sp == 4) { r1 = aRes; }
+          else if (sp == 5) { r1 = aRes; }
+          else if (sp == 6) { r2 = aRes; if (opId == 17 && !reflect) return r2; }
+          else if (sp == 7) { r3 = tRes; if (opId == 16 && !reflect) return r3; }
+          else if (sp == 8) { if (opId == 16) r1 = tRes; else r1 = lRes; }
+          else if (sp == 9) { if (opId == 16) r1 = mRes; else r1 = aRes; }
+          else if (sp == 10) { if (opId == 16) r1 = rcpRes; else return aRes; }
+          else { return mRes; }
+        } else if (opId == 19) {
+          if (sp == 0) {
+            r0 = cds_scale(cds_neg(mRes), 0.25);
+            r1 = cqs(QS_ONE, vec4(0.0));
+            r2 = r1;
+            bK = 1;
+            bSub = 0;
+          } else if (bSub == 0) {
+            r1 = mRes; r3 = aRes; bSub = 1;
+          } else if (bSub == 1) {
+            r3 = mRes; bSub = 2;
+          } else if (bSub == 2) {
+            r3 = rcpRes; bSub = 3;
+          } else if (bSub == 3) {
+            r1 = mRes; bSub = 4;
+          } else {
+            r2 = aRes;
+            float tm = max(abs(r1.re.x), abs(r1.im.x));
+            float sm = max(1.0, max(abs(r2.re.x), abs(r2.im.x)));
+            if (tm <= 1e-29 * sm || bK >= 28) return r2;
+            bK++;
+            bSub = 0;
+          }
+        }
+      }
       return z;
     }
 
-    cqs cds_stage_chain_vm(int opId, cqs z, int n) {
+    cqs cds_stage_chain_vm(int opId, cqs z, cqs aux, int n) {
       cqs w = z;
-      for (int i = 0; i < n; i++) {
+      int lim = n + int(u_zero);
+      for (int i = 0; i < lim; i++) {
         if (cds_invalid(w)) break;
-        cqs wn = cds_stage_op_vm(opId, w);
+        cqs wn = cds_stage_op_vm(opId, w, aux);
         if (i > 0 && cds_invalid(wn)) break;
         if (wn.re == w.re && wn.im == w.im) {
           w = wn;
@@ -1669,58 +1638,48 @@ export function buildComputeShader(compiled) {
         w = wn;
       }
       return w;
-    }`
-        : '';
+    }
+    ${buildBytecodeVmGLSL()}`;
 
-    const staticBaseBody = compiled.outerChainFn
-        ? innerExpr === 'z'
-            ? `cqs w0 = ${compiled.outerChainFn}(z);
-      if (u_outerPowExp != 1 && stepInCycle == u_outerChainCount - 1) return cds_pow_int(w0, u_outerPowExp);
-      return w0;`
-            : `cqs arg;
-      if (stepInCycle == 0) {
-        arg = ${innerExpr};
-      } else {
-        arg = z;
-      }
-      cqs w0 = ${compiled.outerChainFn}(arg);
-      if (u_outerPowExp != 1 && stepInCycle == u_outerChainCount - 1) return cds_pow_int(w0, u_outerPowExp);
-      return w0;`
-        : `cqs w0 = ${innerExpr};
-      if (u_outerPowExp != 1) return cds_pow_int(w0, u_outerPowExp);
-      return w0;`;
+    const baseBody = `return eval_bytecode_vm(z, c_coord, stepInCycle);`;
 
-    const baseBody = isTapeVm
-        ? `cqs arg = z;
-      int startStage = (stepInCycle == 0) ? ((u_numInnerStages == 0 && u_vmInnerOp > 0) ? -1 : 0) : u_numInnerStages;
-      for (int s = startStage; s <= u_numInnerStages; s++) {
-        int idx = clamp(s, 0, 7);
-        int sOp = (s < 0) ? u_vmInnerOp : ((s < u_numInnerStages) ? u_innerStageOps[idx] : u_vmOuterOp);
-        int sCount = (s >= 0 && s < u_numInnerStages) ? u_innerStageCounts[idx] : 1;
-        int sPow = (s < 0) ? 1 : ((s < u_numInnerStages) ? u_innerStagePows[idx] : ((stepInCycle == u_outerChainCount - 1) ? u_outerPowExp : 1));
-        if (sOp > 0) {
-          arg = cds_stage_chain_vm(sOp, arg, sCount);
-        }
-        if (sPow != 1) {
-          arg = cds_pow_int(arg, sPow);
-        }
-      }
-      return arg;`
-        : staticBaseBody;
-
-    const evalBody = compiled.isDerivative
-        ? `const float h = 0.0000152587890625;
+    const evalBody = `const float h = 0.0000152587890625;
       const float inv2h = 32768.0;
-      cqs wp = eval_base(cds_add_f(z, h), c_coord, stepInCycle);
-      cqs wm = eval_base(cds_add_f(z, -h), c_coord, stepInCycle);
-      return cds_scale(cds_sub(wp, wm), inv2h);`
-        : `return eval_base(z, c_coord, stepInCycle);`;
+      cqs wp = cqs(vec4(0.0), vec4(0.0));
+      int dLim = 1 + u_bcMeta.z + int(u_zero);
+      for (int d = 0; d < dLim; d++) {
+        cqs zArg = z;
+        if (u_bcMeta.z == 1) {
+          float dh = (d == 0) ? h : -h;
+          zArg = cds_add_f(z, dh);
+        }
+        cqs val = eval_base(zArg, c_coord, stepInCycle);
+        if (u_bcMeta.z == 0) return val;
+        if (d == 0) {
+          wp = val;
+        } else {
+          return cds_scale(cds_sub(wp, val), inv2h);
+        }
+      }
+      return wp;`;
 
     return `#version 300 es
     precision highp float;
     precision highp int;
     layout(location = 0) out vec4 outRe;
     layout(location = 1) out vec4 outIm;
+
+    layout(std140) uniform BytecodeBlock {
+      ivec4 u_bcMeta;
+      vec4 u_hornerMeta;
+      vec4 u_hornerCenterRe;
+      vec4 u_hornerCenterIm;
+      ivec4 u_bcInstr[${BC_LIMITS.MAX_OPS}];
+      vec4 u_bcConstRe[${BC_LIMITS.MAX_CONSTS}];
+      vec4 u_bcConstIm[${BC_LIMITS.MAX_CONSTS}];
+      vec4 u_hornerCoeffRe[16];
+      vec4 u_hornerCoeffIm[16];
+    };
 
     uniform sampler2D u_prevRe;
     uniform sampler2D u_prevIm;
@@ -1736,7 +1695,6 @@ export function buildComputeShader(compiled) {
     uniform int u_outerChainCount;
     uniform int u_outerPowExp;
     uniform int u_vmOuterOp;
-    uniform int u_vmInnerOp;
     uniform int u_numInnerStages;
     uniform int u_innerStageOps[8];
     uniform int u_innerStageCounts[8];
@@ -1745,36 +1703,13 @@ export function buildComputeShader(compiled) {
     uniform vec4 u_chainSeedReQS;
     uniform vec4 u_chainSeedImQS;
     uniform float u_branchCutAngle;
-    uniform vec4 u_expBaseLnReQS;
-    uniform vec4 u_expBaseLnImQS;
-    uniform vec4 u_logBaseInvLnReQS;
-    uniform vec4 u_logBaseInvLnImQS;
-    uniform vec4 u_besselOrderReQS;
-    uniform vec4 u_besselOrderImQS;
-    uniform vec4 u_powerExpReQS;
-    uniform vec4 u_mobiusAReQS;
-    uniform vec4 u_mobiusAImQS;
-    uniform vec4 u_mobiusBReQS;
-    uniform vec4 u_mobiusBImQS;
-    uniform vec4 u_mobiusCReQS;
-    uniform vec4 u_mobiusCImQS;
-    uniform vec4 u_mobiusDReQS;
-    uniform vec4 u_mobiusDImQS;
 
     ${GLSL_CDS_CORE}
-    ${needsSincos ? GLSL_QS_SINCOS : ''}
-    ${needsTrigExp ? GLSL_CDS_TRIG_EXP : ''}
-    ${needsLn ? GLSL_CDS_LN_POW : ''}
-    ${needsPow ? GLSL_CDS_POW_FN : ''}
-    ${needsLogGamma ? GLSL_CDS_LOGGAMMA_CORE : ''}
-    ${needsGamma ? GLSL_CDS_GAMMA_FN : ''}
-    ${needsBessel ? GLSL_CDS_BESSEL_FN : ''}
-    ${needsZeta ? GLSL_CDS_ZETA_PRIME_POW : ''}
-    ${needsZetaFn ? GLSL_CDS_ZETA_BASE : ''}
-    ${needsZetaAc ? GLSL_CDS_ZETA_AC : ''}
+    ${GLSL_QS_SINCOS}
+    ${GLSL_CDS_TRIG_EXP}
+    ${GLSL_CDS_LN_POW}
+    ${GLSL_CDS_SPECIAL_ARITH}
     ${vmDispatcherGLSL}
-    ${activeChains.length > 0 ? GLSL_CDS_CHAIN_MACRO : ''}
-    ${activeChains.join('\n    ')}
 
     cqs eval_base(cqs z, cqs c_coord, int stepInCycle) {
       ${baseBody}
@@ -1797,15 +1732,13 @@ export function buildComputeShader(compiled) {
           outIm = w.im;
           return;
         }
-        ${
-            needsCCoord
-                ? `vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
-        vec3 scH, scL;
-        split3(u_scaleQS.xyz, scH, scL);
-        vec4 dx = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.x * 2.0);
-        vec4 dy = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.y * 2.0);
-        c_coord = cqs(qs_add(u_centerReQS, dx), qs_add(u_centerImQS, dy));`
-                : ''
+        if (u_bcMeta.w == 1) {
+          vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
+          vec3 scH, scL;
+          split3(u_scaleQS.xyz, scH, scL);
+          vec4 dx = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.x * 2.0);
+          vec4 dy = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.y * 2.0);
+          c_coord = cqs(qs_add(u_centerReQS, dx), qs_add(u_centerImQS, dy));
         }
       } else {
         vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
@@ -2289,156 +2222,7 @@ function extractRealConst(node) {
     return null;
 }
 
-function isExactPowerOfTwo(v) {
-    if (!Number.isFinite(v) || v === 0) return false;
-    const a = Math.abs(v);
-    const e = Math.log2(a);
-    return Number.isInteger(e) && e >= -64 && e <= 64 && Math.pow(2, e) === a;
-}
 
-function emitMulByRealConst(exprGLSL, rv) {
-    if (rv === 0) return 'cqs(vec4(0.0), vec4(0.0))';
-    if (rv === 1) return exprGLSL;
-    if (rv === -1) return `cds_neg(${exprGLSL})`;
-    if (isExactPowerOfTwo(rv)) return `cds_scale(${exprGLSL}, ${glslFloat(rv)})`;
-    return `cds_mul_qs(${exprGLSL}, ${qsVec4Literal(rv)})`;
-}
-
-function emitAddRealConst(exprGLSL, rv) {
-    if (rv === 0) return exprGLSL;
-    return `cds_add_re(${exprGLSL}, ${qsVec4Literal(rv)})`;
-}
-
-export function astToGLSL(node, varSym = 'z', stateConfig = null) {
-    const n = unwrapGroupNode(node);
-    switch (n.type) {
-        case 'ConstantNode': {
-            const v = Number(n.value);
-            if (!Number.isFinite(v)) throw new Error('Invalid numeric constant');
-            return cqsRealLiteral(v);
-        }
-        case 'literal': {
-            const re = typeof n.value === 'object' ? Number(n.value.re) : Number(n.value);
-            const im = typeof n.value === 'object' ? Number(n.value.im) : 0;
-            return im === 0 ? cqsRealLiteral(re) : cqsComplexLiteral(re, im);
-        }
-        case 'SymbolNode':
-        case 'variable':
-            if (n.name === 'z') return varSym;
-            if (n.name === 'c') return 'c_coord';
-            if (n.name === 'i') return 'cqs(vec4(0.0), vec4(1.0, 0.0, 0.0, 0.0))';
-            if (n.name === 'e') return 'cqs(QS_E, vec4(0.0))';
-            if (n.name === 'pi') return 'cqs(QS_PI, vec4(0.0))';
-            throw new Error(`Unknown symbol '${n.name}'`);
-        case 'unary': {
-            const a = astToGLSL(n.argument, varSym, stateConfig);
-            if (n.op === '-') return `cds_neg(${a})`;
-            if (n.op === '+') return a;
-            throw new Error(`Unsupported unary operator '${n.op}'`);
-        }
-        case 'OperatorNode':
-        case 'binary': {
-            if (n.type === 'OperatorNode' && n.isUnary()) {
-                const a = astToGLSL(n.args[0], varSym, stateConfig);
-                if (n.op === '-') return `cds_neg(${a})`;
-                if (n.op === '+') return a;
-                throw new Error(`Unsupported unary operator '${n.op}'`);
-            }
-            const leftNode = unwrapGroupNode(n.type === 'OperatorNode' ? n.args[0] : n.left);
-            const rightNode = unwrapGroupNode(n.type === 'OperatorNode' ? n.args[1] : n.right);
-            const lv = extractRealConst(leftNode);
-            const rv = extractRealConst(rightNode);
-            if (n.op === '+') {
-                if (lv !== null) return emitAddRealConst(astToGLSL(rightNode, varSym, stateConfig), lv);
-                if (rv !== null) return emitAddRealConst(astToGLSL(leftNode, varSym, stateConfig), rv);
-                return `cds_add(${astToGLSL(leftNode, varSym, stateConfig)}, ${astToGLSL(rightNode, varSym, stateConfig)})`;
-            }
-            if (n.op === '-') {
-                if (rv !== null) return emitAddRealConst(astToGLSL(leftNode, varSym, stateConfig), -rv);
-                return `cds_sub(${astToGLSL(leftNode, varSym, stateConfig)}, ${astToGLSL(rightNode, varSym, stateConfig)})`;
-            }
-            if (n.op === '*') {
-                if (lv !== null) return emitMulByRealConst(astToGLSL(rightNode, varSym, stateConfig), lv);
-                if (rv !== null) return emitMulByRealConst(astToGLSL(leftNode, varSym, stateConfig), rv);
-                return `cds_mul(${astToGLSL(leftNode, varSym, stateConfig)}, ${astToGLSL(rightNode, varSym, stateConfig)})`;
-            }
-            if (n.op === '/') {
-                if (rv !== null && rv !== 0) {
-                    if (isExactPowerOfTwo(rv)) return `cds_scale(${astToGLSL(leftNode, varSym, stateConfig)}, ${glslFloat(1 / rv)})`;
-                    return `cds_mul_qs(${astToGLSL(leftNode, varSym, stateConfig)}, ${qsVec4Literal(1 / rv)})`;
-                }
-                return `cds_div(${astToGLSL(leftNode, varSym, stateConfig)}, ${astToGLSL(rightNode, varSym, stateConfig)})`;
-            }
-            if (n.op === '^') {
-                const L = astToGLSL(leftNode, varSym, stateConfig);
-                if ((leftNode.type === 'SymbolNode' || leftNode.type === 'variable') && leftNode.name === 'e') {
-                    return `cds_exp(${astToGLSL(rightNode, varSym, stateConfig)})`;
-                }
-                if (rv !== null && Number.isInteger(rv)) {
-                    if (rv === 0) return 'cqs(QS_ONE, vec4(0.0))';
-                    if (rv === 1) return L;
-                    if (rv === 2) return `cds_sq(${L})`;
-                    if (rv === -1) return `cds_rcp(${L})`;
-                    if (rv === -2) return `cds_rcp(cds_sq(${L}))`;
-                    if (rv >= -64 && rv <= 64) {
-                        return `cds_pow_int(${L}, ${rv})`;
-                    }
-                }
-                return `cds_pow(${L}, ${astToGLSL(rightNode, varSym, stateConfig)})`;
-            }
-            throw new Error(`Unsupported operator '${n.op}'`);
-        }
-        case 'FunctionNode':
-        case 'call': {
-            const rawName = getCallFnName(n);
-            const args = n.args || [];
-            if (rawName === 'bessel') {
-                const argGLSL = astToGLSL(args[0], varSym, stateConfig);
-                const order = stateConfig?.besselOrder ?? { re: 0, im: 0 };
-                return `cds_bessel(${argGLSL}, ${cqsComplexLiteral(order.re, order.im)})`;
-            }
-            if (rawName === 'mobius' || rawName === 'polynomial' || rawName === 'power') {
-                const argGLSL = astToGLSL(args[0], varSym, stateConfig);
-                return emitCoreFunctionGLSL(rawName, argGLSL, 'c_coord', stateConfig || state);
-            }
-            if (rawName === 'abs') {
-                const argGLSL = astToGLSL(args[0], varSym, stateConfig);
-                return `cqs(qs_hypot((${argGLSL}).re, (${argGLSL}).im), vec4(0.0))`;
-            }
-            if (rawName === 'arg') {
-                const argGLSL = astToGLSL(args[0], varSym, stateConfig);
-                return `cqs(qs_atan2((${argGLSL}).im, (${argGLSL}).re), vec4(0.0))`;
-            }
-            if (rawName === 're') {
-                const argGLSL = astToGLSL(args[0], varSym, stateConfig);
-                return `cqs((${argGLSL}).re, vec4(0.0))`;
-            }
-            if (rawName === 'im') {
-                const argGLSL = astToGLSL(args[0], varSym, stateConfig);
-                return `cqs((${argGLSL}).im, vec4(0.0))`;
-            }
-            const fn = FN_MAP[rawName];
-            if (!fn) throw new Error(`Unknown function '${rawName}'`);
-            if (args.length !== 1) throw new Error(`'${rawName}' requires 1 argument`);
-            let count = 1;
-            let cur = args[0];
-            while (cur) {
-                cur = unwrapGroupNode(cur);
-                const curName = getCallFnName(cur);
-                if (curName && FN_MAP[curName] === fn && (cur.args?.length === 1)) {
-                    count++;
-                    cur = cur.args[0];
-                } else {
-                    break;
-                }
-            }
-            const inner = astToGLSL(cur, varSym, stateConfig);
-            return count === 1 ? `${fn}(${inner})` : `${fn}_chain(${inner}, ${count})`;
-        }
-        default:
-            throw new Error(`Unsupported syntax node '${n.type}'`);
-    }
-}
 
 const LANCZOS_CPU = [
     0.99999999999980993, 676.5203681218851, -1259.1392167224028,
@@ -2577,6 +2361,14 @@ export function evalSinglePrimCPU(fnName, a, stateConfig = null) {
         }
         case 'conj':
             return { re: x, im: -y };
+        case 'abs':
+            return { re: Math.hypot(x, y), im: 0 };
+        case 're':
+            return { re: x, im: 0 };
+        case 'im':
+            return { re: y, im: 0 };
+        case 'arg':
+            return { re: Math.atan2(y, x), im: 0 };
         case 'zeta':
         case 'zeta_ac': {
             const W = [0.99609375, -0.96484375, 0.85546875, -0.63671875, 0.36328125, -0.14453125, 0.03515625, -0.00390625];
@@ -2649,6 +2441,11 @@ export function evalAstCPU(node, z, c = z, stateConfig = null) {
             const fnName = getCallFnName(n);
             const fn = FN_MAP[fnName];
             const args = n.args || [];
+            if (fnName === 'bessel' && args.length === 2) {
+                const orderVal = evalAstCPU(args[0], z, c, stateConfig);
+                const argVal = evalAstCPU(args[1], z, c, stateConfig);
+                return evalSinglePrimCPU('bessel', argVal, { ...(stateConfig || {}), besselOrder: orderVal });
+            }
             let count = 1;
             let cur = args[0];
             while (cur && fn) {
@@ -2740,26 +2537,19 @@ function peelUnaryAndPowerStages(node) {
     return { stages, coreNode: cur };
 }
 
-// Law 75 & Law 76: Classify a multi-stage operator tape into one of the Universal Stage-Table VM families
-export function classifyTapeVmFamily(vmOuterOp, numInnerStages, innerStageOps, coreGLSL, outerPowExp = 1) {
-    if (coreGLSL !== 'z') return null;
-    if (vmOuterOp <= 0 && numInnerStages <= 0 && outerPowExp === 1) return null;
-    if (vmOuterOp < 0 || vmOuterOp > 17) return null;
-    const ops = [vmOuterOp];
+function isPureStageTape(vmOuterOp, numInnerStages, innerStageOps, isCoreZ, outerPowExp = 1) {
+    if (!isCoreZ) return false;
+    if (vmOuterOp <= 0 && numInnerStages <= 0 && outerPowExp === 1) return false;
+    if (vmOuterOp < 0 || vmOuterOp > 17) return false;
     for (let i = 0; i < numInnerStages; i++) {
         const op = innerStageOps[i] ?? 0;
-        if (op < 0 || op > 17) return null;
-        ops.push(op);
+        if (op < 0 || op > 17) return false;
     }
-    const hasZeta = ops.some(op => op === 14 || op === 15);
-    if (hasZeta) return 'VM_ZETA_TAPE';
-    const hasGamma = ops.some(op => op === 16 || op === 17);
-    if (hasGamma) return 'VM_GAMMA_TAPE';
-    const hasElemLn = ops.some(op => op >= 9 && op <= 13);
-    if (hasElemLn) return 'VM_ELEM_LN_TAPE';
-    const maxOp = Math.max(0, ...ops);
-    if (maxOp >= 1 && maxOp <= 8) return 'VM_TRIG_EXP';
-    return null;
+    return true;
+}
+
+function isHeavyStageOp(op) {
+    return op >= 14 && op <= 17;
 }
 
 export function compileMathExpression(rawExpr, stateConfig = null) {
@@ -2783,33 +2573,29 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
     const innerStageCounts = new Array(8).fill(1);
     const innerStagePows = new Array(8).fill(1);
 
-    const coreGLSL = astToGLSL(coreNode, 'z', stateConfig);
-    let innerGLSL = coreGLSL;
-    const stageSigParts = [];
+    const isCoreZ = Boolean(
+        coreNode && (coreNode.type === 'SymbolNode' || coreNode.type === 'variable') && coreNode.name === 'z'
+    );
     for (let s = 0; s < innerStages.length; s++) {
         const st = innerStages[s];
         innerStageOps[s] = st.fn ? (STAGE_OP_IDS[st.fn] || 0) : 0;
         innerStageCounts[s] = st.count;
         innerStagePows[s] = st.powExp;
-        stageSigParts.push(st.fn || 'pow');
-        if (st.fn) {
-            innerGLSL = `${st.fn}_chain(${innerGLSL}, u_innerStageCounts[${s}])`;
-        }
-        innerGLSL = `cds_pow_int(${innerGLSL}, u_innerStagePows[${s}])`;
     }
 
-    const fullGLSL = astToGLSL(root, 'z', stateConfig);
-    const shaderKey = `${outerChainFn || 'none'}::${stageSigParts.join('>')}::${innerGLSL}`;
     const vmOuterOp = outerChainFn ? (STAGE_OP_IDS[outerChainFn] || 0) : 0;
-    const vmInnerOp = numInnerStages === 1 && innerStageCounts[0] === 1 && innerStagePows[0] === 1 ? innerStageOps[0] : 0;
-    const vmFamily = classifyTapeVmFamily(vmOuterOp, numInnerStages, innerStageOps, coreGLSL, outerPowExp);
-    const vmProgramKey = vmFamily || shaderKey;
-    const isZeta = /\bcds_(zeta|zeta_ac|gamma|loggamma|bessel)\b/.test(fullGLSL);
-    const baseWeight = isZeta ? 4 : 1;
+    const useTape = isPureStageTape(vmOuterOp, numInnerStages, innerStageOps, isCoreZ, outerPowExp);
+    const bytecode = useTape ? null : compileAstToBytecode(root, stateConfig, { useConfiguredExpLog: false, lowerConfiguredOps: true });
+    const evalMode = useTape ? 0 : 1;
+    const vmProgramKey = 'VM_UNIVERSAL';
+    const isHeavy = isHeavyStageOp(vmOuterOp)
+        || innerStageOps.slice(0, numInnerStages).some(isHeavyStageOp)
+        || Boolean(bytecode?.isHeavy);
+    const baseWeight = isHeavy ? 4 : 1;
     const totalPrimWeight = stages.reduce((acc, st) => acc + (st.fn ? st.count : 0), 0);
     const astWeight = baseWeight * Math.max(1, Math.min(totalPrimWeight || 1, 32));
-    // Law 61 & Law 62: Formally verified 120 FPS batch cap from Bend 2 proof engine
-    const batchSize = compute120FpsBatchSize(isZeta ? 1 : 0, astWeight);
+    // Formally verified 120 FPS batch cap from Bend 2 proof engine
+    const batchSize = compute120FpsBatchSize(isHeavy ? 1 : 0, astWeight);
     const evalCPU = (re, im, steps, mode = 0) => {
         const c0 = { re, im };
         let w = c0;
@@ -2846,9 +2632,8 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
         return { re: w.re, im: w.im, iter: settledIter };
     };
     return {
-        fullGLSL,
-        innerGLSL,
-        coreGLSL,
+        label: String(rawExpr ?? '').trim() || 'z',
+        isCoreZ,
         outerChainFn,
         outerChainCount,
         outerPowExp,
@@ -2857,11 +2642,10 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
         innerStageCounts,
         innerStagePows,
         vmOuterOp,
-        vmInnerOp,
-        vmFamily,
         vmProgramKey,
+        evalMode,
+        bytecode,
         isDerivative: false,
-        shaderKey,
         batchSize,
         evalCPU
     };
@@ -2892,446 +2676,114 @@ function resolveChainableOp(fnKey, runtimeState) {
     return FN_MAP[fnKey] || null;
 }
 
-function emitLnWithConfigGLSL(argGLSL, runtimeState) {
-    const customBranch = hasCustomBranchCut(runtimeState);
-    const rawLn = customBranch
-        ? `cds_ln_branch(${argGLSL}, u_branchCutAngle)`
-        : `cds_ln(${argGLSL})`;
-    const logBase = runtimeState?.logBase;
-    if (isComplexBaseE(logBase)) return rawLn;
-    const br = Number(logBase.re) || 0;
-    const bi = Number(logBase.im) || 0;
-    const lnRe = Math.log(Math.hypot(br, bi));
-    const lnIm = Math.atan2(bi, br);
-    const d = lnRe * lnRe + lnIm * lnIm;
-    if (!Number.isFinite(d) || d === 0) return `cqs(vec4(0.0 / u_zero), vec4(0.0 / u_zero))`;
-    return `cds_mul(${rawLn}, cqs(u_logBaseInvLnReQS, u_logBaseInvLnImQS))`;
-}
+function tryDecomposeAlgebraicTape(runtimeState) {
+    const terms = Array.isArray(runtimeState?.algebraicChainingTerms)
+        ? runtimeState.algebraicChainingTerms
+        : [];
+    const nonZeroTerms = terms.filter(t => Number(t?.coeff?.re ?? 1) !== 0 || Number(t?.coeff?.im ?? 0) !== 0);
+    if (nonZeroTerms.length !== 1) return null;
 
-function emitExpWithConfigGLSL(argGLSL, runtimeState) {
-    const expBase = runtimeState?.expBase;
-    if (isComplexBaseE(expBase)) return `cds_exp(${argGLSL})`;
-    const br = Number(expBase.re) || 0;
-    const bi = Number(expBase.im) || 0;
-    if (br === 0 && bi === 0) return `cqs(vec4(0.0 / u_zero), vec4(0.0 / u_zero))`;
-    return `cds_exp(cds_mul(${argGLSL}, cqs(u_expBaseLnReQS, u_expBaseLnImQS)))`;
-}
+    const singleTerm = nonZeroTerms[0];
+    const coeffRe = Number(singleTerm?.coeff?.re ?? 1);
+    const coeffIm = Number(singleTerm?.coeff?.im ?? 0);
+    const factors = Array.isArray(singleTerm?.factors) ? singleTerm.factors : [];
+    if (coeffRe !== 1 || coeffIm !== 0 || factors.length !== 1) return null;
 
-function emitPolynomialGLSL(argGLSL, runtimeState) {
-    const n = Math.max(0, Math.min(32, Math.floor(Number(runtimeState?.polynomialN ?? 0))));
-    const coeffs = runtimeState?.polynomialCoeffs || [];
-    let highest = -1;
-    for (let k = n; k >= 0; k--) {
-        const c = coeffs[k];
-        if (c && (Number(c.re) !== 0 || Number(c.im) !== 0)) {
-            highest = k;
-            break;
-        }
-    }
-    if (highest < 0) return `cqs(vec4(0.0), vec4(0.0))`;
-    if (highest === 0) {
-        const c0 = coeffs[0] || { re: 0, im: 0 };
-        return cqsComplexLiteral(Number(c0.re) || 0, Number(c0.im) || 0);
-    }
-    if (
-        highest === 1 &&
-        (Number(coeffs[0]?.re) || 0) === 0 &&
-        (Number(coeffs[0]?.im) || 0) === 0 &&
-        Number(coeffs[1]?.re) === 1 &&
-        (Number(coeffs[1]?.im) || 0) === 0
-    ) {
-        return argGLSL;
-    }
-    if (
-        highest === 2 &&
-        (Number(coeffs[0]?.re) || 0) === 0 &&
-        (Number(coeffs[0]?.im) || 0) === 0 &&
-        (Number(coeffs[1]?.re) || 0) === 0 &&
-        (Number(coeffs[1]?.im) || 0) === 0 &&
-        Number(coeffs[2]?.re) === 1 &&
-        (Number(coeffs[2]?.im) || 0) === 0
-    ) {
-        return `cds_sq(${argGLSL})`;
-    }
-    const ckTop = coeffs[highest] || { re: 0, im: 0 };
-    let acc = cqsComplexLiteral(Number(ckTop.re) || 0, Number(ckTop.im) || 0);
-    for (let k = highest - 1; k >= 0; k--) {
-        const ck = coeffs[k] || { re: 0, im: 0 };
-        const cr = Number(ck.re) || 0;
-        const ci = Number(ck.im) || 0;
-        const prod = `cds_mul(${acc}, ${argGLSL})`;
-        if (cr === 0 && ci === 0) {
-            acc = prod;
-        } else if (ci === 0) {
-            acc = `cds_add_re(${prod}, ${cqsRealLiteral(cr)}.re)`;
-        } else {
-            acc = `cds_add(${prod}, ${cqsComplexLiteral(cr, ci)})`;
-        }
-    }
-    return acc;
-}
-
-export function emitCoreFunctionGLSL(fnKey, argGLSL, cSym, runtimeState) {
-    switch (fnKey) {
-        case 'identity':
-            return argGLSL;
-        case 'c':
-            return cSym;
-        case 'sin':
-            return `cds_sin(${argGLSL})`;
-        case 'cos':
-            return `cds_cos(${argGLSL})`;
-        case 'tan':
-            return `cds_tan(${argGLSL})`;
-        case 'sec':
-            return `cds_sec(${argGLSL})`;
-        case 'sinh':
-            return `cds_sinh(${argGLSL})`;
-        case 'cosh':
-            return `cds_cosh(${argGLSL})`;
-        case 'tanh':
-            return `cds_tanh(${argGLSL})`;
-        case 'asin':
-            return `cds_asin(${argGLSL})`;
-        case 'atan':
-            return `cds_atan(${argGLSL})`;
-        case 'gamma':
-            return `cds_gamma(${argGLSL})`;
-        case 'loggamma':
-            return `cds_loggamma(${argGLSL})`;
-        case 'bessel':
-            return `cds_bessel(${argGLSL}, cqs(u_besselOrderReQS, u_besselOrderImQS))`;
-        case 'exp':
-            return emitExpWithConfigGLSL(argGLSL, runtimeState);
-        case 'ln':
-        case 'log':
-            return emitLnWithConfigGLSL(argGLSL, runtimeState);
-        case 'power': {
-            const p = Number(runtimeState?.fractionalPowerN ?? 1);
-            if (Number.isInteger(p) && p === 2) return `cds_sq(${argGLSL})`;
-            if (Number.isInteger(p) && p >= -64 && p <= 64) return `cds_pow_int(${argGLSL}, ${p})`;
-            if (Math.abs(p - 0.5) < 1e-12 && !hasCustomBranchCut(runtimeState) && isComplexBaseE(runtimeState?.logBase)) {
-                return `cds_sqrt(${argGLSL})`;
-            }
-            const lnZ = emitLnWithConfigGLSL(argGLSL, runtimeState);
-            return `cds_exp(cds_mul(cqs(u_powerExpReQS, vec4(0.0)), ${lnZ}))`;
-        }
-        case 'mobius': {
-            const num = `cds_add(cds_mul(cqs(u_mobiusAReQS, u_mobiusAImQS), ${argGLSL}), cqs(u_mobiusBReQS, u_mobiusBImQS))`;
-            const den = `cds_add(cds_mul(cqs(u_mobiusCReQS, u_mobiusCImQS), ${argGLSL}), cqs(u_mobiusDReQS, u_mobiusDImQS))`;
-            return `cds_div(${num}, ${den})`;
-        }
-        case 'polynomial':
-            return emitPolynomialGLSL(argGLSL, runtimeState);
-        case 'zeta':
-            if (runtimeState?.zetaContinuationEnabled) {
-                return `cds_zeta_ac(${argGLSL})`;
-            }
-            return `cds_zeta(${argGLSL})`;
-        case 'zeta_ac':
-            return `cds_zeta_ac(${argGLSL})`;
-        default:
-            return argGLSL;
-    }
-}
-
-function emitAlgebraicChainingDecomposed(runtimeState) {
+    const f = factors[0];
+    const funcKey = f?.func || 'identity';
+    const pow = Number(f?.power ?? 1);
+    const isIntPow = Number.isInteger(pow) && pow !== 0 && pow >= -64 && pow <= 64;
     const zExprRaw = String(runtimeState?.algebraicChainingZExpr ?? 'z').trim() || 'z';
-    let zTransformed = 'z';
-    let compiledZ = null;
-    if (zExprRaw !== 'z') {
-        compiledZ = compileMathExpression(zExprRaw, runtimeState);
-        const normalizedZ = preprocessNotation(zExprRaw);
-        const parsedZ =
-            typeof window !== 'undefined' && window.math?.parse
-                ? window.math.parse(normalizedZ)
-                : parseExpression(normalizedZ);
-        zTransformed = astToGLSL(parsedZ, 'z', runtimeState);
+    const useCustomZ = zExprRaw !== 'z';
+
+    if (
+        funcKey === 'identity' &&
+        pow === 1 &&
+        !f.reciprocal &&
+        !f.log &&
+        !f.exp &&
+        (!f.chainedFunc || f.chainedFunc === 'none') &&
+        useCustomZ
+    ) {
+        try {
+            const compiledZ = compileMathExpression(zExprRaw, runtimeState);
+            if (compiledZ.evalMode === 0) return compiledZ;
+        } catch (_err) {
+            return null;
+        }
+        return null;
     }
+
+    if (f.log || f.exp || !isIntPow || !isStandardChainablePrim(funcKey, runtimeState)) {
+        return null;
+    }
+
+    const outerChainFn = resolveChainableOp(funcKey, runtimeState);
+    const allowMultiStep =
+        getBendRecurrenceMode(runtimeState) === 0 && runtimeState?.mapPresentation !== 'derivative';
+    const sameNested = allowMultiStep && f.chainedFunc === funcKey;
+    const outerChainCount = sameNested ? 2 : 1;
+    const outerPowExp = f.reciprocal ? -pow : pow;
+
+    const zStages = [];
+    if (useCustomZ) {
+        let compiledZ;
+        try {
+            compiledZ = compileMathExpression(zExprRaw, runtimeState);
+        } catch (_err) {
+            return null;
+        }
+        if (!compiledZ.isCoreZ) return null;
+        for (let s = 0; s < compiledZ.numInnerStages; s++) {
+            zStages.push({
+                op: compiledZ.innerStageOps[s],
+                count: compiledZ.innerStageCounts[s],
+                pow: compiledZ.innerStagePows[s]
+            });
+        }
+        if (compiledZ.outerChainFn || compiledZ.outerPowExp !== 1) {
+            zStages.push({
+                op: compiledZ.outerChainFn ? (STAGE_OP_IDS[compiledZ.outerChainFn] || 0) : 0,
+                count: compiledZ.outerChainCount,
+                pow: compiledZ.outerPowExp
+            });
+        }
+    }
+
+    if (!sameNested && f.chainedFunc && f.chainedFunc !== 'none') {
+        if (!isStandardChainablePrim(f.chainedFunc, runtimeState)) return null;
+        const chOp = resolveChainableOp(f.chainedFunc, runtimeState);
+        if (!chOp || !STAGE_OP_IDS[chOp]) return null;
+        zStages.push({ op: STAGE_OP_IDS[chOp], count: 1, pow: 1 });
+    }
+
+    if (zStages.length > 8) return null;
 
     const innerStageOps = new Array(8).fill(0);
     const innerStageCounts = new Array(8).fill(1);
     const innerStagePows = new Array(8).fill(1);
-
-    const terms = Array.isArray(runtimeState?.algebraicChainingTerms)
-        ? runtimeState.algebraicChainingTerms
-        : [];
-    if (terms.length === 0) {
-        const zero = 'cqs(vec4(0.0), vec4(0.0))';
-        return {
-            fullGLSL: zero,
-            innerGLSL: zero,
-            coreGLSL: zero,
-            outerChainFn: null,
-            outerChainCount: 1,
-            outerPowExp: 1,
-            numInnerStages: 0,
-            innerStageOps,
-            innerStageCounts,
-            innerStagePows,
-            stageSig: ''
-        };
+    for (let s = 0; s < zStages.length; s++) {
+        innerStageOps[s] = zStages[s].op;
+        innerStageCounts[s] = zStages[s].count;
+        innerStagePows[s] = zStages[s].pow;
     }
 
-    const nonZeroTerms = terms.filter(t => Number(t?.coeff?.re ?? 1) !== 0 || Number(t?.coeff?.im ?? 0) !== 0);
-
-    // Law 47, Law 51, Law 63, Law 75 & Law 76: Decompose single-term chainable outer primitive, inner stages, and integer power
-    if (nonZeroTerms.length === 1) {
-        const singleTerm = nonZeroTerms[0];
-        const coeffRe = Number(singleTerm?.coeff?.re ?? 1);
-        const coeffIm = Number(singleTerm?.coeff?.im ?? 0);
-        const factors = Array.isArray(singleTerm?.factors) ? singleTerm.factors : [];
-        if (coeffRe === 1 && coeffIm === 0 && factors.length === 1) {
-            const f = factors[0];
-            const funcKey = f.func || 'identity';
-            const pow = Number(f.power ?? 1);
-            const isIntPow = Number.isInteger(pow) && pow !== 0 && pow >= -64 && pow <= 64;
-            if (
-                funcKey === 'identity' &&
-                pow === 1 &&
-                !f.reciprocal &&
-                !f.log &&
-                !f.exp &&
-                (!f.chainedFunc || f.chainedFunc === 'none') &&
-                compiledZ
-            ) {
-                return {
-                    fullGLSL: compiledZ.fullGLSL,
-                    innerGLSL: compiledZ.innerGLSL,
-                    coreGLSL: compiledZ.coreGLSL,
-                    outerChainFn: compiledZ.outerChainFn,
-                    outerChainCount: compiledZ.outerChainCount,
-                    outerPowExp: compiledZ.outerPowExp,
-                    numInnerStages: compiledZ.numInnerStages,
-                    innerStageOps: compiledZ.innerStageOps,
-                    innerStageCounts: compiledZ.innerStageCounts,
-                    innerStagePows: compiledZ.innerStagePows,
-                    stageSig: compiledZ.shaderKey.split('::')[1] || ''
-                };
-            }
-            if (!f.log && !f.exp && isIntPow && isStandardChainablePrim(funcKey, runtimeState)) {
-                const outerChainFn = resolveChainableOp(funcKey, runtimeState);
-                const allowMultiStep =
-                    getBendRecurrenceMode(runtimeState) === 0 && runtimeState?.mapPresentation !== 'derivative';
-                const sameNested = allowMultiStep && f.chainedFunc === funcKey;
-                const outerChainCount = sameNested ? 2 : 1;
-                const outerPowExp = f.reciprocal ? -pow : pow;
-                const innerGLSL =
-                    !sameNested && f.chainedFunc && f.chainedFunc !== 'none'
-                        ? emitCoreFunctionGLSL(f.chainedFunc, zTransformed, 'c_coord', runtimeState)
-                        : zTransformed;
-                let fullGLSL = outerChainCount === 1
-                    ? `${outerChainFn}(${innerGLSL})`
-                    : `${outerChainFn}_chain(${innerGLSL}, ${outerChainCount})`;
-                if (outerPowExp === 2) {
-                    fullGLSL = `cds_sq(${fullGLSL})`;
-                } else if (outerPowExp !== 1) {
-                    fullGLSL = `cds_pow_int(${fullGLSL}, ${outerPowExp})`;
-                }
-
-                // Populate Universal Tape VM inner stages when zExpr and chainedFunc are standard chainable stages
-                let numInnerStages = 0;
-                let coreGLSL = innerGLSL;
-                if (!compiledZ) {
-                    if (!sameNested && f.chainedFunc && f.chainedFunc !== 'none' && isStandardChainablePrim(f.chainedFunc, runtimeState)) {
-                        const chOp = resolveChainableOp(f.chainedFunc, runtimeState);
-                        if (chOp && STAGE_OP_IDS[chOp]) {
-                            numInnerStages = 1;
-                            innerStageOps[0] = STAGE_OP_IDS[chOp];
-                            innerStageCounts[0] = 1;
-                            innerStagePows[0] = 1;
-                            coreGLSL = 'z';
-                        }
-                    } else if (innerGLSL === 'z') {
-                        coreGLSL = 'z';
-                    }
-                } else if (compiledZ.coreGLSL === 'z') {
-                    const zStages = [];
-                    for (let s = 0; s < compiledZ.numInnerStages; s++) {
-                        zStages.push({
-                            op: compiledZ.innerStageOps[s],
-                            count: compiledZ.innerStageCounts[s],
-                            pow: compiledZ.innerStagePows[s]
-                        });
-                    }
-                    if (compiledZ.outerChainFn || compiledZ.outerPowExp !== 1) {
-                        zStages.push({
-                            op: compiledZ.outerChainFn ? (STAGE_OP_IDS[compiledZ.outerChainFn] || 0) : 0,
-                            count: compiledZ.outerChainCount,
-                            pow: compiledZ.outerPowExp
-                        });
-                    }
-                    let validTape = true;
-                    if (!sameNested && f.chainedFunc && f.chainedFunc !== 'none') {
-                        if (isStandardChainablePrim(f.chainedFunc, runtimeState)) {
-                            const chOp = resolveChainableOp(f.chainedFunc, runtimeState);
-                            if (chOp && STAGE_OP_IDS[chOp]) {
-                                zStages.push({ op: STAGE_OP_IDS[chOp], count: 1, pow: 1 });
-                            } else {
-                                validTape = false;
-                            }
-                        } else {
-                            validTape = false;
-                        }
-                    }
-                    if (validTape && zStages.length <= 8) {
-                        numInnerStages = zStages.length;
-                        for (let s = 0; s < numInnerStages; s++) {
-                            innerStageOps[s] = zStages[s].op;
-                            innerStageCounts[s] = zStages[s].count;
-                            innerStagePows[s] = zStages[s].pow;
-                        }
-                        coreGLSL = 'z';
-                    }
-                }
-
-                return {
-                    fullGLSL,
-                    innerGLSL,
-                    coreGLSL,
-                    outerChainFn,
-                    outerChainCount,
-                    outerPowExp,
-                    numInnerStages,
-                    innerStageOps,
-                    innerStageCounts,
-                    innerStagePows,
-                    stageSig: ''
-                };
-            }
-        }
-    }
-
-    const termGLSLs = [];
-    for (const term of nonZeroTerms) {
-        const coeffRe = Number(term?.coeff?.re ?? 1);
-        const coeffIm = Number(term?.coeff?.im ?? 0);
-        const factors = Array.isArray(term?.factors) ? term.factors : [];
-        let termVal = null;
-        const isCoeffOne = coeffRe === 1 && coeffIm === 0;
-        const coeffLit = coeffIm === 0 ? cqsRealLiteral(coeffRe) : cqsComplexLiteral(coeffRe, coeffIm);
-
-        if (factors.length === 0) {
-            termVal = coeffLit;
-        } else {
-            for (let i = 0; i < factors.length; i++) {
-                const f = factors[i];
-                const funcKey = f.func || 'identity';
-                let fVal;
-                if (
-                    f.chainedFunc &&
-                    f.chainedFunc === funcKey &&
-                    isStandardChainablePrim(funcKey, runtimeState)
-                ) {
-                    // Law 47: Collapse identical nested unary chain into bounded loop macro
-                    const op = resolveChainableOp(funcKey, runtimeState);
-                    fVal = `${op}_chain(${zTransformed}, 2)`;
-                } else {
-                    let arg = zTransformed;
-                    if (f.chainedFunc && f.chainedFunc !== 'none') {
-                        arg = emitCoreFunctionGLSL(f.chainedFunc, arg, 'c_coord', runtimeState);
-                    }
-                    fVal = emitCoreFunctionGLSL(funcKey, arg, 'c_coord', runtimeState);
-                }
-                const pow = Number(f.power ?? 1);
-                if (pow !== 1) {
-                    if (Number.isInteger(pow) && pow === 2) {
-                        fVal = `cds_sq(${fVal})`;
-                    } else if (Number.isInteger(pow) && pow >= -64 && pow <= 64) {
-                        fVal = `cds_pow_int(${fVal}, ${pow})`;
-                    } else {
-                        fVal = `cds_pow(${fVal}, ${cqsRealLiteral(pow)})`;
-                    }
-                }
-                if (f.reciprocal) {
-                    fVal = `cds_rcp(${fVal})`;
-                }
-                if (f.log) {
-                    fVal = emitLnWithConfigGLSL(fVal, runtimeState);
-                }
-                if (f.exp) {
-                    fVal = emitExpWithConfigGLSL(fVal, runtimeState);
-                }
-                if (termVal === null) {
-                    termVal = isCoeffOne ? fVal : `cds_mul(${coeffLit}, ${fVal})`;
-                } else {
-                    termVal = `cds_mul(${termVal}, ${fVal})`;
-                }
-            }
-        }
-        if (termVal) termGLSLs.push(termVal);
-    }
-
-    if (termGLSLs.length === 0) {
-        const zero = 'cqs(vec4(0.0), vec4(0.0))';
-        return {
-            fullGLSL: zero,
-            innerGLSL: zero,
-            coreGLSL: zero,
-            outerChainFn: null,
-            outerChainCount: 1,
-            outerPowExp: 1,
-            numInnerStages: 0,
-            innerStageOps,
-            innerStageCounts,
-            innerStagePows,
-            stageSig: ''
-        };
-    }
-    let sum = termGLSLs[0];
-    for (let i = 1; i < termGLSLs.length; i++) {
-        sum = `cds_add(${sum}, ${termGLSLs[i]})`;
-    }
     return {
-        fullGLSL: sum,
-        innerGLSL: sum,
-        coreGLSL: sum,
-        outerChainFn: null,
-        outerChainCount: 1,
-        outerPowExp: 1,
-        numInnerStages: 0,
+        label: outerChainCount === 1 ? `${funcKey}(z)` : `${funcKey}^${outerChainCount}(z)`,
+        outerChainFn,
+        outerChainCount,
+        outerPowExp,
+        numInnerStages: zStages.length,
         innerStageOps,
         innerStageCounts,
-        innerStagePows,
-        stageSig: ''
+        innerStagePows
     };
-}
-
-function emitTaylorApproximationGLSL(runtimeState) {
-    const fnKey = runtimeState?.currentFunction || 'cos';
-    const center = runtimeState?.taylorSeriesCenter ?? { re: 0, im: 0 };
-    const order = Math.max(0, Math.min(32, Math.floor(Number(runtimeState?.taylorSeriesOrder ?? 3))));
-    let coeffs = null;
-    try {
-        coeffs = computeTaylorSeriesCoefficients(fnKey, center, order);
-    } catch (_err) {
-        coeffs = null;
-    }
-    if (!Array.isArray(coeffs) || coeffs.length === 0) {
-        return emitCoreFunctionGLSL(fnKey, 'z', 'c_coord', runtimeState);
-    }
-    const z0Re = Number(center.re) || 0;
-    const z0Im = Number(center.im) || 0;
-    const dz = z0Re === 0 && z0Im === 0 ? 'z' : `cds_sub(z, ${cqsComplexLiteral(z0Re, z0Im)})`;
-    let acc = cqsComplexLiteral(Number(coeffs[coeffs.length - 1]?.re) || 0, Number(coeffs[coeffs.length - 1]?.im) || 0);
-    for (let k = coeffs.length - 2; k >= 0; k--) {
-        const ck = coeffs[k] || { re: 0, im: 0 };
-        acc = `cds_add(cds_mul(${acc}, ${dz}), ${cqsComplexLiteral(Number(ck.re) || 0, Number(ck.im) || 0)})`;
-    }
-    const radius = Number(runtimeState?.taylorSeriesConvergenceRadius);
-    if (Number.isFinite(radius) && radius > 0) {
-        const r2 = glslFloat(radius * radius);
-        return `cds_mask_radius(${acc}, z, ${glslFloat(z0Re)}, ${glslFloat(z0Im)}, ${r2})`;
-    }
-    return acc;
 }
 
 export function compileStateToUnifiedExpression(runtimeState = state) {
     const fnKey = runtimeState?.currentFunction || 'cos';
     const isDerivative = runtimeState?.mapPresentation === 'derivative';
-    let fullGLSL;
-    let innerGLSL;
-    let coreGLSL = 'z';
+    let label = `${fnKey}(z)`;
     let outerChainFn = null;
     let outerChainCount = 1;
     let outerPowExp = 1;
@@ -3339,67 +2791,60 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
     let innerStageOps = new Array(8).fill(0);
     let innerStageCounts = new Array(8).fill(1);
     let innerStagePows = new Array(8).fill(1);
-    let stageSig = '';
+    let taylorCoeffs = null;
+    let allowTapeFastPath = false;
 
     if (runtimeState?.taylorSeriesEnabled) {
-        fullGLSL = emitTaylorApproximationGLSL(runtimeState);
-        innerGLSL = fullGLSL;
-        coreGLSL = fullGLSL;
+        const order = Math.max(0, Math.min(BC_LIMITS.MAX_TAYLOR_ORDER, Math.floor(Number(runtimeState?.taylorSeriesOrder ?? 3))));
+        const center = runtimeState?.taylorSeriesCenter ?? { re: 0, im: 0 };
+        try {
+            taylorCoeffs = computeTaylorSeriesCoefficients(fnKey, center, order);
+        } catch (_err) {
+            taylorCoeffs = null;
+        }
+        label = `taylor(${fnKey}, ${order})`;
     } else if (fnKey === 'algebraic_chaining') {
-        const decomposed = emitAlgebraicChainingDecomposed(runtimeState);
-        fullGLSL = decomposed.fullGLSL;
-        innerGLSL = decomposed.innerGLSL;
-        coreGLSL = decomposed.coreGLSL ?? decomposed.innerGLSL;
-        outerChainFn = decomposed.outerChainFn;
-        outerChainCount = decomposed.outerChainCount;
-        outerPowExp = decomposed.outerPowExp;
-        numInnerStages = decomposed.numInnerStages ?? 0;
-        innerStageOps = decomposed.innerStageOps ?? innerStageOps;
-        innerStageCounts = decomposed.innerStageCounts;
-        innerStagePows = decomposed.innerStagePows;
-        stageSig = decomposed.stageSig;
+        const tape = tryDecomposeAlgebraicTape(runtimeState);
+        if (tape) {
+            label = tape.label;
+            outerChainFn = tape.outerChainFn;
+            outerChainCount = tape.outerChainCount;
+            outerPowExp = tape.outerPowExp;
+            numInnerStages = tape.numInnerStages;
+            innerStageOps = tape.innerStageOps;
+            innerStageCounts = tape.innerStageCounts;
+            innerStagePows = tape.innerStagePows;
+            allowTapeFastPath = true;
+        } else {
+            label = 'algebraic_chaining';
+        }
     } else if (isStandardChainablePrim(fnKey, runtimeState)) {
         outerChainFn = resolveChainableOp(fnKey, runtimeState);
-        outerChainCount = 1;
-        outerPowExp = 1;
-        innerGLSL = 'z';
-        coreGLSL = 'z';
-        fullGLSL = `${outerChainFn}(z)`;
-    } else if (fnKey === 'power') {
-        const p = Number(runtimeState?.fractionalPowerN ?? 1);
-        fullGLSL = emitCoreFunctionGLSL('power', 'z', 'c_coord', runtimeState);
-        if (Number.isInteger(p) && p !== 0 && p >= -64 && p <= 64) {
-            innerGLSL = 'z';
-            coreGLSL = 'z';
-            outerPowExp = p;
-        } else {
-            innerGLSL = fullGLSL;
-            coreGLSL = fullGLSL;
-        }
-    } else {
-        fullGLSL = emitCoreFunctionGLSL(fnKey, 'z', 'c_coord', runtimeState);
-        innerGLSL = fullGLSL;
-        coreGLSL = fullGLSL;
+        allowTapeFastPath = true;
     }
 
-    const shaderKey = `${isDerivative ? 'deriv::' : ''}${outerChainFn || 'none'}::${stageSig ? `${stageSig}::` : ''}${innerGLSL}`;
     const vmOuterOp = outerChainFn ? (STAGE_OP_IDS[outerChainFn] || 0) : 0;
-    const innerPrimMatch = /^([a-z0-9_]+)\(z\)$/.exec(innerGLSL || '');
-    const vmInnerOp = innerGLSL === 'z' ? 0 : (innerPrimMatch && STAGE_OP_IDS[innerPrimMatch[1]] ? STAGE_OP_IDS[innerPrimMatch[1]] : -1);
-    const vmFamily = classifyTapeVmFamily(vmOuterOp, numInnerStages, innerStageOps, coreGLSL, outerPowExp);
-    const vmProgramKey = vmFamily ? `${isDerivative ? 'deriv::' : ''}${vmFamily}` : shaderKey;
+    const useTape = allowTapeFastPath
+        && isPureStageTape(vmOuterOp, numInnerStages, innerStageOps, true, outerPowExp);
+    const taylorActive = Boolean(runtimeState?.taylorSeriesEnabled && Array.isArray(taylorCoeffs) && taylorCoeffs.length > 0);
+    const bytecode = useTape
+        ? null
+        : compileStateToBytecode(runtimeState, { taylorActive, lowerConfiguredOps: true });
+    const evalMode = useTape ? 0 : 1;
+    // Universal single-shader closure: ALL functions, parameters, Taylor, AC, OC, and AC+OC share 1 shader (0 recompiles)
+    const vmProgramKey = 'VM_UNIVERSAL';
 
-    const isHeavy = /\bcds_(zeta|zeta_ac|gamma|loggamma|bessel)\b/.test(fullGLSL);
+    const isHeavy = isHeavyStageOp(vmOuterOp)
+        || innerStageOps.slice(0, numInnerStages).some(isHeavyStageOp)
+        || Boolean(bytecode?.isHeavy);
     const baseWeight = isHeavy ? 4 : 1;
     const innerWeight = innerStageCounts.slice(0, numInnerStages).reduce((a, b) => a + b, 0);
     const astWeight = baseWeight * Math.max(1, Math.min(outerChainCount + innerWeight, 32));
-    // Law 61 & Law 62: Formally verified 120 FPS batch cap from Bend 2 proof engine
+    // Formally verified 120 FPS batch cap from Bend 2 proof engine
     const batchSize = compute120FpsBatchSize(isHeavy ? 1 : 0, astWeight);
 
     return {
-        fullGLSL,
-        innerGLSL,
-        coreGLSL,
+        label,
         outerChainFn,
         outerChainCount,
         outerPowExp,
@@ -3408,11 +2853,12 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
         innerStageCounts,
         innerStagePows,
         vmOuterOp,
-        vmInnerOp: Math.max(0, vmInnerOp),
-        vmFamily,
         vmProgramKey,
+        evalMode,
+        bytecode,
+        taylorCoeffs,
+        taylorActive,
         isDerivative,
-        shaderKey,
         batchSize
     };
 }
@@ -3420,6 +2866,25 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
 // ============================================================================
 // 4. WEBGL2 3-FBO + 120 FPS ADAPTIVE BEND 2 LIVE UI WORKSTATION CONTROLLER
 // ============================================================================
+function inspectProgramMetadata(gl, program) {
+    const blockIdx = gl.getUniformBlockIndex(program, 'BytecodeBlock');
+    if (blockIdx !== gl.INVALID_INDEX) {
+        gl.uniformBlockBinding(program, blockIdx, 0);
+    }
+    const uniformLocations = new Map();
+    const numUniforms = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < numUniforms; i++) {
+        const info = gl.getActiveUniform(program, i);
+        if (!info) continue;
+        const name = info.name.replace(/\[0\]$/, '');
+        uniformLocations.set(name, {
+            loc: gl.getUniformLocation(program, info.name),
+            type: info.type
+        });
+    }
+    return { program, uniformLocations };
+}
+
 function createProgramInfo(gl, [vsSrc, fsSrc]) {
     const compile = (type, src) => {
         const sh = gl.createShader(type);
@@ -3448,18 +2913,7 @@ function createProgramInfo(gl, [vsSrc, fsSrc]) {
     }
     gl.deleteShader(vs);
     gl.deleteShader(fs);
-    const uniformLocations = new Map();
-    const numUniforms = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
-    for (let i = 0; i < numUniforms; i++) {
-        const info = gl.getActiveUniform(program, i);
-        if (!info) continue;
-        const name = info.name.replace(/\[0\]$/, '');
-        uniformLocations.set(name, {
-            loc: gl.getUniformLocation(program, info.name),
-            type: info.type
-        });
-    }
-    return { program, uniformLocations };
+    return inspectProgramMetadata(gl, program);
 }
 
 function setProgramUniforms(gl, progInfo, uniforms) {
@@ -3479,6 +2933,8 @@ function setProgramUniforms(gl, progInfo, uniforms) {
             gl.uniform1iv(loc, val);
         } else if (type === gl.INT || type === gl.BOOL) {
             gl.uniform1i(loc, Number(val));
+        } else if (type === gl.UNSIGNED_INT && typeof gl.uniform1ui === 'function') {
+            gl.uniform1ui(loc, Number(val) >>> 0);
         } else if (type === gl.FLOAT_VEC2) {
             gl.uniform2fv(loc, val);
         } else if (type === gl.FLOAT_VEC3) {
@@ -3584,9 +3040,9 @@ function getBendRecurrenceMode(runtimeState) {
     return 0;
 }
 
-// Synchronizes 110-digit BigInt camera state with zPlaneParams
-export function syncBigIntCameraFromPlaneParams(planeParams, forceFromFloat = false) {
-    if (!planeParams) return { centerReQS: splitDoubleToQS(0), centerImQS: splitDoubleToQS(0), scaleQS: splitDoubleToQS(2.4) };
+// Single unified 110-digit BigInt camera across all zoom scales (zero float64-vs-BigInt threshold switches)
+export function ensureBigIntCamera(planeParams, forceFromFloat = false) {
+    if (!planeParams) return false;
     const w = Math.max(1, planeParams.width || 800);
     const h = Math.max(1, planeParams.height || 600);
     const minDim = Math.min(w, h);
@@ -3608,37 +3064,17 @@ export function syncBigIntCameraFromPlaneParams(planeParams, forceFromFloat = fa
         Number.isFinite(planeParams.scaleMant) &&
         Number.isFinite(planeParams.scaleExp10);
 
-    const isDeepZoom =
-        (hasBigCamera && planeParams.scaleExp10 <= -7) ||
-        scalePx >= 1e9 ||
-        Math.abs(originX) >= 1e12 ||
-        Math.abs(originY) >= 1e12;
-
-    if (!forceFromFloat && hasBigCamera && (floatGeometryUnchanged || isDeepZoom)) {
-        if (!floatGeometryUnchanged) {
-            planeParams._lastSyncedOriginX = originX;
-            planeParams._lastSyncedOriginY = originY;
-            planeParams._lastSyncedScaleX = scalePx;
-            planeParams._lastSyncedWidth = w;
-            planeParams._lastSyncedHeight = h;
-        }
-        const scaleBig = numberToBigFixed(planeParams.scaleMant, planeParams.scaleExp10);
-        return {
-            centerReQS: bigFixedToQS(planeParams.centerBigX),
-            centerImQS: bigFixedToQS(planeParams.centerBigY),
-            scaleQS: bigFixedToQS(scaleBig)
-        };
+    if (!forceFromFloat && hasBigCamera && floatGeometryUnchanged) {
+        return true;
     }
 
     const centerRe = (0.5 * w - originX) / scalePx;
     const centerIm = (originY - 0.5 * h) / scalePx;
-    const centerBigX = numberToBigFixed(centerRe);
-    const centerBigY = numberToBigFixed(centerIm);
     const exp10 = rawScale > 0 && Number.isFinite(rawScale) ? Math.floor(Math.log10(rawScale)) : 0;
     const scaleMant = rawScale > 0 && Number.isFinite(rawScale) ? rawScale / Math.pow(10, exp10) : 2.4;
 
-    planeParams.centerBigX = centerBigX;
-    planeParams.centerBigY = centerBigY;
+    planeParams.centerBigX = numberToBigFixed(centerRe);
+    planeParams.centerBigY = numberToBigFixed(centerIm);
     planeParams.scaleMant = scaleMant;
     planeParams.scaleExp10 = exp10;
     planeParams._lastSyncedOriginX = originX;
@@ -3646,11 +3082,16 @@ export function syncBigIntCameraFromPlaneParams(planeParams, forceFromFloat = fa
     planeParams._lastSyncedScaleX = scalePx;
     planeParams._lastSyncedWidth = w;
     planeParams._lastSyncedHeight = h;
+    return true;
+}
 
-    const scaleBig = numberToBigFixed(scaleMant, exp10);
+export function syncBigIntCameraFromPlaneParams(planeParams, forceFromFloat = false) {
+    if (!planeParams) return { centerReQS: splitDoubleToQS(0), centerImQS: splitDoubleToQS(0), scaleQS: splitDoubleToQS(2.4) };
+    ensureBigIntCamera(planeParams, forceFromFloat);
+    const scaleBig = numberToBigFixed(planeParams.scaleMant, planeParams.scaleExp10);
     return {
-        centerReQS: bigFixedToQS(centerBigX),
-        centerImQS: bigFixedToQS(centerBigY),
+        centerReQS: bigFixedToQS(planeParams.centerBigX),
+        centerImQS: bigFixedToQS(planeParams.centerBigY),
         scaleQS: bigFixedToQS(scaleBig)
     };
 }
@@ -3677,14 +3118,7 @@ export const workstationState = {
 let ws = null;
 let expressionDirty = true;
 
-function getTotalChainSteps() {
-    const state = workstationState;
-    const baseSteps = Number(
-        bendEngine.live_ui_total_steps(state.mode, state.chainEnabled, state.chainCount)
-    );
-    const outerMul = Math.max(1, ws?.compiled?.outerChainCount ?? 1);
-    return baseSteps * outerMul;
-}
+
 
 function syncFromBendUI(w, nextUI) {
     w.liveUI = nextUI;
@@ -3712,7 +3146,7 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
     workstationState.resScale =
         Number.isFinite(Number(runtimeState.domainResScale)) && Number(runtimeState.domainResScale) > 0
             ? Number(runtimeState.domainResScale)
-            : 2.0;
+            : 1.5;
     workstationState.showModulus =
         runtimeState.domainShowModulus !== undefined
             ? Boolean(runtimeState.domainShowModulus)
@@ -3773,15 +3207,12 @@ function disposeWorkstationResources(w) {
         cancelAnimationFrame(w.rafId);
         w.rafId = null;
     }
+    if (w.pipeline) {
+        w.pipeline.dispose();
+        w.pipeline = null;
+    }
     const gl = w.gl;
     if (gl && typeof gl.isContextLost === 'function' && !gl.isContextLost()) {
-        if (w.shaderCache) {
-            for (const entry of w.shaderCache.values()) {
-                if (entry?.prog?.program) {
-                    gl.deleteProgram(entry.prog.program);
-                }
-            }
-        }
         if (w.displayProg?.program) {
             gl.deleteProgram(w.displayProg.program);
         }
@@ -3793,17 +3224,26 @@ function disposeWorkstationResources(w) {
         if (w.paletteTex) {
             gl.deleteTexture(w.paletteTex);
         }
+        if (w.bcUbo) {
+            gl.deleteBuffer(w.bcUbo);
+        }
         if (w.vbo) {
             gl.deleteBuffer(w.vbo);
         }
         if (w.vao) {
             gl.deleteVertexArray(w.vao);
         }
+        if (w.gpuFence && typeof gl.deleteSync === 'function') {
+            gl.deleteSync(w.gpuFence);
+        }
     }
-    w.shaderCache?.clear();
+    w.gpuFence = null;
+    w.gpuFenceAt = 0;
     w.computeProg = null;
     w.displayProg = null;
+    w.lastUboSignature = '';
     w.paletteTex = null;
+    w.bcUbo = null;
     w.vbo = null;
     w.vao = null;
     if (w.fbos) {
@@ -3862,20 +3302,35 @@ function ensureWorkstation(targetCanvas) {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
 
+    const bcUbo = gl.createBuffer();
+    const bcUboBuf = new ArrayBuffer(BC_UBO_BYTES);
+    const bcUboI32 = new Int32Array(bcUboBuf);
+    const bcUboF32 = new Float32Array(bcUboBuf);
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, bcUbo);
+    gl.bufferData(gl.UNIFORM_BUFFER, bcUboBuf, gl.DYNAMIC_DRAW);
+
+    // Law 70: Cache High-Definition 8192 FBO Texture Cap once (zero per-frame gl.getParameter IPC stalls)
+    const maxTex = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 8192, 8192);
     const paletteTex = buildPaletteLUTTexture(gl);
     const displayProg = createProgramInfo(gl, [VS_QUAD, FS_DISPLAY]);
+    const pipeline = new WebGLProgramPipeline(gl);
 
     const liveUI = bendEngine.live_ui_start();
     ws = {
         canvas: targetCanvas,
         gl,
+        maxTex,
         vao,
         vbo,
+        bcUbo,
+        bcUboBuf,
+        bcUboI32,
+        bcUboF32,
         paletteTex,
         displayProg,
+        pipeline,
         computeProg: null,
         compiled: null,
-        shaderCache: new Map(),
         fbos: {
             stateA: null,
             stateB: null,
@@ -3886,6 +3341,8 @@ function ensureWorkstation(targetCanvas) {
             readIdx: 0
         },
         rafId: null,
+        gpuFence: null,
+        gpuFenceAt: 0,
         adaptiveBatchScale: 1.0,
         lastComputeFrameTime: 0.0,
         didComputePrevFrame: false,
@@ -3899,7 +3356,8 @@ function ensureWorkstation(targetCanvas) {
         activeComputeCam: null,
         lastComputeSignature: '',
         lastCamSignature: '',
-        lastStyleSignature: ''
+        lastStyleSignature: '',
+        lastUboSignature: ''
     };
     expressionDirty = true;
 
@@ -3914,12 +3372,17 @@ function ensureWorkstation(targetCanvas) {
                         cancelAnimationFrame(ws.rafId);
                         ws.rafId = null;
                     }
-                    ws.shaderCache?.clear();
+                    ws.pipeline?.dispose();
+                    ws.pipeline = null;
                     ws.computeProg = null;
                     ws.displayProg = null;
+                    ws.lastUboSignature = '';
                     ws.paletteTex = null;
+                    ws.bcUbo = null;
                     ws.vao = null;
                     ws.vbo = null;
+                    ws.gpuFence = null;
+                    ws.gpuFenceAt = 0;
                     if (ws.fbos) {
                         ws.fbos.stateA = null;
                         ws.fbos.stateB = null;
@@ -3999,53 +3462,97 @@ function invalidateWorkstationCompute(w, runtimeState, planeParams) {
 }
 
 function computeParameterUniforms(runtimeState) {
-    const expBase = runtimeState?.expBase ?? { re: Math.E, im: 0 };
-    const expBr = Number(expBase.re) || 0;
-    const expBi = Number(expBase.im) || 0;
-    const expLnRe = expBr === 0 && expBi === 0 ? 0 : Math.log(Math.hypot(expBr, expBi));
-    const expLnIm = expBr === 0 && expBi === 0 ? 0 : Math.atan2(expBi, expBr);
-
-    const logBase = runtimeState?.logBase ?? { re: Math.E, im: 0 };
-    const logBr = Number(logBase.re) || 0;
-    const logBi = Number(logBase.im) || 0;
-    const logLnRe = Math.log(Math.hypot(logBr, logBi));
-    const logLnIm = Math.atan2(logBi, logBr);
-    const logDen = logLnRe * logLnRe + logLnIm * logLnIm;
-    const invLogLnRe = Number.isFinite(logDen) && logDen > 0 ? logLnRe / logDen : 1.0;
-    const invLogLnIm = Number.isFinite(logDen) && logDen > 0 ? -logLnIm / logDen : 0.0;
-
-    const besselOrder = runtimeState?.besselOrder ?? { re: 0, im: 0 };
-    const powerExp = Number(runtimeState?.fractionalPowerN ?? 1);
     const branchAngle = Number.isFinite(Number(runtimeState?.branchCutAngle))
         ? Number(runtimeState.branchCutAngle)
         : Math.PI;
-
-    const mA = runtimeState?.mobiusA ?? { re: 1, im: 0 };
-    const mB = runtimeState?.mobiusB ?? { re: 0, im: 0 };
-    const mC = runtimeState?.mobiusC ?? { re: 0, im: 0 };
-    const mD = runtimeState?.mobiusD ?? { re: 1, im: 0 };
-
     return {
-        u_branchCutAngle: branchAngle,
-        u_expBaseLnReQS: splitDoubleToQS(expLnRe),
-        u_expBaseLnImQS: splitDoubleToQS(expLnIm),
-        u_logBaseInvLnReQS: splitDoubleToQS(invLogLnRe),
-        u_logBaseInvLnImQS: splitDoubleToQS(invLogLnIm),
-        u_besselOrderReQS: splitDoubleToQS(Number(besselOrder.re) || 0),
-        u_besselOrderImQS: splitDoubleToQS(Number(besselOrder.im) || 0),
-        u_powerExpReQS: splitDoubleToQS(powerExp),
-        u_mobiusAReQS: splitDoubleToQS(Number(mA.re) || 0),
-        u_mobiusAImQS: splitDoubleToQS(Number(mA.im) || 0),
-        u_mobiusBReQS: splitDoubleToQS(Number(mB.re) || 0),
-        u_mobiusBImQS: splitDoubleToQS(Number(mB.im) || 0),
-        u_mobiusCReQS: splitDoubleToQS(Number(mC.re) || 0),
-        u_mobiusCImQS: splitDoubleToQS(Number(mC.im) || 0),
-        u_mobiusDReQS: splitDoubleToQS(Number(mD.re) || 0),
-        u_mobiusDImQS: splitDoubleToQS(Number(mD.im) || 0)
+        u_branchCutAngle: branchAngle
     };
 }
 
-function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, totalStepsForJob, camUniforms, runtimeState) {
+function writeQsIntoF32(target, offset, val) {
+    const qs = splitDoubleToQS(val);
+    target[offset] = qs[0];
+    target[offset + 1] = qs[1];
+    target[offset + 2] = qs[2];
+    target[offset + 3] = qs[3];
+}
+
+function uploadBytecodeUBO(w, runtimeState, uboSig) {
+    const { gl, bcUbo, bcUboI32, bcUboF32, compiled } = w;
+    if (!bcUbo || !compiled) return;
+    if (uboSig && w.lastUboSignature === uboSig) return;
+
+    const bc = compiled.bytecode;
+    const evalMode = compiled.evalMode === 1 && bc ? 1 : 0;
+    const isDeriv = compiled.isDerivative ? 1 : 0;
+    const usesC = evalMode === 1 && bc?.usesC ? 1 : 0;
+
+    bcUboI32[BC_UBO_OFF.META] = evalMode === 1 ? bc.opCount : 0;
+    bcUboI32[BC_UBO_OFF.META + 1] = evalMode;
+    bcUboI32[BC_UBO_OFF.META + 2] = isDeriv;
+    bcUboI32[BC_UBO_OFF.META + 3] = usesC;
+
+    if (evalMode === 0) {
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, bcUbo);
+        gl.bufferSubData(gl.UNIFORM_BUFFER, 0, bcUboI32, 0, 4);
+        w.lastUboSignature = uboSig || '';
+        return;
+    }
+
+    // Unified Horner table (Taylor series or Polynomial — mutually exclusive)
+    if (compiled.taylorActive && Array.isArray(compiled.taylorCoeffs)) {
+        const tCoeffs = compiled.taylorCoeffs;
+        const tOrder = Math.max(0, Math.min(BC_LIMITS.MAX_TAYLOR_ORDER, tCoeffs.length - 1));
+        const tCenter = runtimeState?.taylorSeriesCenter ?? { re: 0, im: 0 };
+        const tRadius = Number(runtimeState?.taylorSeriesConvergenceRadius);
+        const hasRadius = Number.isFinite(tRadius) && tRadius > 0 ? 1.0 : 0.0;
+        const cRe = Number(tCenter.re) || 0;
+        const cIm = Number(tCenter.im) || 0;
+        bcUboF32[BC_UBO_OFF.HORNER_META] = hasRadius > 0.5 ? tRadius * tRadius : 0.0;
+        bcUboF32[BC_UBO_OFF.HORNER_META + 1] = hasRadius;
+        bcUboF32[BC_UBO_OFF.HORNER_META + 2] = tOrder;
+        bcUboF32[BC_UBO_OFF.HORNER_META + 3] = cRe !== 0 || cIm !== 0 ? 1.0 : 0.0;
+        writeQsIntoF32(bcUboF32, BC_UBO_OFF.HORNER_CENTER_RE, cRe);
+        writeQsIntoF32(bcUboF32, BC_UBO_OFF.HORNER_CENTER_IM, cIm);
+        for (let k = 0; k <= tOrder; k++) {
+            const c = tCoeffs[k] || { re: 0, im: 0 };
+            writeQsIntoF32(bcUboF32, BC_UBO_OFF.HORNER_RE + k * 4, Number(c.re) || 0);
+            writeQsIntoF32(bcUboF32, BC_UBO_OFF.HORNER_IM + k * 4, Number(c.im) || 0);
+        }
+    } else {
+        const polyDeg = Math.max(0, Math.min(BC_LIMITS.MAX_POLY_DEGREE, Math.floor(Number(runtimeState?.polynomialN ?? 0))));
+        const polyCoeffs = runtimeState?.polynomialCoeffs || [];
+        bcUboF32[BC_UBO_OFF.HORNER_META] = 0.0;
+        bcUboF32[BC_UBO_OFF.HORNER_META + 1] = 0.0;
+        bcUboF32[BC_UBO_OFF.HORNER_META + 2] = polyDeg;
+        bcUboF32[BC_UBO_OFF.HORNER_META + 3] = 0.0;
+        for (let k = 0; k <= polyDeg; k++) {
+            const c = polyCoeffs[k] || { re: 0, im: 0 };
+            writeQsIntoF32(bcUboF32, BC_UBO_OFF.HORNER_RE + k * 4, Number(c.re) || 0);
+            writeQsIntoF32(bcUboF32, BC_UBO_OFF.HORNER_IM + k * 4, Number(c.im) || 0);
+        }
+    }
+
+    // Bytecode instructions & 96-bit QS constant table
+    for (let i = 0; i < bc.opCount; i++) {
+        const base = BC_UBO_OFF.INSTR + i * 4;
+        bcUboI32[base] = bc.ops[i];
+        bcUboI32[base + 1] = bc.args[i];
+        bcUboI32[base + 2] = 0;
+        bcUboI32[base + 3] = 0;
+    }
+    for (let i = 0; i < bc.constCount; i++) {
+        writeQsIntoF32(bcUboF32, BC_UBO_OFF.CONST_RE + i * 4, bc.constRe[i]);
+        writeQsIntoF32(bcUboF32, BC_UBO_OFF.CONST_IM + i * 4, bc.constIm[i]);
+    }
+
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, bcUbo);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, w.bcUboBuf);
+    w.lastUboSignature = uboSig || '';
+}
+
+function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, totalStepsForJob, camUniforms, runtimeState, uboSig) {
     const { gl, fbos, computeProg, vao } = w;
     const readFbo = fbos.readIdx === 0 ? fbos.stateA : fbos.stateB;
     const writeFbo = fbos.readIdx === 0 ? fbos.stateB : fbos.stateA;
@@ -4053,6 +3560,8 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
     const seedRe = Number(runtimeState.chainSeed?.re) || 0;
     const seedIm = Number(runtimeState.chainSeed?.im) || 0;
     const paramUniforms = computeParameterUniforms(runtimeState);
+
+    uploadBytecodeUBO(w, runtimeState, uboSig);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo.framebuffer);
     gl.viewport(0, 0, fbos.w, fbos.h);
@@ -4067,6 +3576,7 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
         u_centerImQS: camUniforms.centerImQS,
         u_scaleQS: camUniforms.scaleQS,
         u_zero: 0.0,
+        u_zeroBits: 0,
         u_passIndex: passIndex,
         u_batchSteps: batchSteps,
         u_completedSteps: doneBeforePass,
@@ -4075,7 +3585,6 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
         u_outerChainCount: w.compiled?.outerChainCount ?? 1,
         u_outerPowExp: w.compiled?.outerPowExp ?? 1,
         u_vmOuterOp: w.compiled?.vmOuterOp ?? 0,
-        u_vmInnerOp: w.compiled?.vmInnerOp ?? 0,
         u_numInnerStages: w.compiled?.numInnerStages ?? 0,
         u_innerStageOps: w.compiled?.innerStageOps ?? [0, 0, 0, 0, 0, 0, 0, 0],
         u_innerStageCounts: w.compiled?.innerStageCounts ?? [1, 1, 1, 1, 1, 1, 1, 1],
@@ -4089,25 +3598,33 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
     gl.bindVertexArray(null);
 }
 
-function buildComputeStateSignature(compiled, runtimeState) {
+function buildUboSignature(compiled, runtimeState) {
+    const evalMode = compiled.evalMode === 1 && compiled.bytecode ? 1 : 0;
+    const isDeriv = compiled.isDerivative ? 1 : 0;
+    if (evalMode === 0) return `em:0|d:${isDeriv}`;
+    const bcSig = bytecodeSignature(compiled.bytecode);
+    if (compiled.taylorActive) {
+        const tSig = `${runtimeState.taylorSeriesOrder}:${runtimeState.taylorSeriesCenter?.re},${runtimeState.taylorSeriesCenter?.im}:${runtimeState.taylorSeriesConvergenceRadius}:${(compiled.taylorCoeffs || []).map(c => `${c?.re ?? 0},${c?.im ?? 0}`).join(';')}`;
+        return `em:1|d:${isDeriv}|bc:${bcSig}|ty:${tSig}`;
+    }
+    const polyDeg = Math.max(0, Math.min(BC_LIMITS.MAX_POLY_DEGREE, Math.floor(Number(runtimeState.polynomialN ?? 0))));
+    const polySig = (runtimeState.polynomialCoeffs || []).slice(0, polyDeg + 1).map(c => `${c?.re ?? 0},${c?.im ?? 0}`).join(';');
+    return `em:1|d:${isDeriv}|bc:${bcSig}|pl:${polyDeg}:${polySig}`;
+}
+
+function buildComputeStateSignature(compiled, runtimeState, uboSig) {
     const mode = getBendRecurrenceMode(runtimeState);
     const chainEnabled = Boolean(runtimeState.chainingEnabled);
     const chainCount = chainEnabled ? Math.max(1, Math.floor(Number(runtimeState.chainCount) || 1)) : 1;
     const seedMode = chainEnabled ? runtimeState.chainingMode : 'recursion';
     const seedRe = seedMode === 'zero_seed' ? Number(runtimeState.chainSeed?.re) || 0 : 0;
     const seedIm = seedMode === 'zero_seed' ? Number(runtimeState.chainSeed?.im) || 0 : 0;
-    const expRe = Number(runtimeState.expBase?.re) || 0;
-    const expIm = Number(runtimeState.expBase?.im) || 0;
-    const logRe = Number(runtimeState.logBase?.re) || 0;
-    const logIm = Number(runtimeState.logBase?.im) || 0;
     const besRe = Number(runtimeState.besselOrder?.re) || 0;
     const besIm = Number(runtimeState.besselOrder?.im) || 0;
-    const powN = Number(runtimeState.fractionalPowerN ?? 1);
     const branch = Number(runtimeState.branchCutAngle ?? Math.PI);
-    const mob = `${runtimeState.mobiusA?.re},${runtimeState.mobiusA?.im},${runtimeState.mobiusB?.re},${runtimeState.mobiusB?.im},${runtimeState.mobiusC?.re},${runtimeState.mobiusC?.im},${runtimeState.mobiusD?.re},${runtimeState.mobiusD?.im}`;
     const nSt = compiled.numInnerStages || 0;
     const stSig = nSt > 0 ? `${(compiled.innerStageOps || []).slice(0, nSt).join(',')}:${(compiled.innerStageCounts || []).slice(0, nSt).join(',')}:${(compiled.innerStagePows || []).slice(0, nSt).join(',')}` : '';
-    return `${compiled.shaderKey}|oc:${compiled.outerChainCount}|op:${compiled.outerPowExp}|is:${nSt}:${stSig}|m:${mode}|ce:${chainEnabled ? 1 : 0}|cc:${chainCount}|sm:${seedMode}|sr:${seedRe}|si:${seedIm}|eb:${expRe},${expIm}|lb:${logRe},${logIm}|bo:${besRe},${besIm}|pn:${powN}|br:${branch}|mb:${mob}`;
+    return `${compiled.vmProgramKey}|${uboSig}|oo:${compiled.vmOuterOp}|oc:${compiled.outerChainCount}|op:${compiled.outerPowExp}|is:${nSt}:${stSig}|m:${mode}|ce:${chainEnabled ? 1 : 0}|cc:${chainCount}|sm:${seedMode}|sr:${seedRe}|si:${seedIm}|bo:${besRe},${besIm}|br:${branch}`;
 }
 
 function buildCameraSignature(planeParams) {
@@ -4162,7 +3679,6 @@ subscribeState(() => {
     expressionDirty = true;
     context.domainColoringDirty = true;
     requestDomainRedraw(true);
-    if (ws && state.domainColoringEnabled) scheduleWorkstationFrame(ws, zPlaneParams);
 }, [
     'currentFunction',
     'mapPresentation',
@@ -4190,7 +3706,6 @@ subscribeState(() => {
 subscribeState(() => {
     context.domainColoringDirty = true;
     requestDomainRedraw(true);
-    if (ws && state.domainColoringEnabled) scheduleWorkstationFrame(ws, zPlaneParams);
 }, [
     'chainingEnabled',
     'chainingMode',
@@ -4213,13 +3728,11 @@ subscribeState(({ value }) => {
     synchronizePlanarDomainVisibility();
     requestDomainRedraw(true);
     if (!value) cancelPlanarDomainColoring();
-    else if (ws) scheduleWorkstationFrame(ws, zPlaneParams);
 }, 'domainColoringEnabled');
 
 subscribeState(() => {
     synchronizePlanarDomainVisibility();
     requestDomainRedraw(true);
-    if (ws && state.domainColoringEnabled) scheduleWorkstationFrame(ws, zPlaneParams);
 }, ['laplaceModeEnabled', 'realPlotsEnabled', 'manifoldTransformationEnabled']);
 
 function scheduleWorkstationFrame(w, pP) {
@@ -4241,14 +3754,28 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.rafId = null;
     }
 
-    // 120 FPS adaptive batch controller (Laws 61 & 62): scale the per-frame batch from the measured frame delta
+    // Non-blocking WebGL2 GPU fence pacing: cap in-flight compute frames at <= 1 so continuous
+    // pan/zoom never floods the GPU command queue or stalls browser input/compositing.
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (w.gpuFence && typeof gl.getSyncParameter === 'function') {
+        const syncStatus = gl.getSyncParameter(w.gpuFence, gl.SYNC_STATUS);
+        if (syncStatus === gl.UNSIGNALED && (now - w.gpuFenceAt) < 2000) {
+            scheduleWorkstationFrame(w, pP);
+            return true;
+        }
+        gl.deleteSync(w.gpuFence);
+        w.gpuFence = null;
+    }
+
+    // 120 FPS adaptive batch controller: ignore idle gaps & preserve full throughput on 60Hz+ displays
     if (w.didComputePrevFrame && w.lastComputeFrameTime > 0) {
         const frameDt = now - w.lastComputeFrameTime;
-        if (frameDt > 14.0) {
-            w.adaptiveBatchScale = Math.max(0.15, w.adaptiveBatchScale * (10.0 / Math.min(frameDt, 80.0)));
-        } else if (frameDt < 7.5) {
-            w.adaptiveBatchScale = Math.min(1.5, w.adaptiveBatchScale * 1.12);
+        if (frameDt > 0 && frameDt < 200.0) {
+            if (frameDt > 22.0) {
+                w.adaptiveBatchScale = Math.max(0.25, w.adaptiveBatchScale * (16.0 / Math.min(frameDt, 80.0)));
+            } else if (frameDt < 18.5) {
+                w.adaptiveBatchScale = Math.min(1.5, w.adaptiveBatchScale * 1.15);
+            }
         }
     }
     w.lastComputeFrameTime = now;
@@ -4261,26 +3788,22 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     const dispW = cssW;
     const dispH = cssH;
 
-    if (!w.computeProg || !w.compiled || expressionDirty) {
-        const compiled = compileStateToUnifiedExpression(state);
-        workstationState.expr = compiled.fullGLSL;
-        const progKey = compiled.vmProgramKey || compiled.shaderKey;
-        const prevProgKey = w.compiled?.vmProgramKey || w.compiled?.shaderKey;
-        if (!w.computeProg || prevProgKey !== progKey) {
-            const cached = w.shaderCache.get(progKey);
-            if (cached) {
-                w.computeProg = cached.prog;
-                w.compiled = compiled;
-            } else {
-                const fsSrc = buildComputeShader(compiled);
-                const newProg = createProgramInfo(gl, [VS_QUAD, fsSrc]);
-                w.shaderCache.set(progKey, { prog: newProg, compiled });
-                w.computeProg = newProg;
-                w.compiled = compiled;
-            }
-        } else {
-            w.compiled = compiled;
+    // Single universal shader: compile once non-blockingly via KHR_parallel_shader_compile; never recompile on switches/edits
+    if (!w.computeProg) {
+        if (!w.pipeline.has('VM_UNIVERSAL') && !w.pipeline.isPending('VM_UNIVERSAL')) {
+            w.pipeline.startCompile('VM_UNIVERSAL', VS_QUAD, buildUniversalComputeShader(), inspectProgramMetadata);
         }
+        const readyProg = w.pipeline.poll('VM_UNIVERSAL');
+        if (!readyProg) {
+            scheduleWorkstationFrame(w, pP);
+            return true;
+        }
+        w.computeProg = readyProg;
+    }
+
+    if (!w.compiled || expressionDirty) {
+        w.compiled = compileStateToUnifiedExpression(state);
+        workstationState.expr = w.compiled.label;
         expressionDirty = false;
     }
 
@@ -4290,8 +3813,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.lastComputeSignature = '';
     }
 
-    // Law 70: High-Definition 8192 FBO Texture Cap for true 2x Ultra & 3x Extreme SSAA
-    const maxTex = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 8192, 8192);
+    const maxTex = w.maxTex || 8192;
     const fboScaleCap = Math.min(workstationState.resScale, maxTex / Math.max(1, dispW, dispH));
     const fboW = Math.max(1, Math.floor(dispW * fboScaleCap));
     const fboH = Math.max(1, Math.floor(dispH * fboScaleCap));
@@ -4300,7 +3822,8 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.lastComputeSignature = '';
     }
 
-    const computeSig = buildComputeStateSignature(w.compiled, state);
+    const uboSig = buildUboSignature(w.compiled, state);
+    const computeSig = buildComputeStateSignature(w.compiled, state, uboSig);
     const camSig = buildCameraSignature(pP);
     const styleSig = buildStyleSignature(state);
 
@@ -4340,7 +3863,8 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
             w.completedSteps,
             w.activeTotalSteps,
             w.activeComputeCam || syncBigIntCameraFromPlaneParams(pP),
-            state
+            state,
+            uboSig
         );
         const liveUI = w.liveUI;
         syncFromBendUI(w, bendEngine.live_ui_step_batch(liveUI, batchCap));
@@ -4392,6 +3916,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
             u_resolution: [dispW, dispH],
             u_fboResolution: [fbos.w, fbos.h],
             u_zero: 0.0,
+            u_zeroBits: 0,
             u_recurrenceMode: Number(bendEngine.live_ui_is_recurrence(workstationState.mode, workstationState.chainEnabled)),
             u_palette: workstationState.palette,
             u_paletteCount: domainPalettes.length,
@@ -4402,6 +3927,12 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         });
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.bindVertexArray(null);
+    }
+
+    if (didGlWork && typeof gl.fenceSync === 'function') {
+        w.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        w.gpuFenceAt = now;
+        gl.flush();
     }
 
     const stillRunning = w.needSeedPass || w.remainingSteps > 0 || w.pendingCompute || w.dirtyDisplay;

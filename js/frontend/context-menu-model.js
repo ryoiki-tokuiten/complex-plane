@@ -23,31 +23,16 @@ const attachMeta = (obj, props) => {
 function getCurrentZPlaneCenter(p = zPlaneParams) {
     if (!p) return { re: 0, im: 0, reStr: '0', imStr: '0' };
     syncBigIntCameraFromPlaneParams(p);
-    const w = Number.isFinite(p.width) && p.width > 0 ? p.width : 800;
-    const h = Number.isFinite(p.height) && p.height > 0 ? p.height : 600;
-    const sx = Number.isFinite(p.scale?.x) && p.scale.x > 0 ? p.scale.x : 100;
-    const sy = Number.isFinite(p.scale?.y) && p.scale.y > 0 ? p.scale.y : sx;
-    const hasBig = typeof p.centerBigX === 'bigint' && typeof p.centerBigY === 'bigint';
-    const isDeep = (hasBig && Number.isFinite(p.scaleExp10) && p.scaleExp10 <= -10) || sx >= 1e12 || Math.abs(p.origin?.x || 0) >= 1e14 || Math.abs(p.origin?.y || 0) >= 1e14;
-
-    if (hasBig && isDeep) {
-        const digits = Math.max(18, Math.min(80, Math.ceil(-(p.scaleExp10 || -15)) + 6));
-        return attachMeta({ re: cleanNum(bigFixedToNumber(p.centerBigX)), im: cleanNum(bigFixedToNumber(p.centerBigY)) }, {
-            reStr: bigFixedToString(p.centerBigX, digits), imStr: bigFixedToString(p.centerBigY, digits),
-            bigRe: p.centerBigX, bigIm: p.centerBigY
-        });
-    }
-    let re = 0, im = 0;
-    if (Number.isFinite(p.origin?.x) && Number.isFinite(p.origin?.y) && Math.abs(p.origin.x) < 1e14 && Math.abs(p.origin.y) < 1e14) {
-        re = (w * 0.5 - p.origin.x) / sx; im = (p.origin.y - h * 0.5) / sy;
-    } else if (hasBig) {
-        re = bigFixedToNumber(p.centerBigX); im = bigFixedToNumber(p.centerBigY);
-    } else if (Array.isArray(p.currentVisXRange) && Array.isArray(p.currentVisYRange)) {
-        re = (p.currentVisXRange[0] + p.currentVisXRange[1]) * 0.5;
-        im = (p.currentVisYRange[0] + p.currentVisYRange[1]) * 0.5;
-    }
-    const cRe = cleanNum(re), cIm = cleanNum(im);
-    return attachMeta({ re: cRe, im: cIm }, { reStr: String(cRe), imStr: String(cIm) });
+    const cRe = cleanNum(bigFixedToNumber(p.centerBigX));
+    const cIm = cleanNum(bigFixedToNumber(p.centerBigY));
+    const exp = Number.isFinite(p.scaleExp10) ? Math.max(0, Math.ceil(-p.scaleExp10)) : 0;
+    const digits = Math.max(15, Math.min(80, exp + 6));
+    return attachMeta({ re: cRe, im: cIm }, {
+        reStr: bigFixedToString(p.centerBigX, digits),
+        imStr: bigFixedToString(p.centerBigY, digits),
+        bigRe: p.centerBigX,
+        bigIm: p.centerBigY
+    });
 }
 
 function formatZPlaneCoordinates(re, im) {
