@@ -200,7 +200,7 @@ const exported = [
     '_ce_compute_taylor_coefficients',
     '_ce_generate_input_shape', '_ce_generate_radial_steps',
     '_ce_generate_viewport_grid_pixels',
-    '_ce_build_planar_line', '_ce_build_planar_lines', '_ce_build_planar_polyline',
+    '_ce_build_planar_line', '_ce_build_planar_lines', '_ce_build_planar_polyline', '_ce_build_manifold_curves',
     '_ce_generate_transform_signal', '_ce_compute_spectrum', '_ce_build_laplace_winding',
     '_ce_generate_laplace_analysis',
     '_ce_build_laplace_surface', '_ce_build_real_surface', '_ce_build_image_mesh',
@@ -209,6 +209,7 @@ const exported = [
     '_ce_build_fold_preimage_markers',
     '_ce_project_precise_pixels',
     '_ce_project_precise_pixels_to_canvas', '_ce_project_values_to_precise',
+    '_ce_build_precise_curve',
     '_ce_trace_streamlines', '_ce_build_vector_field', '_ce_build_tissot',
     '_ce_find_preimages', '_ce_find_polynomial_roots', '_ce_analyze_contour', '_ce_estimate_residue',
     '_ce_generate_contour_points', '_ce_classify_contour_singularities'

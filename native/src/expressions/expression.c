@@ -296,7 +296,7 @@ int ce_evaluate_expression_one(const ce_map_config *map_config,
                 right = stack[--size]; left = stack[size - 1];
                 double divisor;
                 if (!real_value(left, &real, error) || !real_value(right, &divisor, error)) return 0;
-                if (fabs(divisor) <= CE_EXPR_EPSILON) { *error = EXPR_ERROR_MOD_ZERO; return 0; }
+                if (divisor == 0.0) { *error = EXPR_ERROR_MOD_ZERO; return 0; }
                 stack[size - 1] = make_complex(fmod(real, divisor), 0.0);
                 break;
             case EXPR_GCD: {
@@ -332,11 +332,16 @@ int ce_evaluate_expression_one(const ce_map_config *map_config,
                 else if (instruction.opcode == EXPR_SUB) stack[size - 1] = ce_sub(left, right);
                 else if (instruction.opcode == EXPR_MUL) stack[size - 1] = ce_mul(left, right);
                 else if (instruction.opcode == EXPR_DIV) {
-                    if (hypot(right.re, right.im) <= CE_EXPR_EPSILON) {
+                    if (right.re == 0.0 && right.im == 0.0) {
                         *error = EXPR_ERROR_DIVISION_ZERO;
                         return 0;
                     }
-                    stack[size - 1] = ce_div(left, right);
+                    const ce_complex quotient = ce_div(left, right);
+                    if (!isfinite(quotient.re) || !isfinite(quotient.im)) {
+                        *error = EXPR_ERROR_DIVISION_ZERO;
+                        return 0;
+                    }
+                    stack[size - 1] = quotient;
                 } else if (instruction.opcode == EXPR_POW) stack[size - 1] = ce_pow(left, right);
                 else if (instruction.opcode >= EXPR_EQUAL && instruction.opcode <= EXPR_GREATER_EQUAL) {
                     int comparison = 0;

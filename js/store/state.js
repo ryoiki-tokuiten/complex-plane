@@ -129,7 +129,6 @@ const rawState = {
     domainPaletteGuideVisible: false,
     surfacePaletteGuideVisible: false,
     contextMenuPanel: '',
-    verticalLayoutEnabled: typeof localStorage !== 'undefined' ? localStorage.getItem('complex_verticalLayoutEnabled') === 'true' : false,
 
     cauchyIntegralModeEnabled: false,
     arbitraryShapeMode: 'draw',
@@ -192,8 +191,8 @@ const rawState = {
     riemannSurfaceHeightClip: 8.0,
     riemannSurfaceWireframe: true,
     contoursEnabled: false,
-    contourInterval: 0.5,
-    contourThickness: 1.5,
+    contourInterval: 2,
+    contourThickness: 0.5,
     laplaceModeEnabled: false,
     laplaceFunction: 'exponential',
     laplaceFrequency: 2.0,
@@ -235,10 +234,8 @@ const rawState = {
     isFourier3DFullScreen: false,
     realPlotsEnabled: false,
     realPlotsInputExpr: 'x',
-    realPlotsInputIsCustom: false,
     realPlotsInputError: '',
     realPlotsImagExpr: '0',
-    realPlotsImagIsCustom: false,
     realPlotsImagError: '',
     realPlotsOutputComponent: 'real',
     surfacePalette: 'viridis',
@@ -265,10 +262,18 @@ const rawState = {
     chainingMode: 'recursion',
     chainSeed: { re: 0, im: 0 },
     chainCount: 1,
+    progressiveIterationEnabled: typeof localStorage !== 'undefined' ? localStorage.getItem('complex_progressiveIterationEnabled') === 'true' : false,
+    progressiveIterationStep: 1,
+    progressiveIterationPlaying: false,
+    progressiveIterationSpeed: 2,
     currentFunctionPreset: null,
     orbitColoringMode: 'value',
 
     algebraicChainingEnabled: false,
+    selectedBaseFunction: 'cos',
+    customFunctionMode: 'expression',
+    customFunctionExpr: 'cos(z)',
+    customFunctionError: '',
     algebraicChainingZExpr: 'z',
     algebraicChainingTerms: [
         {
@@ -335,6 +340,11 @@ const store = createObservableStore(rawState, {
     normalize(key, value, values) {
         if (key === 'show2DContourPlot' && value === true &&
             !values.realPlotsEnabled && !values.riemannSurfaceEnabled && !values.laplaceModeEnabled) return false;
+        if (key === 'probeActive' && value === true && values.chainingEnabled) return false;
+        if (key === 'progressiveIterationStep') {
+            const total = Math.max(1, Math.floor(Number(values.chainCount) || 1));
+            return Math.max(1, Math.min(total, Math.floor(Number(value) || 1)));
+        }
         return value;
     }
 });
@@ -343,6 +353,52 @@ export const state = store.state;
 export const mutateState = store.mutate;
 export const subscribeState = store.subscribe;
 export const getStateSignal = store.getSignal;
+
+export function isProbeAllowed(runtimeState = state) {
+    return Boolean(
+        !runtimeState.chainingEnabled &&
+        !runtimeState.navigationModeEnabled &&
+        !runtimeState.laplaceModeEnabled &&
+        !(runtimeState.manifold3dViewEnabled && runtimeState.manifoldTransformationEnabled)
+    );
+}
+
+export function getEffectiveChainCount(runtimeState = state) {
+    if (!runtimeState?.chainingEnabled) return 1;
+    const total = Math.max(1, Math.floor(Number(runtimeState.chainCount) || 1));
+    if (runtimeState.progressiveIterationEnabled && total > 1) {
+        return Math.max(1, Math.min(total, Math.floor(Number(runtimeState.progressiveIterationStep) || 1)));
+    }
+    return total;
+}
+
+// Fundamental invariant: probe is always hidden and inactive during output chaining.
+// When progressive disclosure is enabled, complete the full pass (chainCount) by default
+// and let the user choose when to step or play iteration by iteration.
+subscribeState(({ value }) => {
+    if (value) {
+        if (state.probeActive) state.probeActive = false;
+        const total = Math.max(1, Math.floor(Number(state.chainCount) || 1));
+        state.progressiveIterationStep = total;
+        state.progressiveIterationPlaying = false;
+    } else if (state.progressiveIterationPlaying) {
+        state.progressiveIterationPlaying = false;
+    }
+}, 'chainingEnabled');
+
+subscribeState(({ value }) => {
+    const total = Math.max(1, Math.floor(Number(value) || 1));
+    state.progressiveIterationStep = total;
+    if (state.progressiveIterationPlaying) state.progressiveIterationPlaying = false;
+}, 'chainCount');
+
+subscribeState(({ value }) => {
+    const total = Math.max(1, Math.floor(Number(state.chainCount) || 1));
+    if (value) {
+        state.progressiveIterationStep = total;
+    }
+    if (state.progressiveIterationPlaying) state.progressiveIterationPlaying = false;
+}, 'progressiveIterationEnabled');
 
 // Preserve mutual exclusivity between domain coloring and 3D manifold modes.
 subscribeState(({ value }) => {
@@ -370,6 +426,10 @@ subscribeState(() => {
         state.canvasClickPickerTarget = null;
         state.taylorSeriesCanvasClickCenterEnabled = false;
         state.taylorSeriesHoverPoint = null;
+    }
+    if (state.progressiveIterationEnabled && state.chainingEnabled) {
+        state.progressiveIterationStep = Math.max(1, Math.floor(Number(state.chainCount) || 1));
+        state.progressiveIterationPlaying = false;
     }
 }, 'currentFunction');
 

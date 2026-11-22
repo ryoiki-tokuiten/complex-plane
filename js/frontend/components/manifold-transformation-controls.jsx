@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 import { useAppState } from '../ui-state.js';
+import { Icon } from './icon.jsx';
 import { getManifold } from '../../rendering/manifold-registry.js';
 import {
     setManifoldTransformationProgress,
@@ -8,14 +9,6 @@ import {
 } from '../../rendering/manifold-transformation-animation.js';
 
 const SPEEDS = [0.1, 0.5, 1];
-
-function PlaybackIcon({ playing }) {
-    return <svg viewBox="0 0 24 24">
-        {playing
-            ? <><rect x="6" y="4" width="4" height="16" /><rect x="14" y="4" width="4" height="16" /></>
-            : <path d="M8 5v14l11-7z" />}
-    </svg>;
-}
 
 export function ManifoldTransformationControls({ plane }) {
     const suffix = plane === 'z' ? 'Z' : 'W';
@@ -31,9 +24,9 @@ export function ManifoldTransformationControls({ plane }) {
         </div>
         <div class="transformation-hud-controls">
             <button id={`${plane}_transformation_play_pause_btn`} type="button"
-                class={`hud-play-btn${playing ? ' playing' : ''}`} aria-label="Play/Pause transformation animation"
+                class={`hud-play-btn${playing ? ' playing' : ''}`} aria-label={playing ? 'Pause morph' : 'Play morph'}
                 onClick={() => toggleManifoldTransformationAnimation(plane)}>
-                <PlaybackIcon playing={playing} />
+                <Icon name={playing ? 'pause' : 'play'} size={14} />
             </button>
             <div class="hud-slider-container">
                 <input type="range" id={`${plane}_transformation_progress_slider`} min="0" max="1" step="0.001"

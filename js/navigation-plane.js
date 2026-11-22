@@ -2,10 +2,13 @@ import { state, zPlaneParams, wPlaneParams } from './store/state.js';
 import { runtime } from './store/runtime.js';
 import { requestDomainRedraw } from './rendering/redraw-scheduler.js';
 import { ROCKET_DATA_URIS } from './rocket-assets.js';
-import { getChainedTransformFunction } from './native/map-runtime.js';
+import { resolveActiveMap } from './math/active-map.js';
+import { nativeOptionsForActiveMap } from './native/map-runtime.js';
+import { queryComputeChannel } from './native/compute-scheduler.js';
 import { updatePlaneViewportRanges } from './utils/canvas-utils.js';
 import { drawRasterWithWebGL } from './rendering/draw-image-webgl.js';
-import { drawPlanarTransformedLine, drawComplexLineSetOnPlane } from './rendering/draw-planar.js';
+import { drawComplexLineSetOnPlane } from './rendering/draw-planar.js';
+import { baseExpressionHasBranches } from './analysis/riemann-surface.js';
 import { isFiniteComplex } from './utils/numeric-contracts.js';
 import { getMediaDisplayDimensions } from './utils/raster-media.js';
 
@@ -172,52 +175,87 @@ function centerPlaneOnNavigationPoint(planeParams, point, panState) {
     return shifted;
 }
 
+let lastNavMapped = null;
+
 function followNavigationViewports() {
     let shifted = centerPlaneOnNavigationPoint(zPlaneParams, runtime.navigation.position, runtime.interaction.panZ);
-
-    const transformFunc = getChainedTransformFunction(state.currentFunction);
-    if (typeof transformFunc !== 'function') return shifted;
-
-    // Center w-plane on the mapped point of the vehicle position
-    const mappedCenter = transformFunc(runtime.navigation.position.re, runtime.navigation.position.im);
-    shifted = centerPlaneOnNavigationPoint(wPlaneParams, mappedCenter, runtime.interaction.panW) || shifted;
+    if (isFiniteComplex(lastNavMapped)) {
+        shifted = centerPlaneOnNavigationPoint(wPlaneParams, lastNavMapped, runtime.interaction.panW) || shifted;
+    }
     return shifted;
 }
 
-function drawNavigationTrail(ctx, planeParams, transformFunc) {
-    if (!runtime.navigation.trail || runtime.navigation.trail.length < 2 || state.navigationTrailLength <= 0) return;
-
+function drawNavigationMappedTrail(ctx, planeParams, pairs, anchorRe, anchorIm) {
+    if (!pairs?.length) return;
     ctx.save();
     ctx.globalAlpha = Math.min(0.34, state.navigationOpacity * 0.45);
     ctx.strokeStyle = 'rgba(126, 228, 255, 0.55)';
     ctx.lineWidth = 1.1;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-
-    if (transformFunc) {
-        drawPlanarTransformedLine(ctx, planeParams, transformFunc, runtime.navigation.trail, 'rgba(126, 228, 255, 0.55)');
-    } else {
-        drawComplexLineSetOnPlane(ctx, planeParams, runtime.navigation.trail);
+    ctx.translate(planeParams.origin.x + anchorRe * planeParams.scale.x, planeParams.origin.y - anchorIm * planeParams.scale.y);
+    ctx.beginPath();
+    let open = false;
+    for (let i = 0; i < pairs.length; i += 2) {
+        const x = pairs[i], y = pairs[i + 1];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { open = false; continue; }
+        if (open) ctx.lineTo(x, y); else { ctx.moveTo(x, y); open = true; }
     }
+    ctx.stroke();
     ctx.restore();
 }
 
-export function drawNavigationLayer(ctx, planeParams, transformFunc = null) {
+export function drawNavigationLayer(ctx, planeParams, activeMap = null) {
     if (!state.navigationModeEnabled) return;
 
-    drawNavigationTrail(ctx, planeParams, transformFunc);
+    let pos = runtime.navigation.position;
+    let resolvedMap = null;
+    if (activeMap) {
+        resolvedMap = typeof activeMap === 'object' && activeMap.signature ? activeMap : resolveActiveMap();
+        const [x0, x1] = planeParams.currentVisXRange;
+        const [y0, y1] = planeParams.currentVisYRange;
+        const sx = Math.max(1e-9, x1 - x0), sy = Math.max(1e-9, y1 - y0);
+        const cx = 0.5 * (x0 + x1), cy = 0.5 * (y0 + y1);
+        const win = { visXMin: cx - sx, visXMax: cx + sx, visYMin: cy - sy, visYMax: cy + sy, anchorRe: cx, anchorIm: cy };
+        const trail = state.navigationTrailLength > 0 ? runtime.navigation.trail : [];
+        const navKey = `${resolvedMap.signature}|${pos.re}|${pos.im}|${trail.length}|${planeParams.scale.x}|${planeParams.scale.y}|${win.visXMin}|${win.visXMax}|${win.visYMin}|${win.visYMax}`;
+        const res = queryComputeChannel('nav-w', navKey, 'computeNavFrameTask', [{
+            mapOptions: nativeOptionsForActiveMap(resolvedMap),
+            position: pos, trail, win,
+            scaleX: planeParams.scale.x, scaleY: planeParams.scale.y,
+            renderLimit: Math.max(1, Math.abs(x0), Math.abs(x1), Math.abs(y0), Math.abs(y1)) * 16,
+            jumpThresholdSq: (sx * sx + sy * sy) * 4,
+            toleranceSq: 0.36, maxSegmentSq: 1024, maxDepth: 12,
+            hasBranchCuts: baseExpressionHasBranches(state),
+            branchCutAngle: state.branchCutAngle
+        }]);
+        if (!res.ready || !res.value) return;
+        const nav = res.value;
+        pos = nav.mappedPosition;
+        if (isFiniteComplex(pos)) {
+            lastNavMapped = pos;
+            centerPlaneOnNavigationPoint(wPlaneParams, pos, runtime.interaction.panW);
+        }
+        drawNavigationMappedTrail(ctx, planeParams, nav.mappedTrail, nav.anchorRe, nav.anchorIm);
+    } else if (runtime.navigation.trail?.length >= 2 && state.navigationTrailLength > 0) {
+        ctx.save();
+        ctx.globalAlpha = Math.min(0.34, state.navigationOpacity * 0.45);
+        ctx.strokeStyle = 'rgba(126, 228, 255, 0.55)';
+        ctx.lineWidth = 1.1;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        drawComplexLineSetOnPlane(ctx, planeParams, runtime.navigation.trail);
+        ctx.restore();
+    }
 
-    const pos = transformFunc
-        ? transformFunc(runtime.navigation.position.re, runtime.navigation.position.im)
-        : runtime.navigation.position;
     if (!isFiniteComplex(pos)) return;
 
     const source = getRocketImageForHeading(runtime.navigation.heading);
     if (!source?.complete || !source.naturalWidth) return;
-    drawRasterWithWebGL(ctx, planeParams, false, null, {
+    drawRasterWithWebGL(ctx, planeParams, Boolean(resolvedMap), resolvedMap, {
         source,
         token: 0,
-        center: pos,
+        center: resolvedMap ? runtime.navigation.position : pos,
         size: getMediaDisplayDimensions(
             state.navigationSize * 2,
             source.naturalWidth / Math.max(1, source.naturalHeight)

@@ -1,5 +1,5 @@
 /** @jsxImportSource preact */
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect } from 'preact/hooks';
 import { state } from '../../store/state.js';
 import { useAppState, isThemeModalOpen, closeThemeModal } from '../ui-state.js';
 import { requestDomainRedraw, requestUiRedraw } from '../../rendering/redraw-scheduler.js';
@@ -40,27 +40,19 @@ function ModalSlider({ id, outputId, label, display, value, min, max, step, tool
 }
 
 export function ThemeModal() {
-    const vertical = useAppState('verticalLayoutEnabled');
     const zoomControls = useAppState('canvasZoomControlsEnabled');
+    const progressiveIter = useAppState('progressiveIterationEnabled');
     const density = useAppState('gridDensity') ?? 15;
     const opacity = useAppState('backgroundGridOpacity') ?? 1.0;
     const probeSize = useAppState('probeNeighborhoodSize') ?? 0.2;
-    const layoutApplied = useRef(false);
-
-    useEffect(() => {
-        if (vertical === undefined) {
-            state.verticalLayoutEnabled = localStorage.getItem('complex_verticalLayoutEnabled') === 'true';
-            return;
-        }
-        localStorage.setItem('complex_verticalLayoutEnabled', String(vertical));
-        const needsRefresh = vertical || layoutApplied.current;
-        layoutApplied.current = true;
-        if (needsRefresh) window.dispatchEvent(new Event('resize'));
-    }, [vertical]);
 
     useEffect(() => {
         if (typeof localStorage !== 'undefined') localStorage.setItem('complex_canvasZoomControlsEnabled', String(Boolean(zoomControls)));
     }, [zoomControls]);
+
+    useEffect(() => {
+        if (typeof localStorage !== 'undefined') localStorage.setItem('complex_progressiveIterationEnabled', String(Boolean(progressiveIter)));
+    }, [progressiveIter]);
 
     const toggleRow = (id, checked, label, tip, key) => (
         <div class="control-group theme-modal-control-group">
@@ -77,29 +69,29 @@ export function ThemeModal() {
             <div class="theme-modal-content">
                 <button id="close_theme_modal_btn" class="theme-modal-close-btn" aria-label="Close theme modal" onClick={closeThemeModal}><Icon name="x" /></button>
                 <div class="theme-modal-header">
-                    <h2>Themes & Display</h2>
-                    <p>Select application theme, accent colors, layout, and visualization controls.</p>
+                    <h2>Display & themes</h2>
+                    <p>Choose a color theme, canvas layout, and grid appearance</p>
                 </div>
                 <div class="theme-list-container" id="theme_list_container"><ThemeOptions /></div>
                 <div class="theme-modal-section">
                     <div class="theme-modal-sliders-row">
-                        <ModalSlider id="grid_density_slider" outputId="grid_density_value_display" label="Grid Density:" display={density}
+                        <ModalSlider id="grid_density_slider" outputId="grid_density_value_display" label="Grid density" display={density}
                             value={density} min="5" max={gridDensityMax(state)} step="1" tooltip="Number of lines in the z-plane input grid"
                             onValue={v => { state.gridDensity = parseInt(v, 10); requestDomainRedraw(true); }} />
-                        <ModalSlider id="background_grid_opacity_slider" outputId="background_grid_opacity_value_display" label="Grid Opacity:" display={`${Math.round(opacity * 100)}%`}
+                        <ModalSlider id="background_grid_opacity_slider" outputId="background_grid_opacity_value_display" label="Grid opacity" display={`${Math.round(opacity * 100)}%`}
                             value={opacity} min="0" max="2.5" step="0.05" tooltip="Background grid opacity across all canvases"
                             onValue={v => { state.backgroundGridOpacity = parseFloat(v); requestDomainRedraw(true); }} />
-                        <ModalSlider id="neighborhood_size_slider" outputId="neighborhood_size_value_display" label={<>Probe (r<sub>local</sub>):</>} display={Number(probeSize).toFixed(2)}
-                            value={probeSize} min="0.05" max="0.5" step="0.01" tooltip="Probe radius (r_local) for f'(z) and local properties"
+                        <ModalSlider id="neighborhood_size_slider" outputId="neighborhood_size_value_display" label={<>Probe radius (r)</>} display={Number(probeSize).toFixed(2)}
+                            value={probeSize} min="0.05" max="0.5" step="0.01" tooltip="Probe radius for local derivative estimation"
                             onValue={v => { state.probeNeighborhoodSize = parseFloat(v); requestUiRedraw(); }} />
                     </div>
                 </div>
-                <div class="theme-modal-section">
-                    {toggleRow('enable_vertical_layout_cb', vertical, 'Enable Vertical Layout', 'Switch to vertical layout: panels on left, planes on right', 'verticalLayoutEnabled')}
-                    {toggleRow('enable_canvas_zoom_controls_cb', zoomControls, 'Enable On-Canvas Zoom (+ / -)', 'Show smooth zoom (+ / -) controls on the bottom-right corner of canvases', 'canvasZoomControlsEnabled')}
+                <div class="theme-modal-section theme-modal-toggles">
+                    {toggleRow('enable_canvas_zoom_controls_cb', zoomControls, 'On-canvas zoom buttons (+ / −)', 'Show zoom controls on the bottom-right corner of canvases', 'canvasZoomControlsEnabled')}
+                    {toggleRow('enable_progressive_iteration_cb', progressiveIter, 'I want to see progressive disclosure iteration by iteration', 'Render output-chained maps iteration by iteration with on-canvas playback controls', 'progressiveIterationEnabled')}
                 </div>
                 <div class="theme-modal-section">
-                    <h3>Custom Grid Colors</h3>
+                    <h3>Custom grid lines</h3>
                     <div class="grid-color-pickers-container">
                         <GridColor index="1" stateKey="gridColor1" />
                         <GridColor index="2" stateKey="gridColor2" />

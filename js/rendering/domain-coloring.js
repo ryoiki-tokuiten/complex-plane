@@ -1,5 +1,5 @@
 import bendEngine from './bend_engine.mjs';
-import { state, context, subscribeState, zPlaneParams } from '../store/state.js';
+import { state, context, subscribeState, zPlaneParams, getEffectiveChainCount } from '../store/state.js';
 import { domainPalettes, getDomainPaletteStops } from '../constants/domain-palettes.js';
 import { parseExpression } from '../math/expression/parser.js';
 import {
@@ -12,7 +12,7 @@ import {
 import { computeTaylorSeriesCoefficients } from '../native/map-runtime.js';
 import { requireFiniteNumber } from '../utils/numeric-contracts.js';
 import { requestDomainRedraw } from './redraw-scheduler.js';
-import { WebGLProgramPipeline } from './webgl-shared.js';
+import { WebGLProgramPipeline, createWebGLProgramShared } from './webgl-shared.js';
 
 // ============================================================================
 // 1. 384-BIT / 115-DIGIT DETACHED-EXPONENT BIGINT + 96-BIT QUAD-SINGLE CAMERA
@@ -159,10 +159,6 @@ const SPLIT_PI      = preSplitVec3GLSL(3.1415927410125732, -8.742277657347586e-8
 const SPLIT_INV_TAU = preSplitVec3GLSL(0.15915493667125702, 6.420638562210615e-9, -2.454847080402997e-16);
 const SPLIT_LN2     = preSplitVec3GLSL(0.6931471824645996, -1.904654323148236e-9, 2.3100868899665896e-17);
 const SPLIT_LOG2E   = preSplitVec3GLSL(1.4426950216293335, 1.9259629911266175e-8, -1.0725792993241715e-16);
-const SPLIT_LN2PI   = preSplitVec3GLSL(1.8378770351409912, 3.126272486539816e-8, -1.519465726557128e-15);
-const SPLIT_LN3     = preSplitVec3GLSL(1.0986123085021973, -2.003646750830562e-8, 3.694922296286588e-17);
-const SPLIT_LN5     = preSplitVec3GLSL(1.6094379425048828, -2.803797028436976e-8, -3.575870709480116e-16);
-const SPLIT_LN7     = preSplitVec3GLSL(1.945910096168518, 5.288904569407645e-8, -1.2586684776049217e-15);
 
 // ============================================================================
 // 2. 96-BIT QUAD-SINGLE (FP96 EMULATED) SIMD COMPLEX & TRANSCENDENTAL ENGINE
@@ -191,31 +187,12 @@ export const GLSL_CDS_CORE = `
   const vec4 QS_INV_TAU   = vec4(0.15915493667125702, 6.420638562210615e-9, -2.454847080402997e-16, 7.979728e-24);
   const vec3 QS_INV_TAU_H = ${SPLIT_INV_TAU.hi};
   const vec3 QS_INV_TAU_L = ${SPLIT_INV_TAU.lo};
-  const vec4 QS_E         = vec4(2.7182817459106445, 8.254840370311029e-8, -2.639619450691032e-16, -2.1494225e-24);
   const vec4 QS_LN2       = vec4(0.6931471824645996, -1.904654323148236e-9, 2.3100868899665896e-17, -1.36050424e-25);
   const vec3 QS_LN2_H     = ${SPLIT_LN2.hi};
   const vec3 QS_LN2_L     = ${SPLIT_LN2.lo};
   const vec4 QS_LOG2E     = vec4(1.4426950216293335, 1.9259629911266175e-8, -1.0725792993241715e-16, -7.83513946e-25);
   const vec3 QS_LOG2E_H   = ${SPLIT_LOG2E.hi};
   const vec3 QS_LOG2E_L   = ${SPLIT_LOG2E.lo};
-  const vec4 QS_LN2PI     = vec4(1.8378770351409912, 3.126272486539816e-8, -1.519465726557128e-15, -1.0872797e-22);
-  const vec3 QS_LN2PI_H   = ${SPLIT_LN2PI.hi};
-  const vec3 QS_LN2PI_L   = ${SPLIT_LN2PI.lo};
-
-  const vec4 QS_LN3 = vec4(1.0986123085021973, -2.003646750830562e-8, 3.694922296286588e-17, -1.87266564e-24);
-  const vec3 QS_LN3_H = ${SPLIT_LN3.hi};
-  const vec3 QS_LN3_L = ${SPLIT_LN3.lo};
-  const vec4 QS_LN5 = vec4(1.6094379425048828, -2.803797028436976e-8, -3.575870709480116e-16, -1.02821985e-23);
-  const vec3 QS_LN5_H = ${SPLIT_LN5.hi};
-  const vec3 QS_LN5_L = ${SPLIT_LN5.lo};
-  const vec4 QS_LN7 = vec4(1.945910096168518, 5.288904569407645e-8, -1.2586684776049217e-15, 7.6251986e-23);
-  const vec3 QS_LN7_H = ${SPLIT_LN7.hi};
-  const vec3 QS_LN7_L = ${SPLIT_LN7.lo};
-
-  const float BORWEIN_W[8] = float[8](
-    0.99609375, -0.96484375, 0.85546875, -0.63671875,
-    0.36328125, -0.14453125, 0.03515625, -0.00390625
-  );
 
   struct cqs {
     vec4 re;
@@ -804,7 +781,14 @@ export const GLSL_CDS_TRIG_EXP = `
       ex = qs_add_f(1.0, x);
       return;
     }
-    float k = clamp(round(x.x * 1.4426950408889634), -125.0, 125.0);
+    if (abs(x.x) > 88.722839) {
+      float infv = 1.0 / u_zero;
+      sh = vec4(x.x > 0.0 ? infv : -infv, 0.0, 0.0, 0.0);
+      ch = vec4(infv, 0.0, 0.0, 0.0);
+      ex = vec4(x.x > 0.0 ? infv : 0.0, 0.0, 0.0, 0.0);
+      return;
+    }
+    float k = round(x.x * 1.4426950408889634);
     vec4 r = (k == 0.0) ? x : qs_sub(x, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, k));
     vec4 shr, chm1;
     qs_sinh_cosh_unit(r, shr, chm1);
@@ -828,7 +812,7 @@ export const GLSL_CDS_TRIG_EXP = `
   // Unified Single-Call-Site Trig/Hyperbolic/Exp/SinPi Micro-Kernel (1 qs_sincos + 1 qs_sinh_cosh_unit + 2 qs_mul)
   cqs cds_trig_hyp_vm(int opId, cqs z) {
     if (opId == 8) {
-      if (z.re.x > 88.0) return cqs(vec4(3.402823e38, 0.0, 0.0, 0.0), vec4(0.0));
+      if (z.re.x > 88.722839) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
       if (z.re.x < -87.0) return cqs(vec4(0.0), vec4(0.0));
     }
     bool isHyp = (opId >= 5 && opId <= 7);
@@ -854,7 +838,7 @@ export const GLSL_CDS_TRIG_EXP = `
       if (isHyp) return cqs(wAsym.im, -wAsym.re);
       return wAsym;
     }
-    if (baseOp == 4 && abs(arg.im.x) > 85.0) {
+    if (baseOp == 4 && abs(arg.im.x) > 88.722839) {
       return cqs(vec4(0.0), vec4(0.0));
     }
     vec4 sx, cx, shy, chy, ex;
@@ -1025,27 +1009,27 @@ export const GLSL_CDS_LN_POW = `
 export const GLSL_CDS_SPECIAL_ARITH = `
   const vec4 QS_HALF_LN2PI_G = vec4(0.9189385175704956, 1.563136243269908e-8, -7.59732863278564e-16, 0.0);
   const vec4 QS_LNPI_G = vec4(1.1447298526763916, 3.3167379188546396e-8, -1.542566595456794e-15, 0.0);
-  const float LANCZOS_C[8] = float[8](
-    676.5203857421875,
-    -1259.13916015625,
-    771.3234252929688,
-    -176.6150360107422,
-    12.507343292236328,
-    -0.138571098446846,
-    9.984369514859281e-6,
-    1.5056327154708997e-7
+  const vec4 LANCZOS_C[8] = vec4[8](
+    vec4(676.5203857421875, -1.762030234822305e-5, 0.0, 0.0),
+    vec4(-1259.13916015625, -5.656615278124809e-5, 0.0, 0.0),
+    vec4(771.3234252929688, 3.484684369963943e-6, 0.0, 0.0),
+    vec4(-176.6150360107422, 6.848601592801025e-6, 0.0, 0.0),
+    vec4(12.507343292236328, -1.3549422546141148e-8, 0.0, 0.0),
+    vec4(-0.138571098446846, 3.181125864310665e-9, 0.0, 0.0),
+    vec4(9.984369578019572e-6, 0.0, 0.0, 0.0),
+    vec4(1.5056327351493116e-7, 0.0, 0.0, 0.0)
   );
 
   // Pure 8-term Lanczos arithmetic sum (zero transcendentals; callers feed result to the single cds_ln site)
   cqs cds_lanczos_sum(cqs z) {
     vec4 im2 = qs_sq(z.im);
-    vec4 sumRe = QS_ONE;
+    vec4 sumRe = vec4(0.99999999999980993, 0.0, 0.0, 0.0);
     vec4 sumW = vec4(0.0);
     int kLim = 8 + int(u_zero);
     for (int k = 0; k < kLim; k++) {
       vec4 dx = qs_add_f(float(k), z.re);
       vec4 d2 = qs_add(qs_sq(dx), im2);
-      vec4 w = qs_mul_f(qs_rcp(d2), LANCZOS_C[k]);
+      vec4 w = qs_mul(qs_rcp(d2), LANCZOS_C[k]);
       sumRe = qs_add(sumRe, qs_mul(w, dx));
       sumW = qs_add(sumW, w);
     }
@@ -1289,11 +1273,11 @@ function buildBytecodeVmGLSL() {
             acc = cqs(acc.im, vec4(0.0));
           }
         }
+        if (callPowInt < 0) doRcp = true;
+        if (doRcp) acc = cds_rcp(acc);
         if (callPowInt != 1) {
           acc = cds_pow_int_pos(acc, abs(callPowInt));
-          if (callPowInt < 0) doRcp = true;
         }
-        if (doRcp) acc = cds_rcp(acc);
         if (doMul) acc = cds_mul(mulLhs, acc);
         if (doAdd) acc = cds_add(addLhs, addRhs);
       }
@@ -1307,33 +1291,44 @@ export function buildUniversalComputeShader() {
     const vmDispatcherGLSL = `
     cqs cds_stage_op_vm(int opId, cqs z, cqs aux) {
       if (opId == 13) return cds_conj(z);
+      if (opId == 14 && z.re.x <= 1.0) return cqs(vec4(0.0 / u_zero), vec4(0.0 / u_zero));
+      if (opId == 15 && z.re.x == 0.0 && z.im.x == 0.0) return cqs(vec4(-0.5, 0.0, 0.0, 0.0), vec4(0.0));
+      if (opId == 15 && z.im.x == 0.0 && z.re.x < 0.0 && floor(z.re.x) == z.re.x && mod(abs(z.re.x), 2.0) == 0.0) return cqs(vec4(0.0), vec4(0.0));
+      if (opId == 16 && z.im.x == 0.0 && z.re.x <= 0.0 && floor(z.re.x) == z.re.x) return cqs(vec4(0.0 / u_zero), vec4(0.0 / u_zero));
       if (opId == 19 && z.re.x == 0.0 && z.im.x == 0.0) return cqs(QS_ONE, vec4(0.0));
 
-      const vec4 QS_INV12 = vec4(0.0833333358168602, -2.4835268656582607e-9, 8.270454847999707e-17, 2.75681828e-24);
-      const vec4 QS_INV360 = vec4(0.0027777778450399637, -6.726218534625204e-11, -1.07855606e-18, 0.0);
+      const vec4 ZETA_B[4] = vec4[4](
+        vec4(0.0833333358168602, -2.4835268656582607e-9, 8.270454847999707e-17, 0.0),
+        vec4(-0.0013888889225199819, 3.363109267312602e-11, 5.3927803e-19, 0.0),
+        vec4(3.3068783523049206e-5, -4.533423134683499e-13, 0.0, 0.0),
+        vec4(-8.267195880762301e-7, 1.1333557836708748e-14, 0.0, 0.0)
+      );
       cqs r0 = cqs(vec4(0.0), vec4(0.0));
       cqs r1 = r0; cqs r2 = r0; cqs r3 = r0; cqs r4 = r0; cqs r5 = r0;
-      cqs neg_s = r0;
       bool reflect = false;
       int bK = 1;
       int bSub = 0;
+      int zM = 16;
+      int zPhase = 0;
       int spLim = 1 + int(u_zero);
 
       if (opId == 10 || opId == 11) {
         spLim = 5 + int(u_zero);
       } else if (opId == 14 || opId == 15) {
-        reflect = (opId == 15) && (z.re.x < 0.45);
-        spLim = (reflect ? 36 : 19) + int(u_zero);
+        reflect = (opId == 15) && (z.re.x < 0.5);
+        zM = clamp(int(ceil(abs(z.im.x) * 1.25)) + 16, 16, 64);
+        spLim = (zM * 4 + (reflect ? 44 : 28)) + int(u_zero);
       } else if (opId == 16 || opId == 17) {
         reflect = (z.re.x < 0.5);
         spLim = (reflect ? 12 : 8) + int(u_zero);
       } else if (opId == 19) {
-        spLim = 145 + int(u_zero);
+        spLim = 485 + int(u_zero);
       }
 
       for (int sp = 0; sp < spLim; sp++) {
         int doTrig = 0;
         bool doLn = false;
+        bool doLanczos = false;
         bool doSqrt = false;
         bool doRcp = false;
         bool doMul = false;
@@ -1364,105 +1359,50 @@ export function buildUniversalComputeShader() {
           else if (sp == 3) { doMul = true; mA = r0; mB = r1; }
           else { doLn = true; lArg = r0; }
         } else if (opId == 14 || opId == 15) {
-          if (sp == 0) {
-            doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_neg(z);
-          } else if (sp == 1) {
-            doMul = true; mA = neg_s; mB = cqs(QS_LN2, vec4(0.0));
-          } else if (sp == 2) {
-            doTrig = 8; tArg = r4;
-            doMul = true; mA = neg_s; mB = cqs(QS_LN3, vec4(0.0));
-          } else if (sp == 3) {
-            doTrig = 8; tArg = r4;
-            doMul = true; mA = r0; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[1], 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 4) {
-            doAdd = true; aA = r3; aB = r4;
-            doMul = true; mA = r2; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[2], 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 5) {
-            doAdd = true; aA = r3; aB = r4;
-            doMul = true; mA = r0; mB = r0;
-          } else if (sp == 6) {
-            doMul = true; mA = r5; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[3], 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 7) {
-            doAdd = true; aA = r3; aB = r4;
-            doMul = true; mA = neg_s; mB = cqs(QS_LN5, vec4(0.0));
-          } else if (sp == 8) {
-            doTrig = 8; tArg = r4;
-            doMul = true; mA = r0; mB = r2;
-          } else if (sp == 9) {
-            doMul = true; mA = r4; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[4], 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 10) {
-            doAdd = true; aA = r3; aB = r4;
-            doMul = true; mA = r2; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[5], 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 11) {
-            doAdd = true; aA = r3; aB = r4;
-            doMul = true; mA = neg_s; mB = cqs(QS_LN7, vec4(0.0));
-          } else if (sp == 12) {
-            doTrig = 8; tArg = r4;
-            doMul = true; mA = r0; mB = r5;
-          } else if (sp == 13) {
-            doMul = true; mA = r4; mB = cqs(vec4((opId == 14) ? 1.0 : BORWEIN_W[6], 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 14) {
-            doAdd = true; aA = r3; aB = r4;
-            if (opId == 14) { doRcp = true; rcpArg = cds_neg(r1); }
-          } else if (sp == 15) {
-            if (opId == 14) {
-              doAdd = true; aA = r3; aB = r5;
-              doMul = true; mA = cds_scale(r5, 8.0); mB = r2;
-            } else {
-              doAdd = true; aA = r3; aB = cds_scale(r5, BORWEIN_W[7]);
-            }
-          } else if (sp == 16) {
-            if (opId == 14) { doAdd = true; aA = r3; aB = r2; }
-            else { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_scale(r0, -2.0); }
-          } else if (sp == 17) {
-            if (opId == 14) { doAdd = true; aA = r3; aB = cds_scale(r5, -0.5); }
-            else { doRcp = true; rcpArg = r4; }
-          } else if (sp == 18) {
-            doMul = true; mA = r3; mB = r4;
-          } else if (sp == 19) {
-            doAdd = true; aA = r1; aB = cqs(vec4(4.0, 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 20) {
-            doLn = true; lArg = r2;
-            doRcp = true; rcpArg = r2;
-            doAdd = true; aA = r2; aB = cqs(vec4(-0.5, 0.0, 0.0, 0.0), vec4(0.0));
-          } else if (sp == 21) {
-            doMul = true; mA = r5; mB = r3;
-          } else if (sp == 22) {
-            doAdd = true; aA = r3; aB = cds_neg(r2);
-            doMul = true; mA = r4; mB = r4;
-          } else if (sp == 23) {
-            doMul = true; mA = r5; mB = cqs(-QS_INV360, vec4(0.0));
-            doAdd = true; aA = r3; aB = cqs(QS_HALF_LN2PI_G, vec4(0.0));
-          } else if (sp == 24) {
-            doAdd = true; aA = r5; aB = cqs(QS_INV12, vec4(0.0));
-          } else if (sp == 25) {
-            doMul = true; mA = r4; mB = r5;
-          } else if (sp == 26) {
-            doAdd = true; aA = r3; aB = r5;
-            doMul = true; mA = cds_neg(r1); mB = cqs(QS_LN2PI, vec4(0.0));
-          } else if (sp == 27) {
-            doAdd = true; aA = r4; aB = cqs(QS_LN2, vec4(0.0));
-          } else if (sp == 28) {
-            doAdd = true; aA = r3; aB = r4;
-            doMul = true; mA = r1; mB = r1;
-          } else if (sp == 29) {
-            doTrig = 8; tArg = r3;
-            doMul = true; mA = r1; mB = cqs(vec4(3.0, 0.0, 0.0, 0.0), vec4(0.0));
-            doAdd = true; aA = r4; aB = cqs(QS_ONE, vec4(0.0));
-          } else if (sp == 30) {
-            doTrig = 18; tArg = cds_scale(z, 0.5);
-            doAdd = true; aA = r4; aB = r5;
-          } else if (sp == 31) {
-            doMul = true; mA = r4; mB = r4;
-          } else if (sp == 32) {
-            doAdd = true; aA = r4; aB = cqs(vec4(-1.0, 0.0, 0.0, 0.0), vec4(0.0));
-            doMul = true; mA = r2; mB = r0;
-          } else if (sp == 33) {
-            doRcp = true; rcpArg = r4;
-          } else if (sp == 34) {
-            doMul = true; mA = r3; mB = r4;
+          if (zPhase == 0) {
+            if (reflect) { doAdd = true; aA = cqs(QS_ONE, vec4(0.0)); aB = cds_neg(z); }
+          } else if (zPhase == 1) {
+            if (bSub == 0) { doLn = true; lArg = cqs(vec4(float(bK), 0.0, 0.0, 0.0), vec4(0.0)); }
+            else if (bSub == 1) { doMul = true; mA = cds_neg(r0); mB = r4; }
+            else if (bSub == 2) { doTrig = 8; tArg = r4; }
+            else { doAdd = true; aA = r1; aB = r4; }
+          } else if (zPhase == 2) {
+            if (bSub == 0) { doAdd = true; aA = r0; aB = cqs(vec4(-1.0, 0.0, 0.0, 0.0), vec4(0.0)); }
+            else if (bSub == 1) { doRcp = true; rcpArg = r5; doAdd = true; aA = r1; aB = cds_scale(r2, 0.5); }
+            else if (bSub == 2) { doMul = true; mA = cds_scale(r2, float(zM)); mB = r5; }
+            else { doAdd = true; aA = r1; aB = r4; doMul = true; mA = r0; mB = cds_scale(r2, 1.0 / float(zM)); }
+          } else if (zPhase == 3) {
+            if (bSub == 0) { doMul = true; mA = r3; mB = cqs(ZETA_B[bK], vec4(0.0)); }
+            else if (bSub == 1) { doAdd = true; aA = r1; aB = r4; }
+            else if (bSub == 2) { doAdd = true; aA = r0; aB = cqs(vec4(float(2 * bK + 1), 0.0, 0.0, 0.0), vec4(0.0)); }
+            else if (bSub == 3) { doAdd = true; aA = r0; aB = cqs(vec4(float(2 * bK + 2), 0.0, 0.0, 0.0), vec4(0.0)); doMul = true; mA = r3; mB = r4; }
+            else { doMul = true; mA = r3; mB = cds_scale(r5, 1.0 / float(zM * zM)); }
           } else {
-            doMul = true; mA = r3; mB = r0;
+            if (bSub == 0) { doAdd = true; aA = r0; aB = cqs(vec4(6.5, 0.0, 0.0, 0.0), vec4(0.0)); }
+            else if (bSub == 1) { doLn = true; lArg = r4; doAdd = true; aA = r0; aB = cqs(vec4(-0.5, 0.0, 0.0, 0.0), vec4(0.0)); }
+            else if (bSub == 2) { doMul = true; mA = r3; mB = r5; doLanczos = true; doLn = true; }
+            else if (bSub == 3) { doAdd = true; aA = r3; aB = cqs(QS_HALF_LN2PI_G, vec4(0.0)); }
+            else if (bSub == 4) { doAdd = true; aA = r3; aB = cds_neg(r4); }
+            else if (bSub == 5) { doAdd = true; aA = r3; aB = r5; doMul = true; mA = z; mB = cqs(QS_LN2, vec4(0.0)); }
+            else if (bSub == 6) { doAdd = true; aA = r3; aB = r4; }
+            else if (bSub == 7) { doAdd = true; aA = z; aB = cqs(vec4(-1.0, 0.0, 0.0, 0.0), vec4(0.0)); }
+            else if (bSub == 8) { doMul = true; mA = r4; mB = cqs(QS_LNPI_G, vec4(0.0)); }
+            else if (bSub == 9) {
+              doAdd = true; aA = r3; aB = r4;
+              cqs hz = cds_scale(z, 0.5);
+              if (abs(hz.im.x) <= 15.0) { doTrig = 18; tArg = hz; }
+              else {
+                float sgn = (hz.im.x > 0.0) ? 1.0 : -1.0;
+                float xr = hz.re.x - 2.0 * floor(hz.re.x * 0.5);
+                doMul = true; mA = cqs(QS_PI, vec4(0.0));
+                mB = cqs((hz.im.x > 0.0) ? hz.im : -hz.im, vec4(sgn * (0.5 - xr), 0.0, 0.0, 0.0));
+              }
+            } else if (bSub == 10) {
+              if (abs(z.im.x) <= 30.0) { doLn = true; lArg = r4; }
+              else { doAdd = true; aA = r4; aB = cqs(-QS_LN2, vec4(0.0)); }
+            } else if (bSub == 11) { doAdd = true; aA = r3; aB = r4; }
+            else if (bSub == 12) { doTrig = 8; tArg = r3; }
+            else { doMul = true; mA = r3; mB = r2; }
           }
         } else if (opId == 16 || opId == 17) {
           if (sp == 0) {
@@ -1474,7 +1414,7 @@ export function buildUniversalComputeShader() {
             doAdd = true; aA = r0; aB = cqs(vec4(-0.5, 0.0, 0.0, 0.0), vec4(0.0));
           } else if (sp == 3) {
             doMul = true; mA = r2; mB = r1;
-            doLn = true; lArg = cds_lanczos_sum(r0);
+            doLanczos = true; doLn = true;
           } else if (sp == 4) {
             doAdd = true; aA = r1; aB = cqs(QS_HALF_LN2PI_G, vec4(0.0));
           } else if (sp == 5) {
@@ -1482,19 +1422,23 @@ export function buildUniversalComputeShader() {
           } else if (sp == 6) {
             doAdd = true; aA = r1; aB = r2;
           } else if (sp == 7) {
-            if (opId == 16) { doTrig = 8; tArg = r2; }
-            else { doTrig = 18; tArg = z; }
+            if (!reflect) { doTrig = 8; tArg = r2; }
+            else if (abs(z.im.x) <= 15.0) { doTrig = 18; tArg = z; }
+            else {
+              float sgn = (z.im.x > 0.0) ? 1.0 : -1.0;
+              float xr = z.re.x - 2.0 * floor(z.re.x * 0.5);
+              doMul = true; mA = cqs(QS_PI, vec4(0.0));
+              mB = cqs((z.im.x > 0.0) ? z.im : -z.im, vec4(sgn * (0.5 - xr), 0.0, 0.0, 0.0));
+            }
           } else if (sp == 8) {
-            if (opId == 16) { doTrig = 18; tArg = z; }
-            else { doLn = true; lArg = r3; }
+            if (abs(z.im.x) <= 15.0) { doLn = true; lArg = r3; }
+            else { doAdd = true; aA = r3; aB = cqs(-QS_LN2, vec4(0.0)); }
           } else if (sp == 9) {
-            if (opId == 16) { doMul = true; mA = r1; mB = r3; }
-            else { doAdd = true; aA = r1; aB = r2; }
+            doAdd = true; aA = r1; aB = r2;
           } else if (sp == 10) {
-            if (opId == 16) { doRcp = true; rcpArg = r1; }
-            else { doAdd = true; aA = cqs(QS_LNPI_G, vec4(0.0)); aB = cds_neg(r1); }
+            doAdd = true; aA = cqs(QS_LNPI_G, vec4(0.0)); aB = cds_neg(r1);
           } else {
-            doMul = true; mA = cqs(QS_PI, vec4(0.0)); mB = r1;
+            doTrig = 8; tArg = r1;
           }
         } else if (opId == 19) {
           if (sp == 0) {
@@ -1513,6 +1457,7 @@ export function buildUniversalComputeShader() {
           }
         }
 
+        if (doLanczos) lArg = cds_lanczos_sum(r0);
         cqs tRes = r0;
         if (doTrig > 0) tRes = cds_trig_hyp_vm(doTrig, tArg);
         cqs lRes = r0;
@@ -1542,47 +1487,49 @@ export function buildUniversalComputeShader() {
           else if (sp == 3) r0 = mRes;
           else return cqs(lRes.im * 0.5, -lRes.re * 0.5);
         } else if (opId == 14 || opId == 15) {
-          if (sp == 0) {
-            r1 = aRes;
-            if (opId == 14) r3 = cqs(QS_ONE, vec4(0.0));
-            else r3 = cqs(vec4(BORWEIN_W[0], 0.0, 0.0, 0.0), vec4(0.0));
-            if (reflect) neg_s = cds_neg(r1);
-            else neg_s = cds_neg(z);
-          } else if (sp == 1) { r4 = mRes; }
-          else if (sp == 2) { r0 = tRes; r4 = mRes; }
-          else if (sp == 3) { r2 = tRes; r4 = mRes; }
-          else if (sp == 4) { r3 = aRes; r4 = mRes; }
-          else if (sp == 5) { r3 = aRes; r5 = mRes; }
-          else if (sp == 6) { r4 = mRes; }
-          else if (sp == 7) { r3 = aRes; r4 = mRes; }
-          else if (sp == 8) { r4 = tRes; r2 = mRes; }
-          else if (sp == 9) { r4 = mRes; }
-          else if (sp == 10) { r3 = aRes; r4 = mRes; }
-          else if (sp == 11) { r3 = aRes; r4 = mRes; }
-          else if (sp == 12) { r4 = tRes; r5 = mRes; }
-          else if (sp == 13) { r4 = mRes; }
-          else if (sp == 14) { r3 = aRes; if (opId == 14) r2 = rcpRes; }
-          else if (sp == 15) { r3 = aRes; if (opId == 14) r2 = mRes; }
-          else if (sp == 16) { if (opId == 14) r3 = aRes; else r4 = aRes; }
-          else if (sp == 17) { if (opId == 14) return aRes; else r4 = rcpRes; }
-          else if (sp == 18) { r0 = mRes; if (!reflect) return r0; }
-          else if (sp == 19) { r2 = aRes; }
-          else if (sp == 20) { r3 = lRes; r4 = rcpRes; r5 = aRes; }
-          else if (sp == 21) { r3 = mRes; }
-          else if (sp == 22) { r3 = aRes; r5 = mRes; }
-          else if (sp == 23) { r5 = mRes; r3 = aRes; }
-          else if (sp == 24) { r5 = aRes; }
-          else if (sp == 25) { r5 = mRes; }
-          else if (sp == 26) { r3 = aRes; r4 = mRes; }
-          else if (sp == 27) { r4 = aRes; }
-          else if (sp == 28) { r3 = aRes; r4 = mRes; }
-          else if (sp == 29) { r3 = tRes; r5 = mRes; r4 = aRes; }
-          else if (sp == 30) { r2 = tRes; r4 = aRes; }
-          else if (sp == 31) { r4 = mRes; }
-          else if (sp == 32) { r4 = aRes; r0 = mRes; }
-          else if (sp == 33) { r4 = rcpRes; }
-          else if (sp == 34) { r3 = mRes; }
-          else { return mRes; }
+          if (zPhase == 0) {
+            if (reflect) r0 = aRes; else r0 = z;
+            r1 = cqs(QS_ONE, vec4(0.0));
+            bK = 2; bSub = 0; zPhase = 1;
+          } else if (zPhase == 1) {
+            if (bSub == 0) { r4 = lRes; bSub = 1; }
+            else if (bSub == 1) { r4 = mRes; bSub = 2; }
+            else if (bSub == 2) {
+              if (bK < zM) { r4 = tRes; bSub = 3; }
+              else { r2 = tRes; bSub = 0; zPhase = 2; }
+            } else { r1 = aRes; bK++; bSub = 0; }
+          } else if (zPhase == 2) {
+            if (bSub == 0) { r5 = aRes; bSub = 1; }
+            else if (bSub == 1) { r5 = rcpRes; r1 = aRes; bSub = 2; }
+            else if (bSub == 2) { r4 = mRes; bSub = 3; }
+            else { r1 = aRes; r3 = mRes; bK = 0; bSub = 0; zPhase = 3; }
+          } else if (zPhase == 3) {
+            if (bSub == 0) { r4 = mRes; bSub = 1; }
+            else if (bSub == 1) {
+              r1 = aRes;
+              if (bK >= 3) {
+                if (!reflect) return r1;
+                r2 = r1; bSub = 0; zPhase = 4;
+              } else { bSub = 2; }
+            } else if (bSub == 2) { r4 = aRes; bSub = 3; }
+            else if (bSub == 3) { r5 = aRes; r3 = mRes; bSub = 4; }
+            else { r3 = mRes; bK++; bSub = 0; }
+          } else {
+            if (bSub == 0) { r4 = aRes; bSub = 1; }
+            else if (bSub == 1) { r5 = lRes; r3 = aRes; bSub = 2; }
+            else if (bSub == 2) { r3 = mRes; r5 = lRes; bSub = 3; }
+            else if (bSub == 3) { r3 = aRes; bSub = 4; }
+            else if (bSub == 4) { r3 = aRes; bSub = 5; }
+            else if (bSub == 5) { r3 = aRes; r4 = mRes; bSub = 6; }
+            else if (bSub == 6) { r3 = aRes; bSub = 7; }
+            else if (bSub == 7) { r4 = aRes; bSub = 8; }
+            else if (bSub == 8) { r4 = mRes; bSub = 9; }
+            else if (bSub == 9) { r3 = aRes; if (abs(z.im.x) <= 30.0) r4 = tRes; else r4 = mRes; bSub = 10; }
+            else if (bSub == 10) { if (abs(z.im.x) <= 30.0) r4 = lRes; else r4 = aRes; bSub = 11; }
+            else if (bSub == 11) { r3 = aRes; bSub = 12; }
+            else if (bSub == 12) { r3 = tRes; bSub = 13; }
+            else { return mRes; }
+          }
         } else if (opId == 16 || opId == 17) {
           if (sp == 0) { if (reflect) r0 = aRes; else r0 = z; }
           else if (sp == 1) { r4 = aRes; }
@@ -1591,11 +1538,13 @@ export function buildUniversalComputeShader() {
           else if (sp == 4) { r1 = aRes; }
           else if (sp == 5) { r1 = aRes; }
           else if (sp == 6) { r2 = aRes; if (opId == 17 && !reflect) return r2; }
-          else if (sp == 7) { r3 = tRes; if (opId == 16 && !reflect) return r3; }
-          else if (sp == 8) { if (opId == 16) r1 = tRes; else r1 = lRes; }
-          else if (sp == 9) { if (opId == 16) r1 = mRes; else r1 = aRes; }
-          else if (sp == 10) { if (opId == 16) r1 = rcpRes; else return aRes; }
-          else { return mRes; }
+          else if (sp == 7) {
+            if (!reflect) return tRes;
+            if (abs(z.im.x) <= 15.0) r3 = tRes; else r3 = mRes;
+          } else if (sp == 8) { if (abs(z.im.x) <= 15.0) r1 = lRes; else r1 = aRes; }
+          else if (sp == 9) { r1 = aRes; }
+          else if (sp == 10) { r1 = aRes; if (opId == 17) return r1; }
+          else { return tRes; }
         } else if (opId == 19) {
           if (sp == 0) {
             r0 = cds_scale(cds_neg(mRes), 0.25);
@@ -1615,7 +1564,8 @@ export function buildUniversalComputeShader() {
             r2 = aRes;
             float tm = max(abs(r1.re.x), abs(r1.im.x));
             float sm = max(1.0, max(abs(r2.re.x), abs(r2.im.x)));
-            if (tm <= 1e-29 * sm || bK >= 28) return r2;
+            if (tm <= 1e-29 * sm) return r2;
+            if (bK >= 96) return cqs(vec4(0.0 / u_zero), vec4(0.0 / u_zero));
             bK++;
             bSub = 0;
           }
@@ -1630,7 +1580,10 @@ export function buildUniversalComputeShader() {
       for (int i = 0; i < lim; i++) {
         if (cds_invalid(w)) break;
         cqs wn = cds_stage_op_vm(opId, w, aux);
-        if (i > 0 && cds_invalid(wn)) break;
+        if (cds_invalid(wn)) {
+          w = wn;
+          break;
+        }
         if (wn.re == w.re && wn.im == w.im) {
           w = wn;
           break;
@@ -1643,17 +1596,25 @@ export function buildUniversalComputeShader() {
 
     const baseBody = `return eval_bytecode_vm(z, c_coord, stepInCycle);`;
 
-    const evalBody = `const float h = 0.0000152587890625;
-      const float inv2h = 32768.0;
+    const evalBody = `float h = 0.0000152587890625 * max(1.0, max(abs(c_coord.re.x), abs(c_coord.im.x)));
+      float inv2h = 0.5 / h;
       cqs wp = cqs(vec4(0.0), vec4(0.0));
       int dLim = 1 + u_bcMeta.z + int(u_zero);
       for (int d = 0; d < dLim; d++) {
         cqs zArg = z;
+        cqs cArg = c_coord;
         if (u_bcMeta.z == 1) {
           float dh = (d == 0) ? h : -h;
-          zArg = cds_add_f(z, dh);
+          cArg = cds_add_f(c_coord, dh);
+          if (u_useChainSeed == 0) zArg = cds_add_f(z, dh);
         }
-        cqs val = eval_base(zArg, c_coord, stepInCycle);
+        cqs val = zArg;
+        int sLim = steps + int(u_zero);
+        for (int s = 0; s < sLim; s++) {
+          int cyc = (u_outerChainCount > 1) ? ((stepInCycle + s) % u_outerChainCount) : 0;
+          val = eval_base(val, cArg, cyc);
+          if (cds_invalid(val)) break;
+        }
         if (u_bcMeta.z == 0) return val;
         if (d == 0) {
           wp = val;
@@ -1715,7 +1676,7 @@ export function buildUniversalComputeShader() {
       ${baseBody}
     }
 
-    cqs eval_full(cqs z, cqs c_coord, int stepInCycle) {
+    cqs eval_full(cqs z, cqs c_coord, int stepInCycle, int steps) {
       ${evalBody}
     }
 
@@ -1749,31 +1710,31 @@ export function buildUniversalComputeShader() {
         c_coord = cqs(qs_add(u_centerReQS, dx), qs_add(u_centerImQS, dy));
         if (u_useChainSeed == 1) {
           w = cqs(u_chainSeedReQS, u_chainSeedImQS);
-        } else if (u_recurrenceMode == 3) {
-          w = cqs(QS_PIO2, vec4(0.0));
         } else {
           w = c_coord;
         }
       }
 
       float prevDiff2 = 1.0;
-      cqs prevW = cqs(vec4(1e38), vec4(1e38));
+      bool derivChain = (u_bcMeta.z == 1 && u_recurrenceMode == 0);
       for (int i = 0; i < u_batchSteps; i++) {
         if (cds_invalid(w)) break;
         int globalStep = u_completedSteps + i;
         int stepInCycle = (u_outerChainCount > 1) ? (globalStep % u_outerChainCount) : 0;
         float mag2 = w.re.x * w.re.x + w.im.x * w.im.x;
-        if (u_recurrenceMode == 0 && stepInCycle == 0 && (u_passIndex > 0 || i > 0) && mag2 > 1e16) {
-          w.re.w = 1e30;
+        int efStep = derivChain ? 0 : stepInCycle;
+        int efCount = derivChain ? u_totalSteps : 1;
+        cqs wNext = eval_full(w, c_coord, efStep, efCount);
+        if (derivChain) {
+          w = wNext;
           break;
         }
-        cqs wNext = eval_full(w, c_coord, stepInCycle);
-        if (u_recurrenceMode == 0 && (i > 0 || u_passIndex > 0) && cds_invalid(wNext)) {
-          w.re.w = 1e30;
+        if (u_recurrenceMode == 0 && cds_invalid(wNext)) {
+          w = wNext;
           break;
         }
 
-        if (u_recurrenceMode == 1 || u_recurrenceMode == 3) {
+        if (u_recurrenceMode == 1) {
           // Smooth Escape-Time Iteration Potential:
           // Pure iteration-potential coloring (zero final-value escAngle radial slices, zero modulus sawtooth jumps)
           float mag2Next = wNext.re.x * wNext.re.x + wNext.im.x * wNext.im.x;
@@ -1816,23 +1777,9 @@ export function buildUniversalComputeShader() {
               w.re.w = 1e30;
               break;
             }
-            if (wNext.re.xyz == prevW.re.xyz && wNext.im.xyz == prevW.im.xyz && abs(wNext.re.w - prevW.re.w) <= abs(prevW.re.w) * 2e-7 && abs(wNext.im.w - prevW.im.w) <= abs(prevW.im.w) * 2e-7) {
-              int remAfter = u_totalSteps - 1 - globalStep;
-              if ((remAfter & 1) == 0) w = wNext;
-              w.re.w = 1e30;
-              break;
-            }
-            prevW = w;
-          } else {
-            prevW = cqs(vec4(1e38), vec4(1e38));
           }
           w = wNext;
         }
-      }
-
-      // On the final pass of an escape/attractor recurrence, map non-escaped interior orbits to pure zero (dark basin, zero final-value bleed)
-      if (u_recurrenceMode > 0 && w.re.w != 1e30 && (u_completedSteps + u_batchSteps >= u_totalSteps)) {
-        w = cqs(vec4(0.0, 0.0, 0.0, 1e30), vec4(0.0));
       }
 
       outRe = w.re;
@@ -1992,6 +1939,9 @@ export const FS_DISPLAY = `#version 300 es
   ) {
     if (cds_invalid(wTapRaw)) {
       return vec3(0.95, 0.94, 0.91);
+    }
+    if (u_recurrenceMode > 0 && wTapRaw.re.w != 1e30) {
+      return shade_domain_point(wTapRaw, fwMod, fwPhase);
     }
     cqs wTap = sanitize_settled(wTapRaw);
     vec4 dReQS = qs_sub(wTap.re * invScale0, w00s.re * invScale0);
@@ -2371,20 +2321,45 @@ export function evalSinglePrimCPU(fnName, a, stateConfig = null) {
             return { re: Math.atan2(y, x), im: 0 };
         case 'zeta':
         case 'zeta_ac': {
-            const W = [0.99609375, -0.96484375, 0.85546875, -0.63671875, 0.36328125, -0.14453125, 0.03515625, -0.00390625];
-            let er = 0, ei = 0;
-            for (let k = 1; k <= 8; k++) {
-                const lk = Math.log(k);
-                const m = W[k - 1] * Math.exp(-x * lk);
-                er += m * Math.cos(-y * lk);
-                ei += m * Math.sin(-y * lk);
-            }
-            const l2 = Math.LN2;
-            const m2 = 2 * Math.exp((1 - x) * l2);
-            const dr = 1 - m2 * Math.cos(-y * l2);
-            const di = -m2 * Math.sin(-y * l2);
-            const dd = dr * dr + di * di;
-            return dd === 0 ? { re: Infinity, im: Infinity } : { re: (er * dr + ei * di) / dd, im: (ei * dr - er * di) / dd };
+            const evalEm = s => {
+                const sm1 = { re: s.re - 1, im: s.im };
+                if (Math.hypot(sm1.re, sm1.im) === 0) return { re: Infinity, im: Infinity };
+                const M = Math.min(256, Math.max(16, Math.ceil(1.25 * Math.abs(s.im) + 16)));
+                let sr = 0, si = 0, mr = 0, mi = 0;
+                for (let n = 1; n <= M; n++) {
+                    const ln = Math.log(n);
+                    const mag = Math.exp(-s.re * ln);
+                    const ang = -s.im * ln;
+                    const tr = mag * Math.cos(ang), ti = mag * Math.sin(ang);
+                    if (n < M) { sr += tr; si += ti; } else { mr = tr; mi = ti; }
+                }
+                const poleTerm = cpxDivCPU({ re: mr * M, im: mi * M }, sm1);
+                sr += poleTerm.re + 0.5 * mr;
+                si += poleTerm.im + 0.5 * mi;
+                const B = [1 / 12, -1 / 720, 1 / 30240, -1 / 1209600, 1 / 47900160, -691 / 1307674368000, 1 / 74724249600, -3617 / 10670622842880000];
+                let term = cpxMulCPU(s, { re: mr / M, im: mi / M });
+                const invM2 = 1 / (M * M);
+                for (let k = 0; k < B.length; k++) {
+                    sr += term.re * B[k];
+                    si += term.im * B[k];
+                    if (k + 1 < B.length) {
+                        const f1 = { re: s.re + 2 * k + 1, im: s.im };
+                        const f2 = { re: s.re + 2 * k + 2, im: s.im };
+                        term = cpxMulCPU(term, cpxMulCPU(f1, f2));
+                        term = { re: term.re * invM2, im: term.im * invM2 };
+                    }
+                }
+                return { re: sr, im: si };
+            };
+            if (x >= 0.5) return evalEm(a);
+            const oms = { re: 1 - x, im: -y };
+            const zRef = evalEm(oms);
+            const gVal = evalSinglePrimCPU('gamma', oms);
+            const sVal = evalSinglePrimCPU('sin', { re: 0.5 * Math.PI * x, im: 0.5 * Math.PI * y });
+            const p2 = cpxExpCPU({ re: x * Math.LN2, im: y * Math.LN2 });
+            const lpi = Math.log(Math.PI);
+            const pPi = cpxExpCPU({ re: (x - 1) * lpi, im: y * lpi });
+            return cpxMulCPU(cpxMulCPU(cpxMulCPU(p2, pPi), sVal), cpxMulCPU(gVal, zRef));
         }
         default:
             return a;
@@ -2596,41 +2571,6 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
     const astWeight = baseWeight * Math.max(1, Math.min(totalPrimWeight || 1, 32));
     // Formally verified 120 FPS batch cap from Bend 2 proof engine
     const batchSize = compute120FpsBatchSize(isHeavy ? 1 : 0, astWeight);
-    const evalCPU = (re, im, steps, mode = 0) => {
-        const c0 = { re, im };
-        let w = c0;
-        let settledIter = steps;
-        for (let i = 0; i < steps; i++) {
-            const wn = evalAstCPU(root, w, c0, stateConfig);
-            if (!Number.isFinite(wn.re) || !Number.isFinite(wn.im)) {
-                w = wn;
-                settledIter = i + 1;
-                break;
-            }
-            const mag2 = wn.re * wn.re + wn.im * wn.im;
-            if (mode === 1 || mode === 3) {
-                if (mag2 > 65536.0) {
-                    w = wn;
-                    settledIter = i + 1;
-                    break;
-                }
-            } else if (mode === 2) {
-                const dx = wn.re - w.re;
-                const dy = wn.im - w.im;
-                if (dx * dx + dy * dy < 1e-6 || mag2 > 32.0) {
-                    w = wn;
-                    settledIter = i + 1;
-                    break;
-                }
-            } else if ((wn.re === w.re && wn.im === w.im) || mag2 > 1e16) {
-                w = wn;
-                settledIter = i + 1;
-                break;
-            }
-            w = wn;
-        }
-        return { re: w.re, im: w.im, iter: settledIter };
-    };
     return {
         label: String(rawExpr ?? '').trim() || 'z',
         isCoreZ,
@@ -2646,8 +2586,7 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
         evalMode,
         bytecode,
         isDerivative: false,
-        batchSize,
-        evalCPU
+        batchSize
     };
 }
 function isComplexBaseE(base) {
@@ -2707,7 +2646,7 @@ function tryDecomposeAlgebraicTape(runtimeState) {
     ) {
         try {
             const compiledZ = compileMathExpression(zExprRaw, runtimeState);
-            if (compiledZ.evalMode === 0) return compiledZ;
+            if (compiledZ.evalMode === 0 && runtimeState?.mapPresentation !== 'derivative') return compiledZ;
         } catch (_err) {
             return null;
         }
@@ -2886,34 +2825,7 @@ function inspectProgramMetadata(gl, program) {
 }
 
 function createProgramInfo(gl, [vsSrc, fsSrc]) {
-    const compile = (type, src) => {
-        const sh = gl.createShader(type);
-        gl.shaderSource(sh, src);
-        gl.compileShader(sh);
-        return sh;
-    };
-    const vs = compile(gl.VERTEX_SHADER, vsSrc);
-    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-    const program = gl.createProgram();
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-        const vsOk = gl.getShaderParameter(vs, gl.COMPILE_STATUS);
-        const fsOk = gl.getShaderParameter(fs, gl.COMPILE_STATUS);
-        const shaderErr = !vsOk ? gl.getShaderInfoLog(vs) : !fsOk ? gl.getShaderInfoLog(fs) : null;
-        const linkErr = gl.getProgramInfoLog(program);
-        gl.deleteShader(vs);
-        gl.deleteShader(fs);
-        gl.deleteProgram(program);
-        if (shaderErr !== null) {
-            throw new Error(`GLSL compile error: ${shaderErr}`);
-        }
-        throw new Error(`GLSL link error: ${linkErr}`);
-    }
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    return inspectProgramMetadata(gl, program);
+    return inspectProgramMetadata(gl, createWebGLProgramShared(gl, vsSrc, fsSrc));
 }
 
 function setProgramUniforms(gl, progInfo, uniforms) {
@@ -3134,8 +3046,8 @@ function syncFromBendUI(w, nextUI) {
 function syncWorkstationStateFromCore(w, runtimeState = state) {
     const nextMode = getBendRecurrenceMode(runtimeState);
     const nextChainEnabled = Boolean(runtimeState.chainingEnabled);
-    const nextCount = Math.max(1, Math.floor(Number(runtimeState.chainCount) || 1));
-    const nextFnId = STAGE_OP_IDS[runtimeState.currentFunction] || 0;
+    const nextCount = getEffectiveChainCount(runtimeState);
+    const nextFnId = STAGE_OP_IDS[FN_MAP[runtimeState.currentFunction]] || 0;
 
     workstationState.palette = getPaletteRowIndex(runtimeState.domainPalette);
     workstationState.brightness = (Number(runtimeState.domainBrightness) || 1.0) - 1.0;
@@ -3353,6 +3265,9 @@ function ensureWorkstation(targetCanvas) {
         needSeedPass: Boolean(liveUI.need_seed_pass),
         pendingCompute: false,
         dirtyDisplay: Boolean(liveUI.dirty_display),
+        continueFromDisplay: false,
+        lastCompletedChainCount: 0,
+        lastBaseComputeSignature: '',
         activeComputeCam: null,
         lastComputeSignature: '',
         lastCamSignature: '',
@@ -3447,12 +3362,33 @@ function startWorkstationComputeJob(w, runtimeState, planeParams) {
     }
     syncFromBendUI(w, nextUI);
     w.fbos.hasDisplay = Number(nextUI.remaining_steps) === 0 && Boolean(nextUI.has_display);
+    w.continueFromDisplay = false;
+    w.lastCompletedChainCount = 0;
     w.pendingCompute = false;
     w.activeComputeCam = syncBigIntCameraFromPlaneParams(planeParams);
     workstationState.centerBigX = planeParams?.centerBigX ?? 0n;
     workstationState.centerBigY = planeParams?.centerBigY ?? 0n;
     workstationState.scaleMant = planeParams?.scaleMant ?? 2.4;
     workstationState.scaleExp10 = planeParams?.scaleExp10 ?? 0;
+}
+
+function tryExtendWorkstationComputeJob(w, runtimeState, planeParams, nextCount) {
+    const prevCount = w.lastCompletedChainCount || 0;
+    if (!runtimeState?.chainingEnabled || !w.fbos?.hasDisplay || !w.fbos.display || w.needSeedPass || w.remainingSteps > 0 || prevCount < 1 || nextCount <= prevCount) return false;
+    const mul = Math.max(1, w.compiled?.outerChainCount ?? 1);
+    workstationState.chainEnabled = true;
+    workstationState.chainCount = nextCount;
+    syncFromBendUI(w, {
+        ...w.liveUI, mode: workstationState.mode, chain_enabled: true, chain_count: nextCount,
+        read_idx: w.fbos.readIdx, has_display: true, need_seed_pass: false,
+        completed_steps: prevCount * mul, remaining_steps: (nextCount - prevCount) * mul,
+        active_total_steps: nextCount * mul, dirty_display: false
+    });
+    w.fbos.hasDisplay = true;
+    w.continueFromDisplay = true;
+    w.pendingCompute = false;
+    w.activeComputeCam = syncBigIntCameraFromPlaneParams(planeParams);
+    return true;
 }
 
 // Law 53, Law 54 & Law 58: immediate preemption on every camera/parameter update (zero stale work)
@@ -3554,7 +3490,9 @@ function uploadBytecodeUBO(w, runtimeState, uboSig) {
 
 function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, totalStepsForJob, camUniforms, runtimeState, uboSig) {
     const { gl, fbos, computeProg, vao } = w;
-    const readFbo = fbos.readIdx === 0 ? fbos.stateA : fbos.stateB;
+    const readFbo = (w.continueFromDisplay && fbos.display)
+        ? fbos.display
+        : (fbos.readIdx === 0 ? fbos.stateA : fbos.stateB);
     const writeFbo = fbos.readIdx === 0 ? fbos.stateB : fbos.stateA;
     const useChainSeed = runtimeState.chainingEnabled && runtimeState.chainingMode === 'zero_seed' ? 1 : 0;
     const seedRe = Number(runtimeState.chainSeed?.re) || 0;
@@ -3612,10 +3550,9 @@ function buildUboSignature(compiled, runtimeState) {
     return `em:1|d:${isDeriv}|bc:${bcSig}|pl:${polyDeg}:${polySig}`;
 }
 
-function buildComputeStateSignature(compiled, runtimeState, uboSig) {
+function buildBaseComputeStateSignature(compiled, runtimeState, uboSig) {
     const mode = getBendRecurrenceMode(runtimeState);
     const chainEnabled = Boolean(runtimeState.chainingEnabled);
-    const chainCount = chainEnabled ? Math.max(1, Math.floor(Number(runtimeState.chainCount) || 1)) : 1;
     const seedMode = chainEnabled ? runtimeState.chainingMode : 'recursion';
     const seedRe = seedMode === 'zero_seed' ? Number(runtimeState.chainSeed?.re) || 0 : 0;
     const seedIm = seedMode === 'zero_seed' ? Number(runtimeState.chainSeed?.im) || 0 : 0;
@@ -3624,7 +3561,7 @@ function buildComputeStateSignature(compiled, runtimeState, uboSig) {
     const branch = Number(runtimeState.branchCutAngle ?? Math.PI);
     const nSt = compiled.numInnerStages || 0;
     const stSig = nSt > 0 ? `${(compiled.innerStageOps || []).slice(0, nSt).join(',')}:${(compiled.innerStageCounts || []).slice(0, nSt).join(',')}:${(compiled.innerStagePows || []).slice(0, nSt).join(',')}` : '';
-    return `${compiled.vmProgramKey}|${uboSig}|oo:${compiled.vmOuterOp}|oc:${compiled.outerChainCount}|op:${compiled.outerPowExp}|is:${nSt}:${stSig}|m:${mode}|ce:${chainEnabled ? 1 : 0}|cc:${chainCount}|sm:${seedMode}|sr:${seedRe}|si:${seedIm}|bo:${besRe},${besIm}|br:${branch}`;
+    return `${compiled.vmProgramKey}|${uboSig}|oo:${compiled.vmOuterOp}|oc:${compiled.outerChainCount}|op:${compiled.outerPowExp}|is:${nSt}:${stSig}|m:${mode}|ce:${chainEnabled ? 1 : 0}|sm:${seedMode}|sr:${seedRe}|si:${seedIm}|bo:${besRe},${besIm}|br:${branch}`;
 }
 
 function buildCameraSignature(planeParams) {
@@ -3664,6 +3601,17 @@ export function synchronizePlanarDomainVisibility() {
 
 export function hasPlanarDomainDisplay() {
     return Boolean(ws && ws.fbos && ws.fbos.hasDisplay);
+}
+
+export function isPlanarDomainComputing() {
+    return Boolean(
+        state.domainColoringEnabled &&
+        !state.laplaceModeEnabled &&
+        !state.realPlotsEnabled &&
+        !state.manifoldTransformationEnabled &&
+        ws &&
+        (ws.needSeedPass || ws.remainingSteps > 0 || ws.pendingCompute)
+    );
 }
 
 export function cancelPlanarDomainColoring() {
@@ -3711,6 +3659,8 @@ subscribeState(() => {
     'chainingMode',
     'chainSeed',
     'chainCount',
+    'progressiveIterationEnabled',
+    'progressiveIterationStep',
     'orbitColoringMode',
     'dynamicPlotting',
     'domainBrightness',
@@ -3813,8 +3763,12 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.lastComputeSignature = '';
     }
 
+    const resScale = Number.isFinite(Number(state.domainResScale)) && Number(state.domainResScale) > 0
+        ? Number(state.domainResScale)
+        : 1.5;
+    workstationState.resScale = resScale;
     const maxTex = w.maxTex || 8192;
-    const fboScaleCap = Math.min(workstationState.resScale, maxTex / Math.max(1, dispW, dispH));
+    const fboScaleCap = Math.min(resScale, maxTex / Math.max(1, dispW, dispH));
     const fboW = Math.max(1, Math.floor(dispW * fboScaleCap));
     const fboH = Math.max(1, Math.floor(dispH * fboScaleCap));
     if (fbos.w !== fboW || fbos.h !== fboH || !fbos.stateA) {
@@ -3823,15 +3777,22 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     }
 
     const uboSig = buildUboSignature(w.compiled, state);
-    const computeSig = buildComputeStateSignature(w.compiled, state, uboSig);
+    const baseComputeSig = buildBaseComputeStateSignature(w.compiled, state, uboSig);
+    const effectiveCount = getEffectiveChainCount(state);
+    const computeSig = `${baseComputeSig}|cc:${effectiveCount}`;
     const camSig = buildCameraSignature(pP);
     const styleSig = buildStyleSignature(state);
 
     if (computeSig !== w.lastComputeSignature) {
+        const sameBaseAndCam = baseComputeSig === w.lastBaseComputeSignature && camSig === w.lastCamSignature;
         w.lastComputeSignature = computeSig;
+        w.lastBaseComputeSignature = baseComputeSig;
         w.lastCamSignature = camSig;
-        invalidateWorkstationCompute(w, state, pP);
+        if (!sameBaseAndCam || !tryExtendWorkstationComputeJob(w, state, pP, effectiveCount)) {
+            invalidateWorkstationCompute(w, state, pP);
+        }
     } else if (camSig !== w.lastCamSignature) {
+        w.lastBaseComputeSignature = baseComputeSig;
         w.lastCamSignature = camSig;
         invalidateWorkstationCompute(w, state, pP);
     }
@@ -3853,7 +3814,8 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     if (isBusyCompute && w.computeProg && w.compiled) {
         // Law 44, Law 54, Law 61 & Law 62: adaptive non-blocking progressive batch (1 full interactive batch per frame, zero partial-depth pumping)
         const baseBatch = w.compiled.batchSize;
-        const batchCap = Math.max(1, Math.round(baseBatch * w.adaptiveBatchScale));
+        const singlePassDeriv = Boolean(w.compiled.isDerivative && workstationState.mode === 0);
+        const batchCap = singlePassDeriv ? w.remainingSteps : Math.max(1, Math.round(baseBatch * w.adaptiveBatchScale));
         const passIdx = w.needSeedPass ? 0 : 1;
         const chunk = Math.min(w.remainingSteps, batchCap);
         runWorkstationComputePass(
@@ -3866,6 +3828,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
             state,
             uboSig
         );
+        w.continueFromDisplay = false;
         const liveUI = w.liveUI;
         syncFromBendUI(w, bendEngine.live_ui_step_batch(liveUI, batchCap));
         didGlWork = true;
@@ -3883,6 +3846,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
                 fbos.stateA = tmp;
             }
             fbos.hasDisplay = true;
+            w.lastCompletedChainCount = workstationState.chainCount;
             w.liveUI.has_display = true;
             w.dirtyDisplay = true;
             w.liveUI.dirty_display = true;

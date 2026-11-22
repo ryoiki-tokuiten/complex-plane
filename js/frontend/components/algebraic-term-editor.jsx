@@ -1,10 +1,12 @@
 /** @jsxImportSource preact */
-import { mutateState } from '../../store/state.js';
+import { state, mutateState } from '../../store/state.js';
 import { useAppState } from '../ui-state.js';
 import { requestDomainRedraw } from '../../rendering/redraw-scheduler.js';
+import { BUILDER_FUNCTION_SET } from '../../math/expression/custom-sync.js';
+import { Icon } from './icon.jsx';
 
 const FUNCTION_OPTIONS = [
-    ['none', 'None'], ['c', 'c'], ['sin', 'sin(z)'], ['cos', 'cos(z)'], ['tan', 'tan(z)'],
+    ['none', 'None'], ['identity', 'z'], ['c', 'c'], ['sin', 'sin(z)'], ['cos', 'cos(z)'], ['tan', 'tan(z)'],
     ['sec', 'sec(z)'], ['exp', 'e^z'], ['ln', 'ln(z)'], ['sinh', 'sinh(z)'],
     ['tanh', 'tanh(z)'], ['power', 'z^n'],
     ['asin', 'asin(z)'], ['atan', 'atan(z)'], ['gamma', 'Γ(z)'], ['loggamma', 'log Γ(z)'],
@@ -12,10 +14,13 @@ const FUNCTION_OPTIONS = [
 ];
 
 const SYMBOLS = new Map([
-    ['c', 'c'], ['power', 'z^n'], ['zeta', 'ζ'], ['polynomial', 'P'],
+    ['identity', 'z'], ['c', 'c'], ['power', 'z^n'], ['zeta', 'ζ'], ['polynomial', 'P'],
     ['mobius', 'Möbius'], ['gamma', 'Γ'],
     ['loggamma', 'log Γ'], ['bessel', 'Jν']
 ]);
+
+let builderChangeListener = null;
+export function setBuilderChangeListener(fn) { builderChangeListener = typeof fn === 'function' ? fn : null; }
 
 export const createAlgebraicFactor = (func = 'cos') => ({
     func, chainedFunc: 'none', power: 1, reciprocal: false, log: false, exp: false
@@ -23,11 +28,13 @@ export const createAlgebraicFactor = (func = 'cos') => ({
 
 function mutate(mutator, path) {
     mutateState('algebraicChainingTerms', mutator, path);
-    requestDomainRedraw();
+    if (builderChangeListener) builderChangeListener();
+    else requestDomainRedraw();
 }
 
 export function appendAlgebraicTerm() {
-    mutate(terms => terms.push({ coeff: { re: 1, im: 0 }, factors: [createAlgebraicFactor()] }), 'algebraicChainingTerms');
+    const defaultFn = BUILDER_FUNCTION_SET.has(state.selectedBaseFunction) ? state.selectedBaseFunction : 'cos';
+    mutate(terms => terms.push({ coeff: { re: 1, im: 0 }, factors: [createAlgebraicFactor(defaultFn)] }), 'algebraicChainingTerms');
 }
 
 const nearZero = value => Math.abs(value) < 1e-9;
@@ -50,9 +57,12 @@ function coefficientText(term) {
 
 function factorText(factor) {
     const symbol = value => SYMBOLS.get(value) || value;
-    let text = factor.func === 'c' ? 'c' : factor.chainedFunc && factor.chainedFunc !== 'none'
-        ? `${symbol(factor.func)}(${symbol(factor.chainedFunc)}(z))`
-        : `${symbol(factor.func)}(z)`;
+    let text = factor.func === 'c' ? 'c'
+        : factor.func === 'identity'
+            ? (factor.chainedFunc && factor.chainedFunc !== 'none' ? `${symbol(factor.chainedFunc)}(z)` : 'z')
+        : factor.chainedFunc && factor.chainedFunc !== 'none'
+            ? `${symbol(factor.func)}(${symbol(factor.chainedFunc)}(z))`
+            : `${symbol(factor.func)}(z)`;
     if (factor.power !== undefined && factor.power !== 1) text = `(${text})^${Number(factor.power).toFixed(1)}`;
     if (factor.reciprocal) text = `1/(${text})`;
     if (factor.log) text = `ln(${text})`;
@@ -72,7 +82,7 @@ function termPreview(term) {
 function AlgebraicRange({ label, value, onValue }) {
     return (
         <div class="algebraic-slider-row">
-            <label class="algebraic-slider-label">{label}<span class="algebraic-slider-value">{Number(value).toFixed(1)}</span></label>
+            <label class="algebraic-slider-label">{label}<output class="algebraic-slider-value">{Number(value).toFixed(1)}</output></label>
             <div class="algebraic-slider-container">
                 <input type="range" min="-5" max="5" step="0.1" value={value}
                     onInput={event => onValue(Number.parseFloat(event.currentTarget.value))} />
@@ -153,9 +163,9 @@ function Term({ term, index, termCount }) {
                     <span class="algebraic-term-title">Term {index + 1}</span>
                     <div class="algebraic-term-formula">{termPreview(term)}</div>
                 </div>
-                {termCount > 1 && <button type="button" class="algebraic-term-remove-btn" onClick={() => {
+                {termCount > 1 && <button type="button" class="algebraic-term-remove-btn" aria-label={`Remove term ${index + 1}`} onClick={() => {
                     mutate(terms => terms.splice(index, 1), 'algebraicChainingTerms');
-                }}>✕ Remove</button>}
+                }}><Icon name="x" size={14} /><span>Remove</span></button>}
             </div>
             <div class="algebraic-coeff-grid">
                 <AlgebraicRange label="Re coeff " value={coefficient.re} onValue={value => {

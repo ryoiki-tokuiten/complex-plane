@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { state, context, zPlaneParams } from '../store/state.js';
-import { buildMappedTransformProfileKey, getMappedTransformProfile } from '../native/map-runtime.js';
-import { parseExpression } from '../math/expression/parser.js';
+import { resolveActiveMap } from '../math/active-map.js';
+import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
+import { parseExpression, validateExpression } from '../math/expression/parser.js';
 import { buildNativeRealSurface, compileNativeExpressionProgram, nativeMapOptions, renderNativeRealContour } from '../native/complex-engine.js';
+import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { MAX_STATE_ZOOM_LEVEL, MIN_STATE_ZOOM_LEVEL, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR } from '../constants/numerical.js';
 import { REAL_SURFACE_FRAME } from '../constants/surface-rendering.js';
 import { paletteLutFor } from '../constants/surface-palettes.js';
@@ -45,8 +47,8 @@ class SurfaceMeshStore {
     constructor() {
         this.contourUniforms = {
             uContoursEnabled: { value: 0.0 },
-            uContourInterval: { value: 0.5 },
-            uContourThickness: { value: 1.5 }
+            uContourInterval: { value: 2.0 },
+            uContourThickness: { value: 0.5 }
         };
         this.material = this.#createSurfaceMaterial();
         this.wireMaterial = new THREE.MeshBasicMaterial({ color: 0xf4f8ff, transparent: true, opacity: 0.04, depthWrite: false, wireframe: true });
@@ -82,9 +84,9 @@ class SurfaceMeshStore {
                         float contourCoord = v_contourValue / safeInterval;
                         float distToContour = abs(contourCoord - floor(contourCoord + 0.5)) * safeInterval;
                         float pixelDist = distToContour / valDeriv;
-                        float lineIntensity = 1.0 - smoothstep(max(0.0, uContourThickness - 0.8), uContourThickness + 0.8, pixelDist);
+                        float lineIntensity = 1.0 - smoothstep(max(0.0, uContourThickness - 0.5), uContourThickness + 0.5, pixelDist);
                         float contourLum = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-                        vec3 contourInk = contourLum < 0.57 ? vec3(0.965, 0.976, 1.0) : vec3(0.025, 0.030, 0.055);
+                        vec3 contourInk = contourLum < 0.45 ? vec3(0.965, 0.976, 1.0) : vec3(0.025, 0.030, 0.055);
                         gl_FragColor.rgb = mix(gl_FragColor.rgb, contourInk, lineIntensity * 0.88);
                     }
                 }`);
@@ -320,8 +322,11 @@ class ScalarSurfaceRenderer {
     update(view) {
         if (!view || typeof view.buildGeometry !== 'function') throw new Error('Scalar surface views require a geometry builder.');
         if (view.geometryKey !== this.geometryKey) {
-            this.surfaceStore.setData(view.buildGeometry());
-            this.geometryKey = view.geometryKey;
+            const geom = view.buildGeometry();
+            if (geom) {
+                this.surfaceStore.setData(geom);
+                this.geometryKey = view.geometryKey;
+            }
         }
         if (view.frameKey !== this.frameKey) {
             this.#buildFrame(view.frame);
@@ -333,7 +338,7 @@ class ScalarSurfaceRenderer {
             this.#addOverlays(view.overlays);
             this.overlayKey = view.overlaysKey;
         }
-        this.surfaceStore.setContours(view.contours ?? { enabled: false, interval: 0.5, thickness: 1.5 });
+        this.surfaceStore.setContours(view.contours ?? { enabled: false, interval: 2.0, thickness: 0.5 });
         this.render();
     }
 
@@ -377,14 +382,8 @@ export function disposeScalarSurface(container) {
     rendererByContainer.delete(container);
 }
 
-const PRESETS = {
-    x: 1, y: 2, '0': 3, 'x+y': 4, 'y+x': 4, 'x-y': 5, 'x*y': 6, xy: 6,
-    '2x+y': 7, '2*x+y': 7, 'x+x+y': 7, 'y+2x': 7, 'y+2*x': 7,
-    'sin(x)+cos(y)': 8, 'cos(y)+sin(x)': 8, 'x*x-y*y': 9, 'x^2-y^2': 9
-};
 const COMPONENTS = { real: { mode: 0, label: 'z = Re(f)' }, imag: { mode: 1, label: 'z = Im(f)' }, magnitude: { mode: 2, label: 'z = |f|' } };
-
-const presetType = expr => PRESETS[String(expr ?? '').toLowerCase().replace(/[\s_]+/g, '').replace(/−/g, '-').replace(/\*\*/g, '^').replace(/²/g, '^2').replace(/·/g, '*')] ?? 0;
+const DISALLOWED_REAL_FUNCS = new Set(['f', 'selected', 'selectedFunction', 'mobius', 'polynomial', 'power', 'complex']);
 const componentMeta = c => {
     const meta = COMPONENTS[c];
     if (!meta) throw new Error(`Unsupported real-plot component: ${c}.`);
@@ -395,7 +394,12 @@ export function validateRealPlotExpression(expression) {
     const source = String(expression ?? '').trim();
     if (!source) return 'Expression cannot be empty';
     try {
-        compileNativeExpressionProgram(parseExpression(source), ['x', 'y']);
+        const { ast, dependencies } = validateExpression(source, { allowedVariables: ['x', 'y'] });
+        if (dependencies.variables.has('i')) return 'Imaginary unit "i" is not allowed';
+        for (const fn of dependencies.functions) {
+            if (DISALLOWED_REAL_FUNCS.has(fn)) return `Function "${fn}" is not allowed`;
+        }
+        compileNativeExpressionProgram(ast, ['x', 'y']);
         return null;
     } catch (error) {
         return error instanceof Error ? error.message : 'Invalid expression';
@@ -404,12 +408,8 @@ export function validateRealPlotExpression(expression) {
 
 function realPlotSurfaceKey() {
     requireVisibleViewport(zPlaneParams, 'Real-plot viewport');
-    const funcKey = state.algebraicChainingEnabled ? 'algebraic_chaining' : state.currentFunction;
     return [
-        buildMappedTransformProfileKey(funcKey),
-        state.algebraicChainingEnabled ? 1 : 0, state.chainingEnabled ? 1 : 0, state.chainCount, state.chainingMode,
-        state.chainSeed?.re, state.chainSeed?.im, state.taylorSeriesEnabled ? 1 : 0, state.taylorSeriesOrder,
-        state.taylorSeriesCenter?.re, state.taylorSeriesCenter?.im, state.realPlotsInputExpr, state.realPlotsImagExpr,
+        resolveActiveMap().signature, state.realPlotsInputExpr, state.realPlotsImagExpr,
         state.realPlotsOutputComponent, state.surfacePalette, state.realPlotsBrightness ?? 0.5,
         state.realPlotsContrast ?? 1.0, state.realPlotsSaturation ?? 1.0, state.realPlotsColorMode,
         state.realPlotsHeightScale, ...zPlaneParams.currentVisXRange, ...zPlaneParams.currentVisYRange
@@ -419,24 +419,17 @@ function realPlotSurfaceKey() {
 function resolveRealPlotDefinition(options) {
     const inputExpr = options.inputExpr ?? state.realPlotsInputExpr;
     const imagExpr = options.imagExpr ?? state.realPlotsImagExpr;
-    const inputUPreset = presetType(inputExpr);
-    const inputVPreset = presetType(imagExpr);
-    const funcKey = options.mapOptions?.functionKey ?? (state.algebraicChainingEnabled ? 'algebraic_chaining' : state.currentFunction);
-    const activeMap = getMappedTransformProfile(funcKey);
+    const baseMapOptions = options.mapOptions?.functionKey
+        ? nativeMapOptions(state, options.mapOptions)
+        : nativeOptionsForActiveMap(resolveActiveMap());
     return {
-        mapOptions: nativeMapOptions(state, {
-            ...activeMap.nativeMapOptions, functionKey: funcKey,
-            chainingEnabled: Boolean(state.chainingEnabled),
-            chainCount: state.chainingEnabled ? (state.chainCount || 1) : 1,
-            chainingMode: state.chainingMode || 'recursion',
-            chainSeed: state.chainSeed || { re: 0, im: 0 },
-            ...options.mapOptions
-        }),
+        mapOptions: options.mapOptions && !options.mapOptions.functionKey
+            ? { ...baseMapOptions, ...options.mapOptions }
+            : baseMapOptions,
         xRange: options.xRange ?? zPlaneParams.currentVisXRange,
         yRange: options.yRange ?? zPlaneParams.currentVisYRange,
-        inputUPreset, inputVPreset,
-        inputUProgram: inputUPreset === 0 ? compileNativeExpressionProgram(parseExpression(String(inputExpr)), ['x', 'y']) : null,
-        inputVProgram: inputVPreset === 0 ? compileNativeExpressionProgram(parseExpression(String(imagExpr)), ['x', 'y']) : null,
+        inputUProgram: compileNativeExpressionProgram(parseExpression(String(inputExpr)), ['x', 'y']),
+        inputVProgram: compileNativeExpressionProgram(parseExpression(String(imagExpr)), ['x', 'y']),
         component: componentMeta(options.outputComponent ?? state.realPlotsOutputComponent).mode,
         palette: paletteLutFor(options.palette ?? state.surfacePalette, {
             brightness: options.brightness ?? state.realPlotsBrightness ?? 0.5,
@@ -458,18 +451,24 @@ export function buildRealPlotSurface(options = {}) {
     return result.positions ? { ...result, contourValues: result.rawValues } : result;
 }
 
-export function renderRealPlotContour(options = {}) {
+export function resolveRealPlotContourOptions(options = {}) {
     const contourInterval = requireFiniteNumber(options.contourInterval ?? state.contourInterval, 'Real-plot contour interval');
     const contourThickness = requireFiniteNumber(options.contourThickness ?? state.contourThickness, 'Real-plot contour thickness');
     if (contourInterval <= 0 || contourThickness <= 0) throw new Error('Real-plot contour interval and thickness must be positive.');
-    return renderNativeRealContour({
+    const width = requireInteger(options.width, 'Real-plot contour width');
+    const height = requireInteger(options.height, 'Real-plot contour height');
+    const contoursEnabled = options.contoursEnabled ?? state.contoursEnabled;
+    const args = {
         ...(options.scalarGrid ? {} : resolveRealPlotDefinition(options)),
         scalarGrid: options.scalarGrid,
-        width: requireInteger(options.width, 'Real-plot contour width'),
-        height: requireInteger(options.height, 'Real-plot contour height'),
-        contoursEnabled: options.contoursEnabled ?? state.contoursEnabled,
-        contourInterval, contourThickness
-    });
+        width, height, contoursEnabled, contourInterval, contourThickness
+    };
+    const key = `real|${realPlotSurfaceKey()}|${width}x${height}|${contoursEnabled}|${contourInterval}|${contourThickness}`;
+    return { key, args };
+}
+
+export function renderRealPlotContour(options = {}) {
+    return renderNativeRealContour(resolveRealPlotContourOptions(options).args);
 }
 
 export function drawRealPlot() {
@@ -477,9 +476,19 @@ export function drawRealPlot() {
     if (!container) return;
     const xRange = [...zPlaneParams.currentVisXRange], yRange = [...zPlaneParams.currentVisYRange];
     const yLabel = componentMeta(state.realPlotsOutputComponent).label;
+    const geomKey = realPlotSurfaceKey();
     drawScalarSurface(container, {
-        geometryKey: realPlotSurfaceKey(),
-        buildGeometry: () => buildRealPlotSurface({ segments: 192 }),
+        geometryKey: geomKey,
+        buildGeometry: () => {
+            const res = queryComputeChannel('real-3d', geomKey, 'buildNativeRealSurface', [{
+                ...resolveRealPlotDefinition({}), segments: 192,
+                heightScale: state.realPlotsHeightScale,
+                phaseColor: state.realPlotsColorMode === 'phase',
+                valuesOnly: false
+            }]);
+            if (!res.ready || !res.value) return null;
+            return res.value.positions ? { ...res.value, contourValues: res.value.rawValues } : res.value;
+        },
         frameKey: [yLabel, ...xRange, ...yRange].join('|'),
         frame: { ...REAL_SURFACE_FRAME, axisLabels: { x: 'x', z: 'y', y: yLabel }, coordinateBounds: { xRange, zRange: yRange } },
         overlaysKey: '', overlays: [],
@@ -494,5 +503,6 @@ export function drawRealPlot() {
 }
 
 export function disposeRealPlotsRenderer() {
+    cancelComputeChannel('real-3d');
     disposeScalarSurface(context.controls.realPlots3DContainer);
 }

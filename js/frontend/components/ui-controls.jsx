@@ -2,7 +2,7 @@
 import { Ui } from '../ui-element.jsx';
 import { Icon } from './icon.jsx';
 import { animationSpeed, setAnimationSpeed } from '../animation-controller.js';
-import { riemannSurfaceHud } from '../ui-state.js';
+import { riemannSurfaceHud, useAppState } from '../ui-state.js';
 import { toggleUploadedVideoPlayback, videoPlaybackUi } from '../../utils/raster-media.js';
 
 const SPEEDS = ['0.01', '0.1', '0.5', '1', '2'];
@@ -68,16 +68,16 @@ export function ContourControls({ prefix, checkboxTooltip, panelClass = '', wrap
                 <label for={`${prefix}_contours_cb`} data-tooltip={checkboxTooltip}>
                     <Ui as="input" type="checkbox" id={`${prefix}_contours_cb`} />
                     <span class="custom-checkbox-visual" />
-                    Contour Lines
+                    Contour lines
                 </label>
             </div>
             <Ui as="div" id={`${prefix}_contours_details`} class={`contour-controls-panel${panelClass ? ` ${panelClass}` : ''} hidden`}>
-                {slider('interval', 'Contour Interval:', '0.05', '3.00', '0.05', '0.50')}
-                {slider('thickness', 'Contour Thickness:', '0.5', '5.0', '0.1', '1.5')}
+                {slider('interval', 'Interval', '0.05', '5.00', '0.05', '2.00')}
+                {slider('thickness', 'Line width', '0.2', '5.0', '0.1', '0.5')}
                 <div class="contour-action-row">
                     <Ui as="button" id={`${prefix}_show_2d_contour_btn`} class="contour-2d-toggle-btn" type="button">
                         <Icon name="image" />
-                        <span>Show 2D Contour Plot</span>
+                        <span>2D contour plot</span>
                     </Ui>
                 </div>
             </Ui>
@@ -85,11 +85,12 @@ export function ContourControls({ prefix, checkboxTooltip, panelClass = '', wrap
     );
 }
 
-export function FullscreenButton({ id, label }) {
-    const tip = `Toggle fullscreen view for ${label}`;
+export function FullscreenButton({ id, label, stateKey }) {
+    const active = stateKey ? Boolean(useAppState(stateKey)) : false;
+    const tip = active ? `Exit ${label} fullscreen` : `Toggle fullscreen view for ${label}`;
     return (
         <Ui as="button" id={id} class="icon-button canvas-icon-button" type="button" data-tooltip={tip} aria-label={tip}>
-            <Icon name="maximize-2" />
+            <Icon name={active ? 'minimize-2' : 'maximize-2'} />
             <span class="hidden-visually">{tip}</span>
         </Ui>
     );

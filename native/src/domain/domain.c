@@ -66,8 +66,7 @@ uint8_t ce_domain_byte(double value) {
 }
 
 int ce_domain_valid(ce_complex value) {
-    return isfinite(value.re) && isfinite(value.im) &&
-        fabs(value.re) < CE_DOMAIN_MAGNITUDE_MAX && fabs(value.im) < CE_DOMAIN_MAGNITUDE_MAX;
+    return isfinite(value.re) && isfinite(value.im);
 }
 
 static void ce_init_color_lut(ce_color_lut *lut,

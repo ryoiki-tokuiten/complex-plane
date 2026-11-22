@@ -191,9 +191,32 @@ int32_t ce_generate_viewport_grid_pixels(uint32_t shape, uint32_t density,
                                          float *output, uint32_t output_capacity,
                                          uint32_t *line_offsets, uint32_t *line_roles,
                                          uint32_t line_capacity, uint32_t stats[2]);
+typedef struct {
+    double box_x0, box_x1, box_y0, box_y1;
+    double anchor_re, anchor_im;
+    double origin_x, origin_y;
+    double scale_x, scale_y;
+    double render_limit;
+    double tolerance_sq;
+    double max_segment_sq;
+    double min_segment_sq;
+    uint32_t max_depth;
+    uint32_t budget;
+    uint32_t output_world;
+    uint32_t use_box_cull;
+    uint32_t stereographic;
+} ce_curve_params;
+
+int32_t ce_adaptive_sample_curve(const ce_map_config *config,
+                                 const ce_complex *input, uint32_t input_count,
+                                 const ce_curve_params *params,
+                                 ce_complex *out_source, ce_complex *out_mapped,
+                                 uint32_t capacity);
+
 int32_t ce_build_planar_line(const ce_map_config *config,
                              double start_re, double start_im, double end_re, double end_im,
                              uint32_t sample_count,
+                             double vis_x_min, double vis_x_max, double vis_y_min, double vis_y_max,
                              double scale_x, double scale_y, double render_limit,
                              double jump_threshold_sq, double tolerance_sq,
                              uint32_t has_branch_cuts, double branch_cut_angle,
@@ -201,18 +224,28 @@ int32_t ce_build_planar_line(const ce_map_config *config,
 int32_t ce_build_planar_lines(const ce_map_config *config,
                               const ce_complex *starts, const ce_complex *ends,
                               const uint32_t *sample_counts, uint32_t line_count,
+                              double vis_x_min, double vis_x_max, double vis_y_min, double vis_y_max,
                               double scale_x, double scale_y, double render_limit,
                               double jump_threshold_sq, double tolerance_sq,
                               uint32_t has_branch_cuts, double branch_cut_angle,
                               ce_complex *output, uint32_t output_capacity, uint32_t *line_offsets);
 int32_t ce_build_planar_polyline(const ce_map_config *config,
                                  const ce_complex *input, uint32_t input_count,
+                                 double vis_x_min, double vis_x_max, double vis_y_min, double vis_y_max,
                                  double origin_x, double origin_y,
                                  double scale_x, double scale_y, double render_limit,
                                  double jump_threshold_sq, double tolerance_sq,
                                  double max_segment_sq, uint32_t max_depth,
                                  uint32_t has_branch_cuts, double branch_cut_angle,
                                  ce_complex *output, uint32_t output_capacity);
+int32_t ce_build_manifold_curves(const ce_map_config *config,
+                                 const ce_complex *input, const uint32_t *input_offsets,
+                                 uint32_t curve_count,
+                                 double bound_limit, double tolerance_sq, double max_segment_sq,
+                                 double jump_threshold_sq, uint32_t max_depth,
+                                 uint32_t stereographic,
+                                 uint32_t has_branch_cuts, double branch_cut_angle,
+                                 ce_complex *output, uint32_t output_capacity, uint32_t *output_offsets);
 
 int32_t ce_project_precise_pixels(const ce_map_config *config,
                                   const char *input_center_re, const char *input_center_im,
@@ -242,6 +275,18 @@ int32_t ce_project_values_to_precise(const ce_map_config *config,
                                      double output_zoom_power, uint32_t precision_bits,
                                      uint32_t output_width, uint32_t output_height,
                                      float *output_pixels, uint8_t *valid);
+int32_t ce_build_precise_curve(const ce_map_config *config, uint32_t map_points,
+                               uint32_t precision_bits,
+                               const char *input_center_re, const char *input_center_im,
+                               double input_zoom_power, uint32_t input_width, uint32_t input_height,
+                               const float *input_pixels, const ce_complex *source_points,
+                               uint32_t point_count,
+                               const char *output_center_re, const char *output_center_im,
+                               double output_zoom_power, uint32_t output_width, uint32_t output_height,
+                               double output_origin_x, double output_origin_y,
+                               double output_scale_x, double output_scale_y,
+                               double tolerance_sq, uint32_t max_depth,
+                               float *output_pixels, uint32_t output_capacity);
 int32_t ce_generate_transform_signal(uint32_t signal_type, double frequency, double amplitude,
                                   double time_window, uint32_t sample_count, uint32_t random_seed,
                                   double *times, double *values);
@@ -274,10 +319,8 @@ int32_t ce_build_laplace_surface(uint32_t function_id, double frequency,
 int32_t ce_build_real_surface(const ce_map_config *config,
                               double x_min, double x_max, double y_min, double y_max,
                               uint32_t segments,
-                              uint32_t input_u_preset,
                               const ce_expression_instruction *input_u_program,
                               uint32_t input_u_count,
-                              uint32_t input_v_preset,
                               const ce_expression_instruction *input_v_program,
                               uint32_t input_v_count,
                               uint32_t component, double height_scale,
@@ -299,10 +342,8 @@ int32_t ce_render_map_contour(const ce_map_config *config,
 int32_t ce_render_real_contour(const ce_map_config *config,
                                double x_min, double x_max, double y_min, double y_max,
                                uint32_t width, uint32_t height,
-                               uint32_t input_u_preset,
                                const ce_expression_instruction *input_u_program,
                                uint32_t input_u_count,
-                               uint32_t input_v_preset,
                                const ce_expression_instruction *input_v_program,
                                uint32_t input_v_count,
                                uint32_t component, uint32_t contours_enabled,

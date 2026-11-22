@@ -765,7 +765,7 @@ function compileAstNode(node, builder, runtimeState, options) {
                     return;
                 }
                 if (options.lowerConfiguredOps) {
-                    builder.emit(BC_OP.LN);
+                    builder.emit(hasCustomBranchCut(runtimeState) ? BC_OP.LN_BRANCH : BC_OP.LN);
                     compileAstNode(right, builder, runtimeState, options);
                     builder.emit(BC_OP.MUL_POW);
                     builder.emit(BC_OP.EXP);
@@ -1155,18 +1155,61 @@ function cBessel(z, order) {
     }
     return { re: sum.re * sign, im: sum.im * sign };
 }
-function cZeta(z) {
-    const W = [0.99609375, -0.96484375, 0.85546875, -0.63671875, 0.36328125, -0.14453125, 0.03515625, -0.00390625];
-    let er = 0, ei = 0;
-    for (let k = 1; k <= 8; k++) {
-        const lk = Math.log(k);
-        const m = W[k - 1] * Math.exp(-z.re * lk);
-        er += m * Math.cos(-z.im * lk);
-        ei += m * Math.sin(-z.im * lk);
+function cZetaEm(s) {
+    const sm1 = { re: s.re - 1, im: s.im };
+    if (Math.hypot(sm1.re, sm1.im) === 0) return { re: Infinity, im: Infinity };
+    const M = Math.min(256, Math.max(16, Math.ceil(1.25 * Math.abs(s.im) + 16)));
+    let sr = 0, si = 0, mr = 0, mi = 0;
+    for (let n = 1; n <= M; n++) {
+        const ln = Math.log(n);
+        const mag = Math.exp(-s.re * ln);
+        const ang = -s.im * ln;
+        const tr = mag * Math.cos(ang), ti = mag * Math.sin(ang);
+        if (n < M) { sr += tr; si += ti; } else { mr = tr; mi = ti; }
     }
-    const l2 = Math.LN2;
-    const m2 = 2 * Math.exp((1 - z.re) * l2);
-    return cDiv({ re: er, im: ei }, { re: 1 - m2 * Math.cos(-z.im * l2), im: -m2 * Math.sin(-z.im * l2) });
+    const poleTerm = cDiv({ re: mr * M, im: mi * M }, sm1);
+    sr += poleTerm.re + 0.5 * mr;
+    si += poleTerm.im + 0.5 * mi;
+    const B = [1 / 12, -1 / 720, 1 / 30240, -1 / 1209600, 1 / 47900160, -691 / 1307674368000, 1 / 74724249600, -3617 / 10670622842880000];
+    let term = cMul(s, { re: mr / M, im: mi / M });
+    const invM2 = 1 / (M * M);
+    for (let k = 0; k < B.length; k++) {
+        sr += term.re * B[k];
+        si += term.im * B[k];
+        if (k + 1 < B.length) {
+            const f1 = { re: s.re + 2 * k + 1, im: s.im };
+            const f2 = { re: s.re + 2 * k + 2, im: s.im };
+            term = cMul(term, cMul(f1, f2));
+            term = { re: term.re * invM2, im: term.im * invM2 };
+        }
+    }
+    return { re: sr, im: si };
+}
+function cLogSinPi(z) {
+    const ay = Math.abs(z.im);
+    const xr = z.re - 2 * Math.floor(z.re * 0.5);
+    if (ay > 15) {
+        const re = Math.PI * ay - Math.LN2;
+        let im = z.im > 0 ? (0.5 * Math.PI - Math.PI * xr) : (-0.5 * Math.PI + Math.PI * xr);
+        im -= 2 * Math.PI * Math.floor((im + Math.PI) / (2 * Math.PI));
+        return { re, im };
+    }
+    return cLn(cSin({ re: Math.PI * xr, im: Math.PI * z.im }));
+}
+function cZeta(z) {
+    if (z.re === 0 && z.im === 0) return { re: -0.5, im: 0 };
+    if (z.im === 0 && z.re < 0 && Math.floor(z.re) === z.re && Math.abs(z.re) % 2 === 0) return { re: 0, im: 0 };
+    if (z.re >= 0.5) return cZetaEm(z);
+    const oms = { re: 1 - z.re, im: -z.im };
+    const zRef = cZetaEm(oms);
+    const lg = cLogGamma(oms);
+    const lsin = cLogSinPi({ re: 0.5 * z.re, im: 0.5 * z.im });
+    const lpi = Math.log(Math.PI);
+    const logPref = {
+        re: z.re * Math.LN2 + (z.re - 1) * lpi + lsin.re + lg.re,
+        im: z.im * Math.LN2 + z.im * lpi + lsin.im + lg.im
+    };
+    return cMul(cExp(logPref), zRef);
 }
 
 export function evalBytecodeCPU(program, z, c = z, runtimeState = null, taylorCoeffs = null) {
@@ -1313,9 +1356,9 @@ export function evalBytecodeCPU(program, z, c = z, runtimeState = null, taylorCo
                 const expVal = stack[--sp];
                 const lnVal = stack[sp - 1];
                 if (!Number.isFinite(lnVal.re) && lnVal.re < 0 && lnVal.im === 0) {
-                    if (expVal.re > 0) stack[sp - 1] = { re: -100, im: 0 };
+                    if (expVal.re > 0) stack[sp - 1] = { re: -Infinity, im: 0 };
                     else if (expVal.re === 0 && expVal.im === 0) stack[sp - 1] = { re: 0, im: 0 };
-                    else stack[sp - 1] = { re: 100, im: 0 };
+                    else stack[sp - 1] = { re: Infinity, im: 0 };
                 } else {
                     stack[sp - 1] = cMul(lnVal, expVal);
                 }
@@ -1347,6 +1390,8 @@ export function evalBytecodeCPU(program, z, c = z, runtimeState = null, taylorCo
                 break;
             }
             case BC_OP.ZETA:
+                stack[sp - 1] = stack[sp - 1].re > 1 ? cZetaEm(stack[sp - 1]) : { re: NaN, im: NaN };
+                break;
             case BC_OP.ZETA_AC:
                 stack[sp - 1] = cZeta(stack[sp - 1]);
                 break;

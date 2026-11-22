@@ -27,7 +27,7 @@ export function ThemeOptions() {
             </div>
             <div class="theme-info">
                 <h3>{theme.name}</h3>
-                <p>{theme.desc}</p>
+                <p>{theme.desc.replace(/\.$/, '')}</p>
             </div>
         </button>
     ));

@@ -2,11 +2,12 @@ import { state, context, zPlaneParams } from '../store/state.js';
 import { renderRealPlotContour } from './real-plots-renderer.js';
 import { buildLaplaceSurfaceGeometry } from '../analysis/laplace-transform.js';
 import { drawAxes, drawGrid } from './canvas-primitives.js';
-import { getCanvasGridColors } from '../frontend/theme.js';
+import { getCanvasAxesColor, getCanvasGridColors } from '../frontend/theme.js';
 import { getDomainPaletteStops } from '../constants/domain-palettes.js';
-import { renderNativeMapContour } from '../native/complex-engine.js';
+import { queryComputeChannel } from '../native/compute-scheduler.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
 import { requireFiniteRange, requireFiniteNumber } from '../utils/numeric-contracts.js';
+import { resolveRealPlotContourOptions } from './real-plots-renderer.js';
 
 const MAX_CANVAS_DPR = 2.5;
 
@@ -53,7 +54,7 @@ function drawPlaneOverlay(ctx, cssWidth, cssHeight, dpr, labels, reqX, reqY) {
     drawGrid(ctx, params, { targetCount: 12, minorColor: gridColors.minorColor, majorColor: gridColors.majorColor });
     drawAxes(ctx, params, {
         xLabel: labels.x, yLabel: labels.y, ticks: true, tickLabels: true,
-        originDot: true, color: 'rgba(190, 196, 255, 0.55)', lineWidth: 1
+        originDot: true, color: getCanvasAxesColor(), lineWidth: 1
     });
     ctx.restore();
 }
@@ -64,7 +65,6 @@ export function draw2DContourPlot(canvas) {
     if (!ctx) throw new Error('2D contour rendering requires a canvas 2D context.');
 
     const { cssWidth, cssHeight, width, height, dpr } = resizeContourCanvas(canvas);
-    ctx.clearRect(0, 0, width, height);
 
     const contourOpts = {
         width, height,
@@ -79,6 +79,7 @@ export function draw2DContourPlot(canvas) {
         const geometry = buildLaplaceSurfaceGeometry(surface, {
             mode: state.laplaceVizMode, clipHeight: state.laplaceClipHeight, palette: state.surfacePalette
         });
+        ctx.clearRect(0, 0, width, height);
         putNativePixels(ctx, width, height, renderRealPlotContour({
             ...contourOpts,
             scalarGrid: { values: geometry.contourValues, colors: geometry.colors, sourceWidth: surface.sigmaSteps + 1, sourceHeight: surface.omegaSteps + 1 }
@@ -89,25 +90,39 @@ export function draw2DContourPlot(canvas) {
 
     if (state.riemannSurfaceEnabled) {
         const map = context.riemannSurfaceContourPipeline?.map;
-        if (!map) throw new Error('Riemann contour rendering requires an initialized native map pipeline.');
-        putNativePixels(ctx, width, height, renderNativeMapContour({
+        if (!map) { ctx.clearRect(0, 0, width, height); return; }
+        const xRange = requireFiniteRange(zPlaneParams.currentVisXRange, 'Riemann contour x-axis');
+        const yRange = requireFiniteRange(zPlaneParams.currentVisYRange, 'Riemann contour y-axis');
+        const key = [
+            'map', map.signature, width, height, state.riemannSurfaceComponent, state.domainPalette,
+            state.domainBrightness, state.domainContrast, state.domainSaturation, state.domainLightnessCycles,
+            contourOpts.contoursEnabled, contourOpts.contourInterval, contourOpts.contourThickness,
+            ...xRange, ...yRange
+        ].join('|');
+        const res = queryComputeChannel('contour-2d', key, 'renderNativeMapContour', [{
             ...contourOpts,
             mapOptions: nativeOptionsForActiveMap(map),
-            xRange: requireFiniteRange(zPlaneParams.currentVisXRange, 'Riemann contour x-axis'),
-            yRange: requireFiniteRange(zPlaneParams.currentVisYRange, 'Riemann contour y-axis'),
+            xRange, yRange,
             component: state.riemannSurfaceComponent,
             paletteStops: getDomainPaletteStops(state.domainPalette),
             style: {
                 brightness: state.domainBrightness, contrast: state.domainContrast,
                 saturation: state.domainSaturation, lightnessCycles: state.domainLightnessCycles
             }
-        }));
+        }]);
+        if (!res.ready || !res.value) return;
+        ctx.clearRect(0, 0, width, height);
+        putNativePixels(ctx, width, height, res.value);
         drawPlaneOverlay(ctx, cssWidth, cssHeight, dpr, { x: 'Re(z)', y: 'Im(z)' });
         return;
     }
 
     if (state.realPlotsEnabled) {
-        putNativePixels(ctx, width, height, renderRealPlotContour(contourOpts));
+        const { key, args } = resolveRealPlotContourOptions(contourOpts);
+        const res = queryComputeChannel('contour-2d', key, 'renderNativeRealContour', [args]);
+        if (!res.ready || !res.value) return;
+        ctx.clearRect(0, 0, width, height);
+        putNativePixels(ctx, width, height, res.value);
         drawPlaneOverlay(ctx, cssWidth, cssHeight, dpr, { x: 'x', y: 'y' });
         return;
     }
