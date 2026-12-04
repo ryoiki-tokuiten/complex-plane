@@ -1,34 +1,24 @@
-# Dependencies & build outputs
 node_modules/
 dist/
-native/build/
-
-# Caches & temporary files
 .cache/
-scratch/
-tmp/
-temp/
-
-# Logs
-*.log
-
-# Environment & OS files
 .DS_Store
 .env
 .env.local
 .env.*.local
-
-# Test & coverage artifacts
+scratch/
+tmp/
+temp/
+*.log
 coverage/
 playwright-report/
 test-results/
+Experiment/
+.cache/
+bertbaron_mandelbrot/
 
-# Bend toolchain & generated artifacts
-.bend/
-public/bend/
+# ---- Generated / local artifacts ----
+build.log
 *.bendtt
 
-# Local agent / experiment directories
-.codex/
-Experiment/
-bertbaron_mandelbrot/
+# ---- Bend toolchain (installed locally via the official installer, never committed) ----
+.bend/

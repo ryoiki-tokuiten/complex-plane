@@ -33,7 +33,7 @@ const isSpace = c => c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0xfef
 const TWO_CHAR_OPS = new Set(['<=', '>=', '==', '!=', '&&', '||']);
 const ONE_CHAR_OPS = new Set(['+', '-', '*', '/', '^', '!', '<', '>', '?', ':']);
 const PUNCT = new Set(['(', ')', ',']);
-const KEYWORD_OPS = Object.freeze({ and: '&&', or: '||', not: 'not' });
+const KEYWORD_OPS = Object.freeze({ and: '&&', or: '||', not: '!' });
 
 function tokenize(source) {
     const input = String(source ?? '');
@@ -145,10 +145,10 @@ class Parser {
     }
     parseUnary() {
         const v = this.tokens[this.index].value;
-        if (v === '+' || v === '-' || v === '!' || v === 'not') {
+        if (v === '+' || v === '-' || v === '!') {
             const op = this.advance();
             const argument = this.parseUnary();
-            return { type: 'unary', op: op.value === 'not' ? '!' : op.value, argument, start: op.start, end: argument.end };
+            return { type: 'unary', op: op.value, argument, start: op.start, end: argument.end };
         }
         return this.parsePower();
     }

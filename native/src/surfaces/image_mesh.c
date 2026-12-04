@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CE_IMAGE_FINITE_LIMIT 1e30
 #define CE_IMAGE_DISCONTINUITY_RATIO 0.2
 #define CE_IMAGE_MIN_MAPPED_SPAN 1e-12
 #define CE_UINT16_VERTEX_LIMIT 65535u
@@ -88,7 +89,8 @@ static ce_image_point_slot *ce_image_point(ce_image_context *context, uint32_t g
                 };
                 ce_complex mapped;
                 ce_evaluate_points(context->config, &input, 1u, &mapped, &valid);
-                if (valid && isfinite(mapped.re) && isfinite(mapped.im)) {
+                if (valid && isfinite(mapped.re) && isfinite(mapped.im) &&
+                    fabs(mapped.re) < CE_IMAGE_FINITE_LIMIT && fabs(mapped.im) < CE_IMAGE_FINITE_LIMIT) {
                     slot->x = (mapped.re - context->view_x_min) * (2.0 / context->view_x_span) - 1.0;
                     slot->y = (mapped.im - context->view_y_min) * (2.0 / context->view_y_span) - 1.0;
                 } else valid = 0u;
@@ -401,9 +403,6 @@ static int32_t ce_build_image_mesh_internal(const ce_map_config *config,
         }
     }
     stats[0] = vertex_count; stats[1] = index_count; stats[2] = leaf_count; stats[3] = context.sample_count;
-    if (build_fold && !vertex_count) {
-        fold_mapping[0] = fold_mapping[1] = fold_mapping[2] = 0.0; fold_mapping[3] = 1.0;
-    }
     if (build_fold && vertex_count) {
         double min_x = INFINITY, max_x = -INFINITY, min_y = INFINITY, max_y = -INFINITY;
         for (uint32_t index = 0; index < vertex_count; ++index) {

@@ -78,8 +78,8 @@ class Fourier3DPipelineRenderer {
         const constituentSweeps = frequencies.map(freq => {
             const sig = Array.from({ length: sampleCount }, (_, i) => {
                 const t = (i / (sampleCount - 1)) * duration;
-                const value = Math.cos(2 * Math.PI * freq * t);
-                maxWavePeak = Math.max(maxWavePeak, Math.abs(value * Math.exp(-sigma * t)));
+                const value = Math.cos(2 * Math.PI * freq * t) * Math.exp(-sigma * t);
+                maxWavePeak = Math.max(maxWavePeak, Math.abs(value));
                 return { t, value };
             });
             constituentSignals.push(sig);
@@ -132,13 +132,9 @@ class Fourier3DPipelineRenderer {
             addLabel(this.contentGroup, `-${yUnit}`, new THREE.Vector3(x0 - 0.45, y0 * 0.72, z), { color: 'rgba(174, 184, 204, 0.75)', height: 0.20, fontSize: 28 });
         };
 
-        const renderRow = (laneZ, sig, sweep, { waveTarget, comXTarget, comYTarget, yLabels, peakFreqs, captions, damp = false }) => {
-            buildFrame(stackX1, laneZ, '0s', 'Time t (s) →', `${duration.toFixed(1)}s`, yLabels[0], maxWavePeak.toFixed(2));
-            const wavePts = sig.map(pt => new THREE.Vector3(
-                lerp(stackX1 - INPUT_AXIS_HALF, stackX1 + INPUT_AXIS_HALF, pt.t / duration),
-                scaleWaveY(damp ? pt.value * Math.exp(-sigma * pt.t) : pt.value),
-                laneZ
-            ));
+        const renderRow = (laneZ, sig, sweep, { waveTarget, comXTarget, comYTarget, yLabels, peakFreqs, peakHeight, captions }) => {
+            buildFrame(stackX1, laneZ, '0s', 'Time t (s) →', `${duration.toFixed(1)}s`, yLabels[0], 'Amp');
+            const wavePts = sig.map(pt => new THREE.Vector3(lerp(stackX1 - INPUT_AXIS_HALF, stackX1 + INPUT_AXIS_HALF, pt.t / duration), scaleWaveY(pt.value), laneZ));
             appendPolylineSegments(waveTarget, wavePts);
             const tIdx = Math.min(sig.length - 1, Math.floor(progress * (sig.length - 1)));
             if (wavePts[tIdx]) cursors.push(wavePts[tIdx]);
@@ -147,13 +143,12 @@ class Fourier3DPipelineRenderer {
                 { cx: stackX2, target: comXTarget, yLabel: yLabels[1], prop: 'real', peaks: peakFreqs },
                 { cx: stackX3, target: comYTarget, yLabel: yLabels[2], prop: 'imag', peaks: [] }
             ].forEach(({ cx, target, yLabel, prop, peaks }) => {
-                buildFrame(cx, laneZ, '0 Hz', 'Frequency f (Hz) →', `${maxFreq.toFixed(1)} Hz`, yLabel, maxComPeak.toFixed(2));
+                buildFrame(cx, laneZ, '0 Hz', 'Frequency f (Hz) →', `${maxFreq.toFixed(1)} Hz`, yLabel, '1.0');
                 const x0 = cx - INPUT_AXIS_HALF, x1 = cx + INPUT_AXIS_HALF;
                 appendPolylineSegments(target, sweep.map(pt => new THREE.Vector3(lerp(x0, x1, pt.freq / maxFreq), scaleComY(pt[prop]), laneZ)));
                 peaks.forEach(f => {
                     const px = lerp(x0, x1, f / maxFreq);
-                    const sample = sweep.reduce((best, pt) => Math.abs(pt.freq - f) < Math.abs(best.freq - f) ? pt : best, sweep[0]);
-                    const p = new THREE.Vector3(px, scaleComY(sample ? sample[prop] : 0), laneZ);
+                    const p = new THREE.Vector3(px, scaleComY(peakHeight), laneZ);
                     peakMarkers.push(p);
                     layers.peakLines.push([new THREE.Vector3(px, 0, laneZ), p]);
                 });
@@ -169,14 +164,14 @@ class Fourier3DPipelineRenderer {
         frequencies.forEach((freq, k) => renderRow((k - centerIndex) * STACK_Z_SPACING, constituentSignals[k], constituentSweeps[k], {
             waveTarget: layers.wave, comXTarget: layers.comX, comYTarget: layers.comY,
             yLabels: ['gₖ(t)', 'Re(COM)', 'Im(COM)'],
-            peakFreqs: [freq], damp: true,
+            peakFreqs: [freq], peakHeight: 0.5,
             captions: [[stackX1, `Harmonic: fₖ = ${freq.toFixed(1)} Hz`, { color: 'rgba(255, 222, 124, 0.95)', height: 0.32, fontSize: 36 }]]
         }));
 
         renderRow((frequencies.length - centerIndex) * STACK_Z_SPACING, activeSumSignal, sumComSweep, {
             waveTarget: layers.sumWave, comXTarget: layers.sumComX, comYTarget: layers.sumComY,
             yLabels: ['g(t)', 'Re(COM_Σ)', 'Im(COM_Σ)'],
-            peakFreqs: frequencies,
+            peakFreqs: frequencies, peakHeight: 0.5 / frequencies.length,
             captions: [
                 [stackX1, 'Σ Signal: g(t) [Active Waveform]', { color: 'rgba(255, 212, 59, 0.98)', height: 0.34, fontSize: 38, weight: 700 }],
                 [stackX2, 'Σ Fourier Transform: Re[COM_Σ(f)]', { color: 'rgba(52, 211, 153, 0.98)', height: 0.34, fontSize: 38, weight: 700 }],

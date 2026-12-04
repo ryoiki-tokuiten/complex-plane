@@ -5,6 +5,7 @@ import { requireFiniteComplex, requireFiniteNumber, requireInteger } from '../..
 
 const CSE_MIN_COST = 20;
 const aggregateShaderCache = new Map();
+const expressionCache = new Map();
 const cseExpressionCache = new Map();
 const TEXT_HASH_CACHE = new Map();
 
@@ -161,8 +162,8 @@ function compilePow(left, right, rightNode, ctx) {
 
 const UNARY_CALLS = Object.freeze({
     sin: x => `complexSin(${x})`, cos: x => `complexCos(${x})`,
-    tan: x => `complexTan(${x})`,
-    sec: x => `complexSec(${x})`,
+    tan: x => `complexDiv(complexSin(${x}), complexCos(${x}))`,
+    sec: x => `complexDiv(vec2(1.0, 0.0), complexCos(${x}))`,
     exp: x => `complexExpWithBase(${x})`, asin: x => `complexArcsin(${x})`,
     atan: x => `complexArctan(${x})`, gamma: x => `complexGamma(${x})`,
     loggamma: x => `complexLogGamma(${x})`, sinh: x => `complexSinh(${x})`,
@@ -193,8 +194,10 @@ function compileCall(node, args, ctx) {
         case 'complex': return `vec2(dynamicReal(${a0}), dynamicReal(${args[1] || 'vec2(0.0)'}))`;
         case 'min': case 'max':
             return `vec2(${args.reduce((acc, x, i) => i ? `${node.name}(${acc}, dynamicReal(${x}))` : `dynamicReal(${x})`, '0.0')}, 0.0)`;
-        case 'mod':
-            return `vec2(dynamicMod(dynamicReal(${a0}), dynamicReal(${args[1]})), 0.0)`;
+        case 'mod': {
+            const l = `dynamicReal(${a0})`, r = `dynamicReal(${args[1]})`;
+            return `vec2(${l} - ${r} * dynamicTrunc(${l} / ${r}), 0.0)`;
+        }
         case 'gcd': return `vec2(dynamicGcd(dynamicReal(${a0}), dynamicReal(${args[1]})), 0.0)`;
         case 'isPrime': throw new Error('isPrime() is evaluated by the exact CPU backend');
         case 'pow': return compilePow(a0, args[1], node.args?.[1], ctx);
@@ -280,22 +283,21 @@ function compileWithCSE(source, ctx) {
 
 export function createGlslExpressionHelpers({ drawnBranchCuts = false } = {}) {
     const branchCutGuard = drawnBranchCuts
-        ? `if (pointTouchesActiveBranchCut(value, branchCutWidth)) return vec2(1.0e38);`
+        ? `if (pointTouchesActiveBranchCut(value, branchCutWidth)) return vec2(1.0e20);`
         : `vec2 ray = vec2(cos(u_branchCutAngle), sin(u_branchCutAngle));
   vec2 rotated = vec2(dot(value, ray), -value.x * ray.y + value.y * ray.x);
-  if (branchCutWidth > 0.0 && rotated.x > 0.0 && abs(rotated.y) < branchCutWidth) return vec2(1.0e38);`;
+  if (branchCutWidth > 0.0 && rotated.x > 0.0 && abs(rotated.y) < branchCutWidth) return vec2(1.0e20);`;
     return `
 float dynamicReal(vec2 value) { return value.x; }
-bool dynamicTruthy(vec2 value) { return dot(value, value) > 0.0; }
+bool dynamicTruthy(vec2 value) { return dot(value, value) > 1.0e-20; }
 vec2 dynamicBool(bool value) { return value ? vec2(1.0, 0.0) : vec2(0.0); }
 float dynamicTrunc(float value) { return value < 0.0 ? ceil(value) : floor(value); }
-float dynamicMod(float lhs, float rhs) { return rhs == 0.0 ? 1.0e38 : lhs - rhs * dynamicTrunc(lhs / rhs); }
 vec2 dynamicComplexPow(vec2 base, vec2 exponent) {
-  if (dot(base, base) == 0.0) return exponent.x > 0.0 ? vec2(0.0) : (exponent.x == 0.0 && exponent.y == 0.0 ? vec2(1.0, 0.0) : vec2(1.0e38));
+  if (dot(base, base) < 1.0e-20) return exponent.x > 0.0 ? vec2(0.0) : vec2(1.0e20);
   return complexExp(complexMul(exponent, complexLnActive(base)));
 }
 vec2 dynamicNaturalLnOnSheet(vec2 value, float branchIndex, float branchCutWidth) {
-  if (dot(value, value) == 0.0) return vec2(1.0e38);
+  if (dot(value, value) < 1.0e-20) return vec2(1.0e20);
   ${branchCutGuard}
   float argument = atan(value.y, value.x);
   if (argument > u_branchCutAngle) argument -= TWO_PI;
@@ -303,21 +305,17 @@ vec2 dynamicNaturalLnOnSheet(vec2 value, float branchIndex, float branchCutWidth
   return vec2(log(length(value)), argument + branchIndex * TWO_PI);
 }
 vec2 dynamicLnOnSheet(vec2 value, float branchIndex, float branchCutWidth) {
-  vec2 lg = dynamicNaturalLnOnSheet(value, branchIndex, branchCutWidth);
-  if (!isFiniteVec2Compat(lg)) return vec2(1.0e38);
-  return complexDiv(lg, complexLn(u_logBase));
+  return complexDiv(dynamicNaturalLnOnSheet(value, branchIndex, branchCutWidth), complexLn(u_logBase));
 }
 vec2 dynamicComplexPowOnSheet(vec2 base, vec2 exponent, float branchIndex, float branchCutWidth) {
-  if (dot(base, base) == 0.0) return exponent.x > 0.0 ? vec2(0.0) : (exponent.x == 0.0 && exponent.y == 0.0 ? vec2(1.0, 0.0) : vec2(1.0e38));
-  vec2 lg = dynamicNaturalLnOnSheet(base, branchIndex, branchCutWidth);
-  if (!isFiniteVec2Compat(lg)) return vec2(1.0e38);
-  return complexExp(complexMul(exponent, lg));
+  if (dot(base, base) < 1.0e-20) return exponent.x > 0.0 ? vec2(0.0) : vec2(1.0e20);
+  return complexExp(complexMul(exponent, dynamicNaturalLnOnSheet(base, branchIndex, branchCutWidth)));
 }
 float dynamicFactorial(float value) {
   float rounded = floor(value + 0.5);
-  if (value < 0.0 || abs(value - rounded) > 1.0e-5 || rounded > 34.0) return 1.0e38;
+  if (value < 0.0 || abs(value - rounded) > 1.0e-5 || rounded > 170.0) return 1.0e20;
   float result = 1.0;
-  for (int i = 2; i <= 34; i++) { if (float(i) > rounded) break; result *= float(i); }
+  for (int i = 2; i <= 170; i++) { if (float(i) > rounded) break; result *= float(i); }
   return result;
 }
 float dynamicGcd(float leftValue, float rightValue) {
@@ -327,7 +325,7 @@ float dynamicGcd(float leftValue, float rightValue) {
 }
 vec2 dynamicEvaluateBasic(float functionId, vec2 value, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower) {
   vec2 mapped = vec2(0.0);
-  return evaluateBasicFuncShared(functionId, value, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped) ? mapped : vec2(1.0e38);
+  return evaluateBasicFuncShared(functionId, value, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped) ? mapped : vec2(1.0e20);
 }
 vec2 dynamicEvaluateBasicOnSheet(float functionId, vec2 value, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower) {
   float fId = floor(functionId + 0.5);
@@ -430,3 +428,15 @@ export function dynamicAggregateGLSLSignature(appState) {
 }
 
 export const isDynamicAggregateGLSLActive = appState => dynamicEnabled(appState);
+
+export function compileCustomExpressionToGLSL(source, getFunctionId, options = null) {
+    if (!source || source === 'z') return 'z';
+    const key = `${options?.sheet ? '1' : '0'}:${source}`;
+    const cached = expressionCache.get(key);
+    if (cached) return cached;
+    return lruSet(expressionCache, 64, key, compileNode(parseExpression(source), {
+        variables: { z: 'z', i: CONST_VECS.i },
+        sheet: Boolean(options?.sheet),
+        getFunctionId: name => getFunctionId(name, true)
+    }));
+}

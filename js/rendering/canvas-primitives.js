@@ -12,10 +12,9 @@ export function withSavedContext(ctx, draw) {
     try { return draw(); } finally { ctx.restore(); }
 }
 
-export function drawCircleMarker(ctx, point, radius, fillStyle, strokeStyle = null, lineWidth = 1) {
-    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+export function drawCircleMarker(ctx, x, y, radius, fillStyle, strokeStyle = null, lineWidth = 1) {
     ctx.beginPath();
-    ctx.arc(point.x, point.y, radius, 0, TWO_PI);
+    ctx.arc(x, y, radius, 0, TWO_PI);
     if (fillStyle) { ctx.fillStyle = fillStyle; ctx.fill(); }
     if (strokeStyle) { ctx.strokeStyle = strokeStyle; ctx.lineWidth = lineWidth; ctx.stroke(); }
 }
@@ -28,7 +27,7 @@ export function drawZerosAndPolesMarkers(ctx, planeParams) {
     }
     for (const zero of state.zeros) {
         const pt = mapToCanvasCoords(zero.re, zero.im, planeParams);
-        drawCircleMarker(ctx, pt, 5, COLOR_ZERO_MARKER, 'rgba(150, 0, 0, 0.8)', LINE_WIDTH_THIN);
+        drawCircleMarker(ctx, pt.x, pt.y, 5, COLOR_ZERO_MARKER, 'rgba(150, 0, 0, 0.8)', LINE_WIDTH_THIN);
     }
     for (const pole of state.poles) {
         const pt = mapToCanvasCoords(pole.re, pole.im, planeParams);
@@ -87,7 +86,7 @@ export function hslToRgb(h, s, l) {
     return rgb;
 }
 
-export function calculateGridStep(span, targetCount = 10) {
+function calculateGridStep(span, targetCount = 10) {
     span = requireFiniteNumber(span, 'Grid span');
     targetCount = requireFiniteNumber(targetCount, 'Grid target count');
     if (span <= 0 || targetCount <= 0) throw new Error('Grid span and target count must be positive.');
@@ -192,24 +191,11 @@ function normalizeAxesOptions(labelOrOptions, maybeYLabel) {
     };
 }
 
-function formatCompactExp(val, sigDigits) {
-    const [mantissa, expPart] = val.toExponential(sigDigits).split('e');
-    const cleanMantissa = mantissa.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
-    const expNum = parseInt(expPart, 10);
-    return `${cleanMantissa}e${expNum >= 0 ? `+${expNum}` : expNum}`;
-}
-
-export function formatAxisTick(val, step) {
+function formatTick(val, step) {
     if (!Number.isFinite(val) || Math.abs(val) < 1e-3 * step) return '0';
-    const abs = Math.abs(val);
-    if (abs >= 1e4 || abs < 1e-3) {
-        const valExp = Math.floor(Math.log10(abs));
-        const stepExp = Number.isFinite(step) && step > 0 ? Math.floor(Math.log10(step)) : valExp;
-        const sigDigits = Math.max(0, Math.min(4, valExp - stepExp));
-        return formatCompactExp(val, sigDigits);
-    }
-    const prec = !Number.isFinite(step) || step <= 0 || step >= 1 ? 0 : Math.min(6, Math.max(0, Math.ceil(-Math.log10(step))));
-    const s = val.toFixed(prec).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+    const prec = !Number.isFinite(step) || step <= 0 || step >= 1 ? 0 : Math.min(100, Math.max(0, Math.ceil(-Math.log10(step))));
+    if (prec > 12) return val.toExponential(2);
+    const s = val.toFixed(prec);
     return parseFloat(s) === 0 ? '0' : s;
 }
 
@@ -240,7 +226,7 @@ export function drawAxes(ctx, params, labelOrOptions, maybeYLabel) {
     }
 
     if (opts.showAxisLabels) {
-        ctx.font = "11px 'IBM Plex Sans', sans-serif";
+        ctx.font = "11px 'SF Pro Text', sans-serif";
         ctx.textAlign = 'left'; ctx.textBaseline = 'top';
         ctx.fillText(opts.yLabel, origin.x + 5, 5);
         ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
@@ -248,31 +234,19 @@ export function drawAxes(ctx, params, labelOrOptions, maybeYLabel) {
     }
 
     if (opts.showTicks) {
-        ctx.font = "10px 'IBM Plex Mono', monospace";
+        ctx.font = "10px 'SF Pro Text', sans-serif";
         const drawTicks = (range, isX) => {
             const step = calculateGridStep(range[1] - range[0], 10);
             const { start, maxIdx } = axisStepRange(range, step, 128);
             ctx.textAlign = isX ? 'center' : 'right';
             ctx.textBaseline = isX ? 'top' : 'middle';
-            let lastXRight = -Infinity;
-            let lastY = Infinity;
             for (let i = 0; i <= maxIdx; i++) {
                 const v = start + i * step;
                 const pt = isX ? mapToCanvasCoords(v, 0, params) : mapToCanvasCoords(0, v, params);
-                let label = formatAxisTick(v, step);
-                if (!isX && label === '0' && origin.x > 10 && origin.x < params.width - 10) label = '';
+                let label = formatTick(v, step);
+                if (!isX && Math.abs(v) < 1e-3 && Math.abs(origin.x - pt.x) < params.width - 10 && label !== '0') label = '';
                 if (opts.showTickLabels && label !== '') {
-                    if (isX) {
-                        const halfW = ctx.measureText(label).width * 0.5;
-                        const left = pt.x - halfW;
-                        if (left >= lastXRight + 8) {
-                            ctx.fillText(label, pt.x, pt.y + 5);
-                            lastXRight = pt.x + halfW;
-                        }
-                    } else if (Math.abs(lastY - pt.y) >= 14) {
-                        ctx.fillText(label, pt.x - 5, pt.y);
-                        lastY = pt.y;
-                    }
+                    ctx.fillText(label, isX ? pt.x : pt.x - 5, isX ? pt.y + 5 : pt.y);
                 }
                 ctx.beginPath();
                 if (isX) { ctx.moveTo(pt.x, pt.y - 3); ctx.lineTo(pt.x, pt.y + 3); }

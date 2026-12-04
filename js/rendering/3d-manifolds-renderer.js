@@ -4,10 +4,8 @@ import { requestUiRedraw } from './redraw-scheduler.js';
 import { clearThreeGroup, createMediaTexture, createThreeSceneHost } from './three-utils.js';
 import { requireFiniteComplex, requireFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { getManifold, DEFAULT_MANIFOLD_ID } from './manifold-registry.js';
-import { nativeMapOptions } from '../native/complex-engine.js';
-import { queryComputeChannel } from '../native/compute-scheduler.js';
+import { buildNativeFoldPreimageMarkers } from '../native/complex-engine.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
 import { getMediaDisplayDimensions } from '../utils/raster-media.js';
 
 const CANONICAL_SURFACE_RES = 48;
@@ -114,6 +112,7 @@ export class ThreeManifoldsRenderer {
             return group;
         };
         this.linesGroup = addGroup(5, true);
+        this.dynamicOverlayGroup = addGroup(20, true);
         this.rasterSurfaceGroup = addGroup(0, false);
         this.rasterManifoldGroup = addGroup(0, true);
         this.gridFoldSurfaceGroup = addGroup(0, false);
@@ -197,7 +196,7 @@ export class ThreeManifoldsRenderer {
 
         if (this.planeType === 'z') {
             const pickDragPlane = (e, start) => {
-                if (state.chainingEnabled || !state.probeActive || (!start && !this.isDragging)) return;
+                if (!state.probeActive || (!start && !this.isDragging)) return;
                 raycastFromEvent(e);
                 const hit = this.raycaster.intersectObject(this.dragPlane)[0];
                 if (!hit) return;
@@ -259,6 +258,7 @@ export class ThreeManifoldsRenderer {
         this.rasterManifoldGroup.visible = !isFold;
         this.staticGrid.visible = true;
         this.linesGroup.visible = !isFold;
+        this.dynamicOverlayGroup.visible = !isFold;
         if (this.dragPlane) this.dragPlane.visible = !isFold;
         if (isFold) {
             this.clearManifoldGeometry();
@@ -338,19 +338,16 @@ export class ThreeManifoldsRenderer {
         const heightScale = this.foldSurfaceMode === 'raster' ? this.rasterSurfaceHeightScale : this.gridFoldHeightScale;
         let nextKey = '';
         if (state.preimageExplorerEnabled) {
-            if (!mapping || !Number.isFinite(mapping.scale) || mapping.scale <= 0 || !map?.signature || !isFiniteComplex(target) || !Array.isArray(roots)) {
-                this.foldPreimageKey = '';
-                clearThreeGroup(this.foldPreimageGroup);
-                this.foldPreimageGroup.visible = false;
-                this.renderDirty = true;
-                return;
-            }
-            const validRoots = roots.filter(isFiniteComplex);
-            if (validRoots.length) {
+            if (!mapping || !Number.isFinite(mapping.scale) || mapping.scale <= 0) throw new Error('Preimage markers require a valid fold mapping.');
+            if (!map?.signature) throw new Error('Preimage markers require an active native map.');
+            requireFiniteComplex(target, 'Preimage target');
+            if (!Array.isArray(roots)) throw new Error('Preimage roots must be an array.');
+            roots.forEach((r, i) => requireFiniteComplex(r, `Preimage root ${i}`));
+            if (roots.length) {
                 nextKey = [
                     this.foldSurfaceMode, heightScale, mapping.mappedCenterX, mapping.mappedCenterY,
                     mapping.sourceCenter, mapping.scale, target.re, target.im,
-                    map.signature, ...validRoots.flatMap(r => [r.re, r.im])
+                    map.signature, ...roots.flatMap(r => [r.re, r.im])
                 ].join('|');
             }
         }
@@ -362,20 +359,7 @@ export class ThreeManifoldsRenderer {
             this.renderDirty = true;
             return;
         }
-        const res = queryComputeChannel('fold-preimage-markers', nextKey, 'buildNativeFoldPreimageMarkers', [
-            { mapOptions: nativeOptionsForActiveMap(map), mapping, heightScale }, roots
-        ], {
-            onReady: positions => {
-                if (this.foldPreimageKey !== nextKey) return;
-                clearThreeGroup(this.foldPreimageGroup);
-                this.foldPreimageGroup.visible = positions.length > 0;
-                if (positions.length) this.foldPreimageGroup.add(makePoints(positions, { color: 0xfacc15, size: 0.2, depthTest: false }));
-                this.renderDirty = true;
-                this.render();
-            }
-        });
-        if (!res.ready || !res.value) return;
-        const positions = res.value;
+        const positions = buildNativeFoldPreimageMarkers({ mapOptions: nativeOptionsForActiveMap(map), mapping, heightScale }, roots);
         this.foldPreimageGroup.visible = positions.length > 0;
         if (positions.length) {
             this.foldPreimageGroup.add(makePoints(positions, { color: 0xfacc15, size: 0.2, depthTest: false }));
@@ -437,37 +421,24 @@ export class ThreeManifoldsRenderer {
 
     buildRasterManifold(source, progressOverride = undefined) {
         if (!source) throw new Error('Raster manifold rendering requires a media source.');
+        const progress = this.#prepareManifoldBuild(progressOverride, 'Raster manifold progress');
+
         const { width, height } = getMediaDisplayDimensions();
         const w = Math.max(0.1, width), h = Math.max(0.1, height);
         const a0 = Number.isFinite(state.a0) ? state.a0 : 0, b0 = Number.isFinite(state.b0) ? state.b0 : 0;
         const xMin = a0 - w / 2, xMax = a0 + w / 2, yMin = b0 - h / 2, yMax = b0 + h / 2;
-        const res = 64, stride = res + 1, numVerts = stride * stride, segs = 40;
-        const mapW = this.planeType === 'w' && Boolean(this.activeMap);
-
-        let mappedData = null;
-        if (mapW) {
-            const key = `${this.activeMap.signature}|${this.currentManifoldId}|${xMin}|${yMin}|${w}|${h}`;
-            this._pendingRasterKey = key;
-            const r = queryComputeChannel('manifolds-3d-raster-w', key, 'buildRasterManifoldTask', [{
-                mapOptions: nativeOptionsForActiveMap(this.activeMap), xMin, yMin, width: w, height: h, res, edgeSegs: segs
-            }], {
-                onReady: () => { if (this._pendingRasterKey === key) this.buildRasterManifold(source, progressOverride); }
-            });
-            if (!r.ready || !r.value) return;
-            mappedData = r.value;
-        }
-
-        const progress = this.#prepareManifoldBuild(progressOverride, 'Raster manifold progress');
+        const res = 64, stride = res + 1, numVerts = stride * stride;
         const positions = new Float32Array(numVerts * 3), uvs = new Float32Array(numVerts * 2), gridData = new Array(numVerts);
+        const mapW = this.planeType === 'w' && typeof this.activeMap?.evaluate === 'function';
 
         for (let j = 0; j <= res; j++) {
             const vTex = j / res, y = yMin + vTex * h;
             for (let i = 0; i <= res; i++) {
                 const uTex = i / res, x = xMin + uTex * w, idx = j * stride + i;
                 let u = x, v = y, valid = true;
-                if (mappedData) {
-                    const m = mappedData.gridValues[idx];
-                    if (mappedData.gridValid[idx] && isFiniteComplex(m)) { u = m.re; v = m.im; }
+                if (mapW) {
+                    const mapped = this.activeMap.evaluate(x, y);
+                    if (isFiniteComplex(mapped)) { u = mapped.re; v = mapped.im; }
                     else valid = false;
                 }
                 gridData[idx] = { u, v, x, y, uTex, vTex, valid };
@@ -476,24 +447,6 @@ export class ThreeManifoldsRenderer {
             }
         }
 
-        const dSq = (a, b) => (a.u - b.u) ** 2 + (a.v - b.v) ** 2;
-        let maxEdgeSq = Infinity;
-        if (this.planeType === 'w') {
-            const edgeSamples = [];
-            for (let j = 0; j < res; j++) {
-                for (let i = 0; i < res; i++) {
-                    const i0 = j * stride + i, i1 = i0 + 1, i2 = i0 + stride, i3 = i2 + 1;
-                    const g0 = gridData[i0], g1 = gridData[i1], g2 = gridData[i2], g3 = gridData[i3];
-                    if (!g0.valid || !g1.valid || !g2.valid || !g3.valid) continue;
-                    edgeSamples.push(Math.max(dSq(g0, g1), dSq(g0, g2), dSq(g1, g3), dSq(g2, g3)));
-                }
-            }
-            if (edgeSamples.length > 0) {
-                edgeSamples.sort((a, b) => a - b);
-                const medianSq = edgeSamples[Math.floor(edgeSamples.length * 0.5)];
-                maxEdgeSq = Math.max(400, medianSq * 256);
-            }
-        }
         const indices = [];
         for (let j = 0; j < res; j++) {
             for (let i = 0; i < res; i++) {
@@ -501,7 +454,8 @@ export class ThreeManifoldsRenderer {
                 const g0 = gridData[i0], g1 = gridData[i1], g2 = gridData[i2], g3 = gridData[i3];
                 if (!g0.valid || !g1.valid || !g2.valid || !g3.valid) continue;
                 if (this.planeType === 'w') {
-                    if (dSq(g0, g1) > maxEdgeSq || dSq(g0, g2) > maxEdgeSq || dSq(g1, g3) > maxEdgeSq || dSq(g2, g3) > maxEdgeSq) continue;
+                    const d = (a, b) => (a.u - b.u) ** 2 + (a.v - b.v) ** 2;
+                    if (d(g0, g1) > 40 || d(g0, g2) > 40 || d(g1, g3) > 40 || d(g2, g3) > 40) continue;
                 }
                 indices.push(i0, i1, i2, i1, i3, i2);
             }
@@ -522,20 +476,16 @@ export class ThreeManifoldsRenderer {
         this.rasterManifoldGroup.add(this.rasterManifoldMesh);
         this.rasterManifoldSource = source;
 
-        const rawEdges = [
+        const segs = 40;
+        [
             Array.from({ length: segs + 1 }, (_, k) => ({ re: xMin + (k / segs) * w, im: yMin })),
             Array.from({ length: segs + 1 }, (_, k) => ({ re: xMax, im: yMin + (k / segs) * h })),
             Array.from({ length: segs + 1 }, (_, k) => ({ re: xMax - (k / segs) * w, im: yMax })),
             Array.from({ length: segs + 1 }, (_, k) => ({ re: xMin, im: yMax - (k / segs) * h }))
-        ];
-        rawEdges.forEach((edgePoints, edgeIdx) => {
+        ].forEach(edgePoints => {
             const edgePositions = new Float32Array(edgePoints.length * 3);
             const pointsData = edgePoints.map((pt, k) => {
-                let uv = { u: pt.re, v: pt.im };
-                if (mappedData) {
-                    const m = mappedData.edgeValues[edgeIdx][k];
-                    if (mappedData.edgeValid[edgeIdx][k] && isFiniteComplex(m)) uv = { u: m.re, v: m.im };
-                }
+                const uv = this.mapInputPoint(pt.re, pt.im);
                 writePoint3(edgePositions, k, this.manifold.morph(uv.u, uv.v, progress));
                 return uv;
             });
@@ -547,97 +497,61 @@ export class ThreeManifoldsRenderer {
 
     buildGridFromPointSets(pointSets, progressOverride = undefined) {
         if (!Array.isArray(pointSets)) throw new Error('Manifold point sets must be an array.');
-        const mapOpts = this.planeType === 'w' && this.activeMap
-            ? nativeOptionsForActiveMap(this.activeMap)
-            : nativeMapOptions(state, { functionKey: 'identity', chainingEnabled: false, chainCount: 1 });
-        const dotSets = [];
-        const curveSets = [];
-        for (const ps of pointSets) {
-            if (!Array.isArray(ps?.points) || !ps.points.length) continue;
-            if (ps.role === 'grid-dots') dotSets.push(ps);
-            else if (ps.points.length >= 2) curveSets.push(ps);
-        }
-
-        const isSphere = this.currentManifoldId === 'sphere';
-        const curveOptions = {
-            map: mapOpts,
-            curves: curveSets.map(ps => ps.points),
-            boundLimit: isSphere ? 1e6 : 24,
-            toleranceSq: isSphere ? 1.6e-5 : 4e-4,
-            maxSegmentSq: isSphere ? 0.01 : 0.25,
-            jumpThresholdSq: isSphere ? 0.64 : 16.0,
-            maxDepth: 12,
-            stereographic: isSphere,
-            hasBranchCuts: this.planeType === 'w' && (baseExpressionHasBranches(state) || state.currentFunction === 'power'),
-            branchCutAngle: state.branchCutAngle
-        };
-        const firstCurve = curveSets[0]?.points?.[0];
-        const lastCurve = curveSets[curveSets.length - 1]?.points?.at(-1);
-        const key = [
-            this.planeType, this.currentManifoldId, this.activeMap?.signature || 'id',
-            curveSets.length, dotSets.length, firstCurve?.re, firstCurve?.im, lastCurve?.re, lastCurve?.im,
-            state.branchCutAngle
-        ].join('|');
-        this._pendingGridKey = key;
-        const res = queryComputeChannel(`manifolds-3d-${this.planeType}`, key, 'buildManifoldFrame', [{
-            curves: curveSets.length ? curveOptions.curves : null,
-            curveOptions,
-            dotSets: dotSets.map(ps => ps.points),
-            mapPoints: Boolean(this.planeType === 'w' && this.activeMap),
-            mapOptions: mapOpts
-        }], {
-            onReady: () => { if (this._pendingGridKey === key) this.buildGridFromPointSets(pointSets, progressOverride); }
-        });
-        if (!res.ready || !res.value) return;
-
         const progress = this.#prepareManifoldBuild(progressOverride, 'Manifold morph progress');
-        const refinedCurves = res.value.curves || [];
-        refinedCurves.forEach((pairs, idx) => {
-            const ps = curveSets[idx];
-            const color = new THREE.Color(ps.color || 0x818cf8);
-            const shared = { color, transparent: true, opacity: 0.95, depthWrite: false, depthTest: true };
-            let segStart = 0;
-            const flushSegment = segEnd => {
-                const count = (segEnd - segStart) / 2;
-                if (count < 2) return;
-                const positions = new Float32Array(count * 3);
-                const pointsData = new Array(count);
-                for (let k = 0; k < count; k++) {
-                    const u = pairs[segStart + k * 2];
-                    const v = pairs[segStart + k * 2 + 1];
-                    pointsData[k] = { u, v };
-                    writePoint3(positions, k, this.manifold.morph(u, v, progress));
-                }
-                this.linesGroup.add(makeLine(positions, shared, { pointsData }));
-            };
-            for (let i = 0; i < pairs.length; i += 2) {
-                if (!Number.isFinite(pairs[i]) || !Number.isFinite(pairs[i + 1])) {
-                    flushSegment(i);
-                    segStart = i + 2;
-                }
-            }
-            flushSegment(pairs.length);
-        });
-
-        const mappedDots = res.value.dots || [];
-        dotSets.forEach((ps, idx) => {
-            const color = new THREE.Color(ps.color || 0x818cf8);
-            const shared = { color, transparent: true, opacity: 0.95, depthWrite: false, depthTest: true };
-            const validPts = (mappedDots[idx] || []).filter(isFiniteComplex);
-            if (!validPts.length) return;
-            const positions = new Float32Array(validPts.length * 3);
-            const pointsData = validPts.map((pt, k) => {
-                writePoint3(positions, k, this.manifold.morph(pt.re, pt.im, progress));
-                return { u: pt.re, v: pt.im };
+        pointSets
+            .filter(ps => Array.isArray(ps?.points) && ps.points.length >= (ps.role === 'grid-dots' ? 1 : 2))
+            .forEach(ps => {
+                const color = new THREE.Color(ps.color || 0x818cf8);
+                const positions = new Float32Array(ps.points.length * 3);
+                const pointsData = ps.points.map((pt, k) => {
+                    const uv = this.mapInputPoint(Number.isFinite(pt?.re) ? pt.re : 0, Number.isFinite(pt?.im) ? pt.im : 0);
+                    writePoint3(positions, k, this.manifold.morph(uv.u, uv.v, progress));
+                    return uv;
+                });
+                const shared = { color, transparent: true, opacity: 0.95, depthWrite: false, depthTest: true };
+                this.linesGroup.add(ps.role === 'grid-dots'
+                    ? makePoints(positions, { ...shared, size: 0.12 }, { pointsData })
+                    : makeLine(positions, shared, { pointsData }));
             });
-            this.linesGroup.add(makePoints(positions, { ...shared, size: 0.12 }, { pointsData }));
-        });
 
         this.#finishManifoldBuild(progress);
     }
 
+    mapInputPoint(x, y) {
+        if (this.planeType !== 'w' || typeof this.activeMap?.evaluate !== 'function') return { u: x, v: y };
+        const mapped = this.activeMap.evaluate(x, y);
+        return isFiniteComplex(mapped) ? { u: mapped.re, v: mapped.im } : { u: x, v: y };
+    }
+
+    clearDynamicOverlay() { clearThreeGroup(this.dynamicOverlayGroup); }
+
+    setDynamicOverlay(data, cacheKey = null) {
+        if (cacheKey !== null && this.dynamicOverlayCacheKey === cacheKey) return false;
+        this.clearDynamicOverlay();
+        this.dynamicOverlayCacheKey = cacheKey;
+        if (!data) { this.renderDirty = true; return true; }
+        if (!Array.isArray(data.points) || !Array.isArray(data.path)) {
+            throw new Error('Dynamic overlays require point and path arrays.');
+        }
+
+        const projectValues = values => {
+            const out = new Float32Array(values.length * 3);
+            values.forEach((pt, i) => writePoint3(out, i, this.manifold.project(pt.re, pt.im)));
+            return out;
+        };
+        const ptPos = projectValues(data.points);
+        if (ptPos.length) this.dynamicOverlayGroup.add(makePoints(ptPos, { color: 0xd8dee9, size: 0.18, transparent: true, opacity: 0.86, depthWrite: false }));
+        const pathPos = projectValues(data.path);
+        if (pathPos.length >= 6) this.dynamicOverlayGroup.add(makeLine(pathPos, { color: 0xa78bfa, transparent: true, opacity: 0.6, depthWrite: false }));
+        if (data.finalPoint !== null && isFiniteComplex(data.finalPoint)) {
+            this.dynamicOverlayGroup.add(makePoints(projectValues([data.finalPoint]), { color: 0x5fc7a0, size: 0.35, transparent: true, opacity: 0.96, depthWrite: false }));
+        }
+        this.renderDirty = true;
+        return true;
+    }
+
     updateProbe(probePoint) {
-        if (state.chainingEnabled || !isFiniteComplex(probePoint)) {
+        if (!isFiniteComplex(probePoint)) {
             const changed = this.markersGroup.visible || this.probePoint !== null;
             this.markersGroup.visible = false;
             this.probePoint = null;
@@ -655,16 +569,7 @@ export class ThreeManifoldsRenderer {
     updateProbeGeometry() {
         if (!this.probePoint || !this.manifold) return;
         const progress = this.planeType === 'z' ? state.manifoldTransformationProgressZ : state.manifoldTransformationProgressW;
-        let uv = { u: this.probePoint.re, v: this.probePoint.im };
-        if (this.planeType === 'w' && this.activeMap) {
-            const pKey = `${this.activeMap.signature}|${this.probePoint.re}|${this.probePoint.im}`;
-            const res = queryComputeChannel('manifold-probe-w', pKey, 'evaluateNativePoints', [
-                nativeOptionsForActiveMap(this.activeMap), [this.probePoint]
-            ], { onReady: () => { this.updateProbeGeometry(); this.renderDirty = true; this.render(); } });
-            if (!res.ready || !res.value?.valid?.[0] || !isFiniteComplex(res.value.values?.[0])) return;
-            uv = { u: res.value.values[0].re, v: res.value.values[0].im };
-        }
-        const { u, v } = uv;
+        const { u, v } = this.mapInputPoint(this.probePoint.re, this.probePoint.im);
         const activePos = this.manifold.morph(u, v, progress);
         const finalPos = this.manifold.project(u, v);
         this.activeMarker.position.set(activePos.X, activePos.Y, activePos.Z);

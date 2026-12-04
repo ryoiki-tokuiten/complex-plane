@@ -1,4 +1,4 @@
-import { state, getEffectiveChainCount } from '../store/state.js';
+import { state } from '../store/state.js';
 import { evaluateNativePoints } from '../native/complex-engine.js';
 import {
     buildMappedTransformProfileKey,
@@ -21,7 +21,7 @@ function sourceSignature() {
     return JSON.stringify({
         mappedProfile: buildMappedTransformProfileKey(state.currentFunction),
         chaining: state.chainingEnabled,
-        chainCount: getEffectiveChainCount(state),
+        chainCount: state.chainCount,
         chainMode: state.chainingMode,
         chainSeed: state.chainSeed,
         taylor: [state.taylorSeriesEnabled, state.taylorSeriesCenter, state.taylorSeriesOrder,
@@ -35,7 +35,7 @@ function getFinalMapStageIndex(runtimeState = state) {
         throw new Error('Native map state requires an explicit chainingEnabled flag.');
     }
     if (!runtimeState.chainingEnabled) return 0;
-    return normalizeStageIndex(getEffectiveChainCount(runtimeState) - 1);
+    return normalizeStageIndex(runtimeState.chainCount - 1);
 }
 
 function createNativeEvaluator(stage, derivativeOrder) {

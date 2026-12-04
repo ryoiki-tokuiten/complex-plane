@@ -1,5 +1,5 @@
 import { h } from 'preact';
-import { state, sliderParamKeys, zPlaneParams, wPlaneParams, wPlaneInitialRanges, getEffectiveChainCount } from '../store/state.js';
+import { state, sliderParamKeys, zPlaneParams, wPlaneParams, wPlaneInitialRanges } from '../store/state.js';
 import { runtime } from '../store/runtime.js';
 import { resolveActiveMap } from '../math/active-map.js';
 import { DEFAULT_TAYLOR_SERIES_CENTER, CRITICAL_POINT_EPSILON, MIN_STATE_ZOOM_LEVEL, MAX_STATE_ZOOM_LEVEL } from '../constants/numerical.js';
@@ -8,14 +8,13 @@ import { findTaylorCenterPreset, formatTaylorNumericValue } from '../utils/dom-u
 import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
 import { domainPalettes } from '../constants/domain-palettes.js';
 import { getDynamicFunctionFormulaHtml } from '../analysis/dynamic-plotting.js';
-import { collectExpressionDependencies, parseExpression, validateExpression, createExpressionMathML } from '../math/expression/index.js';
+import { validateExpression, createExpressionMathML } from '../math/expression/index.js';
 import { isFoldableInputShape } from '../rendering/shape-generators.js';
 import { CUSTOM_GRID_INPUT_SHAPE_SET } from '../constants/grid-shapes.js';
 import { getManifold } from '../rendering/manifold-registry.js';
 import { requireFiniteComplex, requireFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { generateTissotIndicatrices, selectStableTissotIndicatrices, getTissotViewportBounds } from '../analysis/tissot.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { queryComputeChannel } from '../native/compute-scheduler.js';
 import { setPlaneViewport } from '../utils/canvas-utils.js';
 import { controlKeyFromId } from './ui-state.js';
 import { animations } from './animation-controller.js';
@@ -58,12 +57,12 @@ const CENTER_LABELS = {
 };
 
 const INPUT_SHAPE_TITLES = {
-    line: 'Lines', circle: 'Circle', grid_cartesian: 'Cartesian grid', grid_polar: 'Polar grid',
-    grid_logpolar: 'Log-polar grid', grid_logcartesian: 'Log-Cartesian grid', grid_dots: 'Dots',
-    grid_rectilinear: 'Rectilinear grid', grid_nonorthogonal: 'Non-orthogonal grid',
-    grid_triangular: 'Triangular grid', grid_curvilinear: 'Curvilinear grid', grid_spiral: 'Spiral grid',
-    grid_irregular: 'Irregular grid', arbitrary: 'Arbitrary curve', media: 'Media',
-    navigate: 'Navigation', empty_grid: 'Empty'
+    line: ': Lines', circle: ': Circle', grid_cartesian: ': Cartesian Grid', grid_polar: ': Polar Grid',
+    grid_logpolar: ': Log-Polar Grid', grid_logcartesian: ': Log-Cartesian Grid', grid_dots: ': Dots',
+    grid_rectilinear: ': Rectilinear Grid', grid_nonorthogonal: ': Non-orthogonal Grid',
+    grid_triangular: ': Triangular Grid', grid_curvilinear: ': Curvilinear Grid', grid_spiral: ': Spiral Grid',
+    grid_irregular: ': Irregular-spaced Grid', arbitrary: ': Arbitrary Shape', media: ': Media',
+    navigate: ': Navigation', empty_grid: ': Empty'
 };
 
 // [baseLabel, argHtml(z), formulaHtml, compositionTemplate]
@@ -192,14 +191,6 @@ function collectActiveFunctionKeys() {
                 if (f?.chainedFunc) keys.add(f.chainedFunc);
             }
         }
-        const zExpr = String(state.algebraicChainingZExpr || '').trim();
-        if (zExpr && zExpr !== 'z') {
-            try {
-                for (const fn of collectExpressionDependencies(parseExpression(zExpr)).functions) {
-                    keys.add(fn === 'log' ? 'ln' : fn);
-                }
-            } catch { /* ignore transient invalid expressions */ }
-        }
     }
     return keys;
 }
@@ -236,7 +227,7 @@ function syncComplexParameterControls() {
     setHidden('chainingControlsContainer', !state.chainingEnabled);
     setChecked('enableChainingCb', state.chainingEnabled);
     setChecked('enableAlgebraicChainingCb', state.algebraicChainingEnabled);
-    setHidden('algebraicChainingControlsContainer', false);
+    setHidden('algebraicChainingControlsContainer', !state.algebraicChainingEnabled);
     setHidden('chainSeedControl', !state.chainingEnabled || state.chainingMode !== 'zero_seed');
 
     const shape = state.currentInputShape;
@@ -288,7 +279,7 @@ function syncComplexParameterControls() {
     setHidden('wPlaneFoldsOverlay', !foldActive);
     setHidden('wPlaneThreeContainer', !foldActive);
     setValue('algebraicChainingZInput', state.algebraicChainingZExpr);
-    setFormulaPreview('algebraicChainingZMath', state.algebraicChainingZExpr, { allowedVariables: ['z', 'c'] });
+    setFormulaPreview('algebraicChainingZMath', state.algebraicChainingZExpr, { allowedVariables: ['z'] });
 
     if (showCommon || isMedia) {
         const [a0Label, b0Label] = CENTER_LABELS[shape] ?? CENTER_LABELS.default;
@@ -335,7 +326,7 @@ function syncRiemannAndTransformDisplays() {
         ['coreApplicationControls', state.laplaceModeEnabled || state.realPlotsEnabled],
         ['laplaceSpecificControls', !transformHub],
         ['realPlotsControlsContainer', !state.realPlotsEnabled],
-        ['algebraicChainingParams', state.laplaceModeEnabled],
+        ['algebraicChainingParams', state.laplaceModeEnabled || !(state.realPlotsEnabled || state.algebraicChainingEnabled)],
         ['laplace3DControlsSection', graphSource || state.laplaceHide3DSurface],
         ['laplaceAnimationSection', graphSource],
         ['laplace3DColumn', !state.laplaceModeEnabled || state.laplaceHide3DSurface],
@@ -350,9 +341,9 @@ function syncRiemannAndTransformDisplays() {
         value: graphSource ? 'current_graph' : state.laplaceFunction,
         'data-tooltip': graphSource ? 'The current graph supplies the signal for the σ = 0 Laplace slice' : 'Select the time-domain signal type'
     });
-    setText('laplaceSignalSectionTitle', graphSource ? 'Graph signal' : 'Signal');
-    setText('laplaceFunctionLabel', graphSource ? 'Source' : 'Waveform');
-    setText('laplaceFrequencyLabel', 'Frequency');
+    setText('laplaceSignalSectionTitle', graphSource ? 'Graph Signal' : 'Signal Configuration');
+    setText('laplaceFunctionLabel', graphSource ? 'Source' : 'Waveform Type');
+    setText('laplaceFrequencyLabel', 'Frequency:');
     [
         ['laplaceHideIntegralEvaluationCb', 'laplaceHideIntegralEvaluation'], ['laplaceHide3DSurfaceCb', 'laplaceHide3DSurface'],
         ['laplaceShowSpectrumCb', 'laplaceShowSpectrum'], ['laplaceShowComCb', 'laplaceShowComGraph'],
@@ -378,7 +369,6 @@ const formatProbeComplex = (re, im) => `${formatProbeNumber(re)} ${im >= 0 ? '+'
 
 function updateProbeInfo() {
     const canRender = state.probeActive
-        && !state.chainingEnabled
         && !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled)
         && !state.navigationModeEnabled && !state.laplaceModeEnabled
         && !runtime.interaction.panZ?.isPanning && !runtime.interaction.panW?.isPanning
@@ -389,20 +379,7 @@ function updateProbeInfo() {
         return;
     }
     const activeMap = resolveActiveMap();
-    const mapOptions = nativeOptionsForActiveMap(activeMap);
-    const derivOptions = { ...mapOptions, derivativeOrder: (mapOptions.derivativeOrder || 0) + 1 };
-    const probeKey = `${activeMap.signature}|${state.probeZ.re}|${state.probeZ.im}`;
-    const res = queryComputeChannel('probe-info', probeKey, 'evaluateProbeInfoTask', [{
-        mapOptions, derivOptions, point: state.probeZ
-    }]);
-    setHtml('zPlaneProbeInfo', `z = ${formatProbeComplex(state.probeZ.re, state.probeZ.im)}`);
-    setHidden('zPlaneProbeInfo', false);
-    if (!res.ready || !res.value) {
-        setHtml('wPlaneProbeInfo', 'Computing…');
-        setHidden('wPlaneProbeInfo', false);
-        return;
-    }
-    const { value: pW, derivative: deriv } = res.value;
+    const pW = typeof activeMap.evaluate === 'function' ? activeMap.evaluate(state.probeZ.re, state.probeZ.im) : null;
     let wHtml;
     if (!isFiniteComplex(pW)) {
         wHtml = [
@@ -413,6 +390,7 @@ function updateProbeInfo() {
         ].join('<br>');
     } else {
         const dLabel = activeMap.presentation === 'derivative' ? "f''(z)" : "f'(z)";
+        const deriv = activeMap.derivative(state.probeZ.re, state.probeZ.im);
         let dHtml;
         if (!isFiniteComplex(deriv)) {
             dHtml = `${dLabel} calculation failed.<br>Conformality: Unknown<br>`;
@@ -429,6 +407,8 @@ function updateProbeInfo() {
         }
         wHtml = `w = ${formatProbeComplex(pW.re, pW.im)}<br>${dHtml}`;
     }
+    setHtml('zPlaneProbeInfo', `z = ${formatProbeComplex(state.probeZ.re, state.probeZ.im)}`);
+    setHidden('zPlaneProbeInfo', false);
     setHtml('wPlaneProbeInfo', wHtml);
     setHidden('wPlaneProbeInfo', false);
 }
@@ -454,18 +434,14 @@ function formatFuncForFormula(funcKey, factor = null) {
     const zExpr = state.algebraicChainingZExpr && state.algebraicChainingZExpr !== 'z'
         ? escapeHtml(state.algebraicChainingZExpr) : 'z';
     const argHtml = key => key === 'c' ? 'c'
-        : key === 'identity' ? zExpr
         : key === 'power' ? `(${zExpr})<sup>${powerExponent()}</sup>`
         : FUNCTION_LABELS[key]?.[1]?.replaceAll('z', zExpr) || `${key}(${zExpr})`;
     const base = funcKey === 'c' ? 'c'
-        : funcKey === 'identity' ? zExpr
         : funcKey === 'power' ? `(·)<sup>${powerExponent()}</sup>`
         : funcKey === 'polynomial' ? `P (deg ${state.polynomialN})`
         : FUNCTION_LABELS[funcKey]?.[0] || funcKey;
     const inner = factor?.chainedFunc && factor.chainedFunc !== 'none' ? argHtml(factor.chainedFunc) : zExpr;
-    let out = funcKey === 'c' ? 'c'
-        : funcKey === 'identity' ? inner
-        : funcKey === 'power' ? base.replace('(·)', inner) : `${base}(${inner})`;
+    let out = funcKey === 'c' ? 'c' : funcKey === 'power' ? base.replace('(·)', inner) : `${base}(${inner})`;
     if (!factor) return out;
     if (typeof factor.power === 'number' && factor.power !== 1) out = `(${out})<sup>${fmtNum(factor.power)}</sup>`;
     if (factor.reciprocal) out = `1/(${out})`;
@@ -504,12 +480,9 @@ function currentFunctionFormulaHtml() {
 
 function outputFormulaModel() {
     let fND = currentFunctionFormulaHtml();
-    const totalCount = state.chainCount;
-    const effectiveCount = getEffectiveChainCount(state);
-    const hasChain = state.chainingEnabled && totalCount > 1;
-    const progressive = hasChain && state.progressiveIterationEnabled;
+    const hasChain = state.chainingEnabled && state.chainCount > 1;
     if (hasChain) {
-        const n = effectiveCount, depth = Math.min(n, 3);
+        const n = state.chainCount, depth = Math.min(n, 3);
         const wrap = inner => `${'f('.repeat(depth)}... f(${inner})${')'.repeat(depth)}`;
         if (state.chainingMode === 'zero_seed') {
             fND = `${wrap(formatSeed(state.chainSeed))} <span class="formula-note">[${n} times, where f(z, c) = ${fND}]</span>`;
@@ -522,29 +495,36 @@ function outputFormulaModel() {
             for (let i = 1; i < n; i++) fND = sym.includes('(·)') ? sym.replace('(·)', fND) : `${sym}(${fND})`;
         }
     }
-    const wOut = hasChain ? chainingTitleHtml(effectiveCount - 1, state.chainingMode) : `w = ${fND}`;
-    const dPref = state.mapPresentation === 'derivative' ? "f'(z) · " : '';
-    const nBadge = hasChain ? (progressive ? `n=${effectiveCount}/${totalCount} · ` : `n=${totalCount} · `) : '';
-    return { fND, hasChain, nBadge, wOut, dPref, wDesc: `${nBadge}${dPref}<code id="w-plane-title-func" class="plane-title-meta">${wOut}</code>` };
+    const wOut = hasChain ? chainingTitleHtml(state.chainCount - 1, state.chainingMode) : `w = ${fND}`;
+    const dPref = state.mapPresentation === 'derivative' ? 'Derivative of ' : '';
+    return { fND, hasChain, wOut, dPref, wDesc: `${hasChain ? `Iteration ${state.chainCount}` : 'Output'}: ${dPref}<code id="w-plane-title-func">${wOut}</code>` };
 }
 
-function defaultZPlaneTitle(model) {
-    const fND = model.fND;
-    const nBadge = model.nBadge || '';
-    const dPref = state.mapPresentation === 'derivative' ? "f'(z) · " : '';
-    if (state.domainColoringEnabled) return `z-plane <span class="plane-title-meta">Domain · ${nBadge}${dPref}<code id="z-plane-title-func">w = ${fND}</code></span>`;
+function defaultZPlaneTitle(fND) {
+    const dPref = state.mapPresentation === 'derivative' ? 'Derivative of ' : '';
+    if (state.domainColoringEnabled) return `z-plane (Output: Domain Coloring of ${dPref}<code id="z-plane-title-func">w = ${fND}</code>)`;
     if (state.vectorFieldEnabled || state.streamlineFlowEnabled) {
-        return `z-plane <span class="plane-title-meta">${state.streamlineFlowEnabled ? 'Streamlines' : 'Vector field'} · ${nBadge}${dPref}<code id="z-plane-title-func">w = ${fND}</code></span>`;
+        return `z-plane (Output: ${state.streamlineFlowEnabled ? 'Streamlines' : 'Vector Field'} of ${dPref}<code id="z-plane-title-func">w = ${fND}</code>)`;
     }
-    if (state.radialDiscreteStepsEnabled) return `z-plane <span class="plane-title-meta">Radial steps · ${nBadge}${dPref}<code id="z-plane-title-func">w = ${fND}</code></span>`;
-    if (state.navigationModeEnabled) return 'z-plane <span class="plane-title-meta">Navigation</span>';
-    const shapeTitle = INPUT_SHAPE_TITLES[state.currentInputShape] ?? '';
-    return shapeTitle ? `z-plane <span class="plane-title-meta">${shapeTitle}</span>` : 'z-plane';
+    if (state.radialDiscreteStepsEnabled) return `z-plane (Output: Radial Discrete Steps of ${dPref}<code id="z-plane-title-func">w = ${fND}</code>)`;
+    if (state.navigationModeEnabled) return 'z-plane (Navigation)';
+    return `z-plane (Input${INPUT_SHAPE_TITLES[state.currentInputShape] ?? ''})`;
 }
 
 function syncPrimaryPlaneTitles() {
     const model = outputFormulaModel();
     if (state.realPlotsEnabled) {
+        for (const part of ['Input', 'Imag']) {
+            const p = `realPlots${part}`, val = state[`${p}Expr`], custom = state[`${p}IsCustom`];
+            setValue(`${p}Preset`, custom ? 'custom' : val);
+            setHidden(`realPlotsCustom${part}Container`, !custom);
+            if (custom) {
+                setValue(`realPlotsCustom${part}`, val);
+                const err = state[`${p}Error`];
+                if (err) { setText(`realPlotsCustom${part}Math`, err); patchClass(`realPlotsCustom${part}Math`, 'dynamic-math-error', true); }
+                else setFormulaPreview(`realPlotsCustom${part}Math`, val);
+            }
+        }
         setValue('realPlotsColorMode', state.realPlotsColorMode);
         setValue('realPlotsOutputComponent', state.realPlotsOutputComponent);
         for (const name of ['Brightness', 'Contrast', 'Saturation', 'HeightScale']) {
@@ -552,67 +532,66 @@ function syncPrimaryPlaneTitles() {
             setFixed(`realPlots${name}ValueDisplay`, state[`realPlots${name}`], 2);
         }
         syncContourControls('realPlots');
-        setText('enableChainingText', 'Output chaining (z)');
-        setText('enableAlgebraicChainingText', 'Algebraic chaining (z)');
+        setText('enableChainingText', 'Enable Output Chaining (z)');
+        setText('enableAlgebraicChainingText', 'Enable Algebraic Chaining (z)');
         const out = model.hasChain ? 'w' : 'f(z)', comp = state.realPlotsOutputComponent;
-        const display = comp === 'magnitude' ? `|${out}|` : `${comp === 'imag' ? 'Im' : 'Re'}(${out})`;
+        const display = comp === 'magnitude' ? `z = | ${out} |` : `z = ${comp === 'imag' ? 'Im' : 'Re'}( ${out} )`;
         const zin = state.realPlotsImagExpr === '0' ? state.realPlotsInputExpr : `${state.realPlotsInputExpr} + i·${state.realPlotsImagExpr}`;
-        setHtml('realPlotsTitleLabel', `Real 3D <span class="plane-title-meta">${display}, ${out} = ${model.fND}, z = ${zin}</span>`);
+        setHtml('realPlotsTitleLabel', `Real Plot (3D Surface): ${display}, where ${out} = ${model.fND}, z = ${zin}`);
         return;
     }
 
-    setText('enableChainingText', 'Output chaining (iteration)');
-    setText('enableAlgebraicChainingText', 'Algebraic chaining');
-    const zTitle = defaultZPlaneTitle(model);
+    setText('enableChainingText', 'Enable Output Chaining');
+    setText('enableAlgebraicChainingText', 'Enable Algebraic Chaining');
+    const zTitle = defaultZPlaneTitle(model.fND);
     if (state.riemannSurfaceEnabled) {
         setHtml('zPlaneTitle', zTitle);
-        setHtml('wPlaneTitle', `Riemann surface ${model.wDesc}`);
+        setHtml('wPlaneTitle', `Riemann surface (${model.wDesc})`);
         setHidden('cauchyIntegralResultsInfo', true);
         return;
     }
     if (state.manifold3dViewEnabled) {
         const manifold = getManifold(state.selectedManifold);
         if (state.manifoldTransformationEnabled) {
-            setHtml('zPlaneTitle', `z-manifold <span class="plane-title-meta">Morph to ${manifold.name}</span>`);
-            setHtml('wPlaneTitle', `w-manifold <span class="plane-title-meta">Morph to ${manifold.name}</span>`);
+            setHtml('zPlaneTitle', `z-manifold (Input: Transforming Flat Grid to ${manifold.name})`);
+            setHtml('wPlaneTitle', `w-manifold (Output: Transforming ${state.mapPresentation === 'derivative' ? 'Derivative Grid' : 'Mapped Grid'} to ${manifold.name})`);
         } else {
             setHtml('zPlaneTitle', zTitle);
-            setHtml('wPlaneTitle', `w-manifold <span class="plane-title-meta">${manifold.name}</span>`);
+            setHtml('wPlaneTitle', `w-manifold (Output: ${manifold.name})`);
         }
         setHidden('cauchyIntegralResultsInfo', true);
         return;
     }
     setHtml('zPlaneTitle', zTitle);
     setHtml('wPlaneTitle', state.navigationModeEnabled
-        ? `w-plane <span class="plane-title-meta">Navigation · ${model.dPref}<code id="w-plane-title-func">${model.wOut}</code></span>`
-        : `w-plane ${model.wDesc}`);
+        ? `w-plane (Mapped Navigation: ${model.dPref}<code id="w-plane-title-func">${model.wOut}</code>)`
+        : `w-plane (${model.wDesc})`);
 }
 
 function updateDomainColoringKey() {
     const palette = domainPalettes.find(p => p.id === (state.domainPalette || 'arctic-fox')) || domainPalettes[0];
     const orbit = normalizeOrbitColoringMode(state.orbitColoringMode);
-    const lines = [`<strong>Domain coloring key · ${palette.name}</strong>`];
+    const lines = [`<strong>Domain Coloring Key (${palette.name}):</strong>`];
     if (palette?.desc) lines.push(`<span class="domain-key-desc">${palette.desc}</span>`);
     if (palette?.key) {
-        lines.push('<span class="domain-key-line">Argument (phase angle)</span>');
+        lines.push('<span class="domain-key-line">- Color maps to Argument (Angle):</span>');
         for (const item of palette.key) {
-            lines.push(`<span class="domain-key-entry"><span class="domain-key-swatch" style="background:${item.color}"></span><strong style="color:${item.color}">${item.label}</strong>${item.hex ? ` <code>${item.hex}</code>` : ''} · ${item.angle}</span>`);
+            lines.push(`<span class="domain-key-entry"><span class="domain-key-swatch" style="background:${item.color}"></span><strong style="color:${item.color}">${item.label}</strong>${item.hex ? ` <code>${item.hex}</code>` : ''}: Arg = ${item.angle}</span>`);
         }
     }
-    if (state.chainingEnabled) lines.push(`<span class="domain-key-note">Orbit observable: ${ORBIT_COLORING_MODE_LABELS[orbit] || orbit}</span>`);
-    lines.push('<span class="domain-key-note">Modulus contour shading encodes |f(z)|</span>');
+    if (state.chainingEnabled) lines.push(`<span class="domain-key-note">- Orbit observable: ${ORBIT_COLORING_MODE_LABELS[orbit] || orbit}</span>`);
+    lines.push('<span class="domain-key-note">- Optional lightness shading can emphasize magnitude.</span>');
     setHtml('domainColoringKey', lines.join('<br>'));
 }
 
 function syncApplicationShell() {
     [
-        ['complex_functions', 'toggleComplexFunctionsBtn'],
+        ['complex_functions', 'toggleComplexFunctionsBtn'], ['custom_complex', 'selectCustomComplexBtn'],
         ['fractals', 'toggleFractalsBtn'], ['real_plots', 'selectRealPlotsBtn'], ['laplace', 'selectLaplaceBtn']
     ].forEach(([cat, key]) => setActive(key, state.controlCategory === cat));
     setHidden('complexFunctionsGridContainer', state.controlCategory !== 'complex_functions');
     setHidden('fractalsGridContainer', state.controlCategory !== 'fractals');
-    const activeBaseFn = state.algebraicChainingEnabled ? state.selectedBaseFunction : state.currentFunction;
-    STANDARD_FUNCTIONS.forEach(k => setActive(`select${k[0].toUpperCase()}${k.slice(1)}Btn`, state.controlCategory === 'complex_functions' && activeBaseFn === k));
+    STANDARD_FUNCTIONS.forEach(k => setActive(`select${k[0].toUpperCase()}${k.slice(1)}Btn`, state.controlCategory === 'complex_functions' && state.currentFunction === k));
     patchClass('controlsOptionsSection', 'is-collapsed', state.topControlsCollapsed);
 
     [
@@ -627,8 +606,8 @@ function syncApplicationShell() {
         const tip = full ? 'Exit fullscreen' : `Toggle fullscreen view for ${name}`;
         patchProps(key, { title: tip, 'data-tooltip': tip, 'aria-label': full ? `Exit ${name} fullscreen` : tip });
     }
-    setHidden('topControlsCollapsedBar', true);
-    const topLabel = state.topControlsCollapsed ? 'Show inspector panel' : 'Hide inspector panel';
+    setHidden('topControlsCollapsedBar', !state.topControlsCollapsed);
+    const topLabel = state.topControlsCollapsed ? 'Expand top half panels' : 'Minimize top half panels';
     patchProps('toggleTopControlsBtn', { title: topLabel, 'aria-label': topLabel, 'data-tooltip': topLabel });
     setHidden('domainPaletteCirclePanel', !state.domainPaletteGuideVisible);
     setHidden('realPlotsPaletteCirclePanel', !state.surfacePaletteGuideVisible);
@@ -665,12 +644,12 @@ function updateTitlesAndGlobalUI() {
 
     setHidden('taylorSeriesOptionsDetailDiv', !state.taylorSeriesEnabled && state.contextMenuPanel !== 'taylor');
     patchClass('pickTaylorCenterCanvasBtn', 'is-picking', state.taylorSeriesCanvasClickCenterEnabled);
-    setText('pickTaylorCenterBtnText', state.taylorSeriesCanvasClickCenterEnabled ? 'Click canvas to pin z₀' : 'Pick center on canvas');
+    setText('pickTaylorCenterBtnText', state.taylorSeriesCanvasClickCenterEnabled ? 'Click Canvas to Pin z₀…' : 'Pick Center on Canvas');
     const center = state.taylorSeriesCustomCenter || state.taylorSeriesCenter || DEFAULT_TAYLOR_SERIES_CENTER;
     const preset = findTaylorCenterPreset(center.re, center.im);
     setText('taylorSeriesCenterStatus', preset
-        ? `z₀ = ${preset.label}`
-        : `z₀ = ${formatTaylorNumericValue(center.re)} ${center.im >= 0 ? '+' : '−'} ${formatTaylorNumericValue(Math.abs(center.im))}i`);
+        ? `z0 = ${preset.label}`
+        : `z0 = ${formatTaylorNumericValue(center.re)} ${center.im >= 0 ? '+' : '-'} ${formatTaylorNumericValue(Math.abs(center.im))}i`);
 
     setHidden('vectorFlowCanvasOverlay', !(state.vectorFieldEnabled || state.streamlineFlowEnabled || state.particleAnimationEnabled));
     setHidden('vectorFieldOptionsDiv', !state.vectorFieldEnabled);
@@ -711,9 +690,9 @@ function updateTitlesAndGlobalUI() {
     setHidden('realPlotsZoomControls', !(zoomOn && state.realPlotsEnabled));
 
     if (state.laplaceModeEnabled) {
-        setHtml('zPlaneTitle', 'Time domain <span class="plane-title-meta">f(t)</span>');
-        setHtml('wPlaneTitle', 'Frequency domain <span class="plane-title-meta">Laplace winding (Fourier at σ = 0)</span>');
-        const titles = { magnitude: '3D surface <span class="plane-title-meta">|F(s)| magnitude</span>', phase: '3D surface <span class="plane-title-meta">∠F(s) phase</span>', combined: '3D surface <span class="plane-title-meta">Magnitude & phase</span>' };
+        setHtml('zPlaneTitle', 'Time Domain (Signal)');
+        setHtml('wPlaneTitle', 'Complex Frequency Domain (Laplace winding; Fourier at σ = 0)');
+        const titles = { magnitude: '3D Surface: |F(s)| Magnitude', phase: '3D Surface: ∠F(s) Phase', combined: '3D Surface: Combined View' };
         setHtml('laplace3DTitleLabel', titles[state.laplaceVizMode || 'magnitude'] ?? titles.combined);
     } else {
         syncPrimaryPlaneTitles();

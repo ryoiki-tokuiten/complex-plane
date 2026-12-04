@@ -246,6 +246,8 @@ export function drawLaplaceWindingVisualization(ctx, signal, planeParams, frameD
 
         drawCircleMarker(ctx, origin, 5, radialGlow(ctx, origin, 6, [[0, 'rgba(255, 255, 255, 1)'], [1, 'rgba(180, 200, 255, 0.8)']]), 'rgba(100, 150, 255, 1)', 2);
     });
+
+    drawPolesAndZerosOverlay(ctx, planeParams);
 }
 
 export function drawLaplaceSpectrum(ctx, spectrum = state.laplaceSpectrum, planeParams = laplaceSpectrumPlaneParams) {
@@ -314,6 +316,55 @@ export function drawLaplaceComGraph(ctx, comSweep = state.laplaceComSweep, plane
                 ctx.textAlign = 'center';
                 ctx.fillText(`f = ${activeFreq.toFixed(2)} Hz`, activeX, 16);
             });
+        }
+    });
+}
+
+function drawPolesAndZerosOverlay(ctx, planeParams) {
+    const showPZ = state.laplaceShowPolesZeros !== false, showROC = state.laplaceShowROC !== false;
+    if ((!showPZ && !showROC) || (!state.laplacePoles && !state.laplaceZeros && !state.laplaceROC)) return;
+
+    withSavedContext(ctx, () => {
+        if (showROC && state.laplaceROC && state.laplaceROC.boundary !== null) {
+            const bx = mapToCanvasCoords(state.laplaceROC.boundary, 0, planeParams).x;
+            ctx.fillStyle = 'rgba(100, 255, 150, 0.08)';
+            ctx.fillRect(bx, 0, planeParams.width - bx, planeParams.height);
+            ctx.strokeStyle = 'rgba(100, 255, 150, 0.4)'; ctx.lineWidth = 2; ctx.setLineDash([8, 4]);
+            ctx.beginPath(); ctx.moveTo(bx, 0); ctx.lineTo(bx, planeParams.height); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(100, 255, 150, 0.9)'; ctx.font = 'italic 11px "SF Pro Text", sans-serif'; ctx.textAlign = 'left';
+            ctx.fillText('ROC', bx + 8, 20);
+        }
+
+        if (showPZ && Array.isArray(state.laplaceZeros)) {
+            for (const zero of state.laplaceZeros) {
+                const c = mapToCanvasCoords(zero.sigma, zero.omega, planeParams);
+                drawCircleMarker(ctx, c, 12, 'rgba(100, 200, 255, 0.15)');
+                drawCircleMarker(ctx, c, 8, null, 'rgba(100, 200, 255, 0.9)', 2.5);
+                if (zero.label) {
+                    ctx.fillStyle = 'rgba(150, 220, 255, 0.9)'; ctx.font = '10px "SF Mono", monospace'; ctx.textAlign = 'center';
+                    ctx.fillText(zero.label, c.x, c.y + 20);
+                }
+            }
+        }
+
+        if (showPZ && Array.isArray(state.laplacePoles)) {
+            for (const pole of state.laplacePoles) {
+                const c = mapToCanvasCoords(pole.sigma, pole.omega, planeParams);
+                drawCircleMarker(ctx, c, 18, radialGlow(ctx, c, 18, [[0, 'rgba(255, 150, 100, 0.4)'], [1, 'rgba(255, 150, 100, 0)']]));
+                ctx.strokeStyle = 'rgba(255, 150, 100, 1)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(c.x - 10, c.y - 10); ctx.lineTo(c.x + 10, c.y + 10);
+                ctx.moveTo(c.x + 10, c.y - 10); ctx.lineTo(c.x - 10, c.y + 10);
+                ctx.stroke();
+                if (pole.label) {
+                    ctx.font = '10px "SF Mono", monospace';
+                    const lw = ctx.measureText(pole.label).width;
+                    ctx.fillStyle = getCanvasBackgroundColor(); ctx.fillRect(c.x - lw / 2 - 2, c.y + 16, lw + 4, 14);
+                    ctx.fillStyle = getCanvasTextColor(); ctx.textAlign = 'center';
+                    ctx.fillText(pole.label, c.x, c.y + 26);
+                }
+            }
         }
     });
 }

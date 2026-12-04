@@ -12,9 +12,44 @@
 #define CE_SURFACE_HEIGHT_HALF 1.75
 #define CE_SURFACE_CLAMP 8.0
 
-static int ce_surface_input(const ce_map_config *config,
+enum ce_surface_input_preset {
+    CE_SURFACE_INPUT_GENERIC = 0,
+    CE_SURFACE_INPUT_X = 1,
+    CE_SURFACE_INPUT_Y = 2,
+    CE_SURFACE_INPUT_ZERO = 3,
+    CE_SURFACE_INPUT_X_PLUS_Y = 4,
+    CE_SURFACE_INPUT_X_MINUS_Y = 5,
+    CE_SURFACE_INPUT_X_TIMES_Y = 6,
+    CE_SURFACE_INPUT_TWO_X_PLUS_Y = 7,
+    CE_SURFACE_INPUT_SIN_X_PLUS_COS_Y = 8,
+    CE_SURFACE_INPUT_X2_MINUS_Y2 = 9
+};
+
+static ce_complex ce_surface_preset(uint32_t preset, double x, double y) {
+    double value;
+    switch (preset) {
+        case CE_SURFACE_INPUT_X: value = x; break;
+        case CE_SURFACE_INPUT_Y: value = y; break;
+        case CE_SURFACE_INPUT_ZERO: value = 0.0; break;
+        case CE_SURFACE_INPUT_X_PLUS_Y: value = x + y; break;
+        case CE_SURFACE_INPUT_X_MINUS_Y: value = x - y; break;
+        case CE_SURFACE_INPUT_X_TIMES_Y: value = x * y; break;
+        case CE_SURFACE_INPUT_TWO_X_PLUS_Y: value = 2.0 * x + y; break;
+        case CE_SURFACE_INPUT_SIN_X_PLUS_COS_Y: value = sin(x) + cos(y); break;
+        case CE_SURFACE_INPUT_X2_MINUS_Y2: value = x * x - y * y; break;
+        default: value = NAN; break;
+    }
+    const ce_complex result = {value, 0.0};
+    return result;
+}
+
+static int ce_surface_input(const ce_map_config *config, uint32_t preset,
                             const ce_expression_instruction *program, uint32_t count,
                             const ce_complex variables[2], ce_complex *result) {
+    if (preset != CE_SURFACE_INPUT_GENERIC) {
+        *result = ce_surface_preset(preset, variables[0].re, variables[1].re);
+        return isfinite(result->re);
+    }
     uint8_t error = 0;
     return program && count && ce_evaluate_expression_one(
         config, program, count, variables, 2u, 0, result, &error
@@ -32,7 +67,12 @@ static double ce_surface_value(ce_complex value, uint32_t component) {
 }
 
 static float ce_surface_height(double value, double height_scale) {
-    return (float)(value * (CE_SURFACE_HEIGHT_HALF * height_scale / CE_SURFACE_CLAMP));
+    double clipped = value;
+    const double absolute = fabs(value);
+    if (absolute > CE_SURFACE_CLAMP) {
+        clipped = copysign(CE_SURFACE_CLAMP + tanh(absolute - CE_SURFACE_CLAMP), value);
+    }
+    return (float)(clipped * (CE_SURFACE_HEIGHT_HALF * height_scale / CE_SURFACE_CLAMP));
 }
 
 static void ce_surface_color(const float *palette, uint32_t palette_count,
@@ -45,13 +85,24 @@ static void ce_surface_color(const float *palette, uint32_t palette_count,
     target[2] = palette[index * 3u + 2u];
 }
 
+static int ce_surface_input_contract(uint32_t preset,
+                                     const ce_expression_instruction *program,
+                                     uint32_t count) {
+    if (preset > CE_SURFACE_INPUT_X2_MINUS_Y2) return 0;
+    return preset == CE_SURFACE_INPUT_GENERIC
+        ? program != NULL && count != 0u
+        : program == NULL && count == 0u;
+}
+
 static int32_t ce_evaluate_real_grid(const ce_map_config *config,
                                      double x_min, double x_max,
                                      double y_min, double y_max,
                                      uint32_t width, uint32_t height,
                                      uint32_t top_down,
+                                     uint32_t input_u_preset,
                                      const ce_expression_instruction *input_u_program,
                                      uint32_t input_u_count,
+                                     uint32_t input_v_preset,
                                      const ce_expression_instruction *input_v_program,
                                      uint32_t input_v_count,
                                      ce_complex *mapped, uint8_t *valid) {
@@ -63,8 +114,8 @@ static int32_t ce_evaluate_real_grid(const ce_map_config *config,
             const size_t index = (size_t)row * width + column;
             const ce_complex variables[2] = {{x_min + column * x_step, 0.0}, {y, 0.0}};
             ce_complex u, v;
-            if (ce_surface_input(config, input_u_program, input_u_count, variables, &u) &&
-                ce_surface_input(config, input_v_program, input_v_count, variables, &v)) {
+            if (ce_surface_input(config, input_u_preset, input_u_program, input_u_count, variables, &u) &&
+                ce_surface_input(config, input_v_preset, input_v_program, input_v_count, variables, &v)) {
                 mapped[index] = (ce_complex){u.re - v.im, u.im + v.re};
             } else {
                 mapped[index] = (ce_complex){NAN, NAN};
@@ -77,8 +128,10 @@ static int32_t ce_evaluate_real_grid(const ce_map_config *config,
 int32_t ce_build_real_surface(const ce_map_config *config,
                               double x_min, double x_max, double y_min, double y_max,
                               uint32_t segments,
+                              uint32_t input_u_preset,
                               const ce_expression_instruction *input_u_program,
                               uint32_t input_u_count,
+                              uint32_t input_v_preset,
                               const ce_expression_instruction *input_v_program,
                               uint32_t input_v_count,
                               uint32_t component, double height_scale,
@@ -91,7 +144,8 @@ int32_t ce_build_real_surface(const ce_map_config *config,
     if (!config || !segments || !isfinite(x_min) || !isfinite(x_max) ||
         !isfinite(y_min) || !isfinite(y_max) || !(x_max > x_min) || !(y_max > y_min) ||
         component > 2u || !isfinite(height_scale) || !(height_scale > 0.0) ||
-        !input_u_program || !input_u_count || !input_v_program || !input_v_count ||
+        !ce_surface_input_contract(input_u_preset, input_u_program, input_u_count) ||
+        !ce_surface_input_contract(input_v_preset, input_v_program, input_v_count) ||
         !values || !minimum || !maximum || !finite_count ||
         (!values_only && (!positions || !normals || !colors || !raw_values ||
                           !phases || !indices || !palette || !palette_count))) return -1;
@@ -119,8 +173,8 @@ int32_t ce_build_real_surface(const ce_map_config *config,
         return -2;
     }
     if (ce_evaluate_real_grid(config, x_min, x_max, y_min, y_max, stride, stride, 0u,
-                              input_u_program, input_u_count,
-                              input_v_program, input_v_count,
+                              input_u_preset, input_u_program, input_u_count,
+                              input_v_preset, input_v_program, input_v_count,
                               mapped, valid) != 0) {
         free(mapped); free(valid);
         return -3;
@@ -180,29 +234,19 @@ int32_t ce_build_real_surface(const ce_map_config *config,
         const uint32_t next_row = (row < segments ? row + 1u : segments) * stride;
         for (uint32_t column = 0; column < stride; ++column) {
             const uint32_t current_row = row * stride;
+            const uint32_t previous_column = column ? column - 1u : 0u;
+            const uint32_t next_column = column < segments ? column + 1u : segments;
             const uint32_t index = current_row + column;
-            if (!isfinite(values[index]) || !isfinite(positions[index * 3u + 1u])) {
-                normals[index * 3u] = 0.0f;
-                normals[index * 3u + 1u] = 1.0f;
-                normals[index * 3u + 2u] = 0.0f;
-                continue;
-            }
-            const uint32_t prev_c = (column && isfinite(values[current_row + column - 1u])) ? column - 1u : column;
-            const uint32_t next_c = (column < segments && isfinite(values[current_row + column + 1u])) ? column + 1u : column;
-            const uint32_t prev_r = (row && isfinite(values[previous_row + column])) ? previous_row : current_row;
-            const uint32_t next_r = (row < segments && isfinite(values[next_row + column])) ? next_row : current_row;
-            const double x_span = (double)(next_c - prev_c) * (double)grid_step;
-            const double z_span = (double)((next_r - prev_r) / stride) * (double)grid_step;
-            const double nx = x_span > 0.0
-                ? -((double)positions[(current_row + next_c) * 3u + 1u] - (double)positions[(current_row + prev_c) * 3u + 1u]) / x_span
-                : 0.0;
-            const double nz = z_span > 0.0
-                ? -((double)positions[(next_r + column) * 3u + 1u] - (double)positions[(prev_r + column) * 3u + 1u]) / z_span
-                : 0.0;
-            const double len = hypot(hypot(nx, nz), 1.0);
-            normals[index * 3u] = isfinite(len) && len > 0.0 ? (float)(nx / len) : 0.0f;
-            normals[index * 3u + 1u] = isfinite(len) && len > 0.0 ? (float)(1.0 / len) : 1.0f;
-            normals[index * 3u + 2u] = isfinite(len) && len > 0.0 ? (float)(nz / len) : 0.0f;
+            const float x_divisor = (column == 0u || column == segments) ? grid_step : 2.0f * grid_step;
+            const float z_divisor = (row == 0u || row == segments) ? grid_step : 2.0f * grid_step;
+            const float nx = -(positions[(current_row + next_column) * 3u + 1u] -
+                               positions[(current_row + previous_column) * 3u + 1u]) / x_divisor;
+            const float nz = -(positions[(next_row + column) * 3u + 1u] -
+                               positions[(previous_row + column) * 3u + 1u]) / z_divisor;
+            const float inverse = 1.0f / sqrtf(nx * nx + nz * nz + 1.0f);
+            normals[index * 3u] = nx * inverse;
+            normals[index * 3u + 1u] = inverse;
+            normals[index * 3u + 2u] = nz * inverse;
         }
     }
 
@@ -214,9 +258,7 @@ int32_t ce_build_real_surface(const ce_map_config *config,
             const uint32_t c = a + stride;
             const uint32_t d = c + 1u;
             if (!isfinite(values[a]) || !isfinite(values[b]) ||
-                !isfinite(values[c]) || !isfinite(values[d]) ||
-                !isfinite(positions[a * 3u + 1u]) || !isfinite(positions[b * 3u + 1u]) ||
-                !isfinite(positions[c * 3u + 1u]) || !isfinite(positions[d * 3u + 1u])) continue;
+                !isfinite(values[c]) || !isfinite(values[d])) continue;
             indices[cursor++] = a; indices[cursor++] = c; indices[cursor++] = b;
             indices[cursor++] = b; indices[cursor++] = c; indices[cursor++] = d;
         }
@@ -242,11 +284,11 @@ static double ce_contour_smoothstep(double edge0, double edge1, double value) {
 static void ce_apply_contours(const double *values, uint32_t width, uint32_t height,
                               double contour_interval, double contour_thickness,
                               const uint8_t light_ink[3], const uint8_t dark_ink[3],
-                              int wrap_phase, uint8_t *rgba) {
-    const double lower = fmax(0.0, contour_thickness - 0.5);
-    const double upper = contour_thickness + 0.5;
-    double line_mix_scale = 0.72 + contour_thickness * 0.08;
-    if (line_mix_scale < 0.72) line_mix_scale = 0.72;
+                              uint8_t *rgba) {
+    const double lower = fmax(0.0, contour_thickness - 0.75);
+    const double upper = contour_thickness + 0.75;
+    double line_mix_scale = 0.62 + contour_thickness * 0.08;
+    if (line_mix_scale < 0.66) line_mix_scale = 0.66;
     else if (line_mix_scale > 1.0) line_mix_scale = 1.0;
     for (uint32_t row = 0; row < height; ++row) {
         for (uint32_t column = 0; column < width; ++column) {
@@ -258,24 +300,17 @@ static void ce_apply_contours(const double *values, uint32_t width, uint32_t hei
             const double top = row ? values[index - width] : value;
             const double bottom = row + 1u < height ? values[index + width] : value;
             if (!isfinite(left) || !isfinite(right) || !isfinite(top) || !isfinite(bottom)) continue;
-            double raw_dx = right - left, raw_dy = bottom - top;
-            if (wrap_phase) {
-                raw_dx = remainder(raw_dx, 6.283185307179586476925286766559);
-                raw_dy = remainder(raw_dy, 6.283185307179586476925286766559);
-            }
-            const double dx = raw_dx * (column && column + 1u < width ? 0.5 : 1.0);
-            const double dy = raw_dy * (row && row + 1u < height ? 0.5 : 1.0);
+            const double dx = (right - left) * (column && column + 1u < width ? 0.5 : 1.0);
+            const double dy = (bottom - top) * (row && row + 1u < height ? 0.5 : 1.0);
             const double gradient = hypot(dx, dy);
-            if (!(gradient > 0.0)) continue;
+            if (!(gradient > 1e-12)) continue;
             const double distance = fabs(value - round(value / contour_interval) * contour_interval);
-            const double ratio = distance / gradient;
-            if (!isfinite(ratio)) continue;
-            const double intensity = 1.0 - ce_contour_smoothstep(lower, upper, ratio);
+            const double intensity = 1.0 - ce_contour_smoothstep(lower, upper, distance / gradient);
             const double mix = intensity * line_mix_scale;
             const size_t offset = index * 4u;
             const double luminance = 0.2126 * rgba[offset] + 0.7152 * rgba[offset + 1u] +
                                      0.0722 * rgba[offset + 2u];
-            const uint8_t *ink = luminance < 118.0 ? light_ink : dark_ink;
+            const uint8_t *ink = luminance < 145.0 ? light_ink : dark_ink;
             rgba[offset] = (uint8_t)lrint(rgba[offset] * (1.0 - mix) + ink[0] * mix);
             rgba[offset + 1u] = (uint8_t)lrint(rgba[offset + 1u] * (1.0 - mix) + ink[1] * mix);
             rgba[offset + 2u] = (uint8_t)lrint(rgba[offset + 2u] * (1.0 - mix) + ink[2] * mix);
@@ -335,7 +370,7 @@ static int32_t ce_render_real_grid_contour(const float *source_values, const flo
         static const uint8_t light_ink[3] = {246u, 249u, 255u};
         static const uint8_t dark_ink[3] = {8u, 10u, 18u};
         ce_apply_contours(values, width, height, contour_interval, contour_thickness,
-                          light_ink, dark_ink, 0, rgba);
+                          light_ink, dark_ink, rgba);
     }
     free(values);
     return 0;
@@ -394,7 +429,7 @@ int32_t ce_render_map_contour(const ce_map_config *config,
         static const uint8_t light_ink[3] = {247u, 247u, 247u};
         static const uint8_t dark_ink[3] = {9u, 9u, 9u};
         ce_apply_contours(values, width, height, contour_interval, contour_thickness,
-                          light_ink, dark_ink, component == 3u, rgba);
+                          light_ink, dark_ink, rgba);
     }
     free(values);
     return 0;
@@ -403,8 +438,10 @@ int32_t ce_render_map_contour(const ce_map_config *config,
 int32_t ce_render_real_contour(const ce_map_config *config,
                                double x_min, double x_max, double y_min, double y_max,
                                uint32_t width, uint32_t height,
+                               uint32_t input_u_preset,
                                const ce_expression_instruction *input_u_program,
                                uint32_t input_u_count,
+                               uint32_t input_v_preset,
                                const ce_expression_instruction *input_v_program,
                                uint32_t input_v_count,
                                uint32_t component, uint32_t contours_enabled,
@@ -418,7 +455,8 @@ int32_t ce_render_real_contour(const ce_map_config *config,
         (grid_enabled && (!source_values || !source_colors || source_width < 2u || source_height < 2u)) ||
         (!grid_enabled && (!isfinite(x_min) || !isfinite(x_max) ||
         !isfinite(y_min) || !isfinite(y_max) || !(x_max > x_min) || !(y_max > y_min) ||
-        !input_u_program || !input_u_count || !input_v_program || !input_v_count ||
+        !ce_surface_input_contract(input_u_preset, input_u_program, input_u_count) ||
+        !ce_surface_input_contract(input_v_preset, input_v_program, input_v_count) ||
         !palette || palette_count < 2u)) || component > 2u || contours_enabled > 1u || !rgba ||
         (contours_enabled && (!isfinite(contour_interval) || !(contour_interval > 0.0) ||
                               !isfinite(contour_thickness) || !(contour_thickness > 0.0)))) return -1;
@@ -444,8 +482,8 @@ int32_t ce_render_real_contour(const ce_map_config *config,
         return -2;
     }
     if (ce_evaluate_real_grid(config, x_min, x_max, y_min, y_max, width, height, 1u,
-                              input_u_program, input_u_count,
-                              input_v_program, input_v_count,
+                              input_u_preset, input_u_program, input_u_count,
+                              input_v_preset, input_v_program, input_v_count,
                               mapped, valid) != 0) {
         free(mapped); free(valid); free(values);
         return -3;
@@ -485,7 +523,7 @@ int32_t ce_render_real_contour(const ce_map_config *config,
         static const uint8_t light_ink[3] = {246u, 249u, 255u};
         static const uint8_t dark_ink[3] = {8u, 10u, 18u};
         ce_apply_contours(values, width, height, contour_interval, contour_thickness,
-                          light_ink, dark_ink, 0, rgba);
+                          light_ink, dark_ink, rgba);
     }
     free(values);
     return 0;

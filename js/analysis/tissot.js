@@ -14,7 +14,7 @@ const INDICATRIX_COLORS = Object.freeze([
     'rgba(92, 211, 255, 0.94)',
     'rgba(99, 232, 215, 0.94)'
 ]);
-const INDICATRIX_SCALE_OUTLIER_FACTOR = 1e4;
+const INDICATRIX_SCALE_OUTLIER_FACTOR = 4;
 const INDICATRIX_VIEWPORT_PADDING = 0.14;
 
 export function generateTissotIndicatrices(mapOptions, xRange, yRange, density = 8, segments = 72) {
@@ -43,11 +43,9 @@ export function selectStableTissotIndicatrices(indicatrices) {
         .filter(Number.isFinite)
         .sort((a, b) => a - b);
     const referenceRadius = quantile(radii, 0.75);
-    const maxRadius = referenceRadius * INDICATRIX_SCALE_OUTLIER_FACTOR;
+    const maxRadius = Math.max(referenceRadius * INDICATRIX_SCALE_OUTLIER_FACTOR, 1e-9);
 
-    return indicatrices
-        .filter(indicatrix => Number.isFinite(indicatrix.outputRadius) && (maxRadius === 0 || indicatrix.outputRadius <= maxRadius))
-        .map((indicatrix, index) => (indicatrix.color ? indicatrix : { ...indicatrix, color: INDICATRIX_COLORS[index % INDICATRIX_COLORS.length] }));
+    return indicatrices.filter(indicatrix => indicatrix.outputRadius <= maxRadius);
 }
 
 export function getTissotViewportBounds(indicatrices) {
@@ -69,7 +67,7 @@ export function getTissotViewportBounds(indicatrices) {
 
     if (![minRe, maxRe, minIm, maxIm].every(Number.isFinite)) return null;
 
-    const span = Math.max(maxRe - minRe, maxIm - minIm, 1e-15);
+    const span = Math.max(maxRe - minRe, maxIm - minIm, 0.5);
     const padding = span * INDICATRIX_VIEWPORT_PADDING;
     return {
         xRange: [minRe - padding, maxRe + padding],

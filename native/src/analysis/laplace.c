@@ -3,6 +3,7 @@
 #include <math.h>
 
 #define CE_PI 3.14159265358979323846
+#define CE_LAPLACE_DENOMINATOR_EPSILON 0.001
 #define CE_LAPLACE_WIDTH 6.8
 #define CE_LAPLACE_DEPTH 6.2
 #define CE_LAPLACE_HEIGHT 4.4
@@ -23,11 +24,13 @@ enum ce_laplace_function {
 };
 
 static ce_complex ce_laplace_reciprocal(double re, double im) {
-    if (re == 0.0 && im == 0.0) {
-        const ce_complex pole = {INFINITY, NAN};
-        return pole;
+    const double denominator = re * re + im * im;
+    if (!(denominator > CE_LAPLACE_DENOMINATOR_EPSILON)) {
+        const ce_complex zero = {0.0, 0.0};
+        return zero;
     }
-    return ce_div((ce_complex){1.0, 0.0}, (ce_complex){re, im});
+    const ce_complex result = {re / denominator, -im / denominator};
+    return result;
 }
 
 static ce_complex ce_laplace_closed(uint32_t function_id, double sigma, double omega_s,
@@ -49,14 +52,22 @@ static ce_complex ce_laplace_closed(uint32_t function_id, double sigma, double o
             numerator = omega * sqrt(1.0 - 0.3 * 0.3);
         }
         const double shifted_re = sigma + shift;
-        const ce_complex denom = {shifted_re * shifted_re - omega_s * omega_s + numerator * numerator,
-                                  2.0 * shifted_re * omega_s};
-        result = ce_div((ce_complex){numerator, 0.0}, denom);
+        const double denominator_re = shifted_re * shifted_re - omega_s * omega_s + numerator * numerator;
+        const double denominator_im = 2.0 * shifted_re * omega_s;
+        const double denominator = denominator_re * denominator_re + denominator_im * denominator_im;
+        if (denominator > CE_LAPLACE_DENOMINATOR_EPSILON) {
+            result.re = numerator * denominator_re / denominator;
+            result.im = -numerator * denominator_im / denominator;
+        }
     } else if (function_id == CE_LAPLACE_COSINE || function_id == CE_LAPLACE_DAMPED_COSINE) {
         const double shifted_re = sigma + (function_id == CE_LAPLACE_DAMPED_COSINE ? damping : 0.0);
-        const ce_complex denom = {shifted_re * shifted_re - omega_s * omega_s + omega * omega,
-                                  2.0 * shifted_re * omega_s};
-        result = ce_div((ce_complex){shifted_re, omega_s}, denom);
+        const double denominator_re = shifted_re * shifted_re - omega_s * omega_s + omega * omega;
+        const double denominator_im = 2.0 * shifted_re * omega_s;
+        const double denominator = denominator_re * denominator_re + denominator_im * denominator_im;
+        if (denominator > CE_LAPLACE_DENOMINATOR_EPSILON) {
+            result.re = (shifted_re * denominator_re + omega_s * denominator_im) / denominator;
+            result.im = (omega_s * denominator_re - shifted_re * denominator_im) / denominator;
+        }
     } else if (function_id == CE_LAPLACE_RAMP) {
         const double square_re = sigma * sigma - omega_s * omega_s;
         const double square_im = 2.0 * sigma * omega_s;
@@ -65,8 +76,14 @@ static ce_complex ce_laplace_closed(uint32_t function_id, double sigma, double o
         result.re = 1.0;
     } else if (function_id == CE_LAPLACE_CRITICALLY_DAMPED) {
         const double shifted_re = sigma + omega;
-        const ce_complex denom = {shifted_re * shifted_re - omega_s * omega_s, 2.0 * shifted_re * omega_s};
-        result = ce_div((ce_complex){sigma + 2.0 * omega, omega_s}, denom);
+        const double denominator_re = shifted_re * shifted_re - omega_s * omega_s;
+        const double denominator_im = 2.0 * shifted_re * omega_s;
+        const double denominator = denominator_re * denominator_re + denominator_im * denominator_im;
+        if (denominator > CE_LAPLACE_DENOMINATOR_EPSILON) {
+            const double numerator_re = sigma + 2.0 * omega;
+            result.re = (numerator_re * denominator_re + omega_s * denominator_im) / denominator;
+            result.im = (omega_s * denominator_re - numerator_re * denominator_im) / denominator;
+        }
     } else if (function_id == CE_LAPLACE_OVERDAMPED) {
         const double root = sqrt(1.5 * 1.5 - 1.0);
         const double pole1 = (-1.5 + root) * omega;
@@ -91,7 +108,7 @@ static double ce_laplace_signal(uint32_t function_id, double t, double dt,
         case CE_LAPLACE_DAMPED_SINE: return amplitude * exp(-damping * t) * sin(omega * t);
         case CE_LAPLACE_DAMPED_COSINE: return amplitude * exp(-damping * t) * cos(omega * t);
         case CE_LAPLACE_RAMP: return amplitude * t;
-        case CE_LAPLACE_IMPULSE: return t < dt * 0.5 ? amplitude / dt : 0.0;
+        case CE_LAPLACE_IMPULSE: return t < dt * 2.0 ? amplitude / dt : 0.0;
         case CE_LAPLACE_EXPONENTIAL_SINE: return amplitude * exp(damping * 0.3 * t) * sin(omega * t);
         case CE_LAPLACE_UNDERDAMPED: {
             const double damped = omega * sqrt(1.0 - 0.3 * 0.3);
@@ -132,7 +149,7 @@ int32_t ce_generate_laplace_analysis(uint32_t function_id, double frequency,
     } else if (function_id == CE_LAPLACE_SINE || function_id == CE_LAPLACE_COSINE) {
         poles[0] = (ce_complex){0.0, omega}; poles[1] = (ce_complex){0.0, -omega};
         pole_orders[0] = pole_orders[1] = 1u; *pole_count = 2u;
-        if (function_id == CE_LAPLACE_COSINE) { zeros[0] = (ce_complex){0.0, 0.0}; *zero_count = 1u; }
+        if (function_id == CE_LAPLACE_SINE) { zeros[0] = (ce_complex){0.0, 0.0}; *zero_count = 1u; }
     } else if (function_id == CE_LAPLACE_DAMPED_SINE || function_id == CE_LAPLACE_DAMPED_COSINE) {
         poles[0] = (ce_complex){-damping, omega}; poles[1] = (ce_complex){-damping, -omega};
         pole_orders[0] = pole_orders[1] = 1u; *pole_count = 2u;
@@ -152,13 +169,11 @@ int32_t ce_generate_laplace_analysis(uint32_t function_id, double frequency,
         pole_orders[0] = pole_orders[1] = 1u; *pole_count = 2u;
     } else if (function_id == CE_LAPLACE_CRITICALLY_DAMPED) {
         poles[0] = (ce_complex){-omega, 0.0}; pole_orders[0] = 2u; *pole_count = 1u;
-        zeros[0] = (ce_complex){-2.0 * omega, 0.0}; *zero_count = 1u;
     } else if (function_id == CE_LAPLACE_OVERDAMPED) {
         const double root = sqrt(1.5 * 1.5 - 1.0);
         poles[0] = (ce_complex){(-1.5 + root) * omega, 0.0};
         poles[1] = (ce_complex){(-1.5 - root) * omega, 0.0};
         pole_orders[0] = pole_orders[1] = 1u; *pole_count = 2u;
-        zeros[0] = (ce_complex){-1.5 * omega, 0.0}; *zero_count = 1u;
     }
     if (!*pole_count) *roc_boundary = NAN;
     else {
@@ -196,10 +211,9 @@ int32_t ce_build_laplace_surface(uint32_t function_id, double frequency,
             const ce_complex value = ce_laplace_closed(
                 function_id, sigma, omega_s, frequency, damping, amplitude
             );
-            const double raw_mag = (isfinite(value.re) && isfinite(value.im)) ? hypot(value.re, value.im) : clip_height;
-            const double magnitude = fmin(fmax(0.0, isfinite(raw_mag) ? raw_mag : clip_height), clip_height);
+            const double magnitude = fmin(fmax(0.0, hypot(value.re, value.im)), clip_height);
             const double magnitude_ratio = log1p(magnitude) / log_clip;
-            const double phase = (isfinite(value.re) && isfinite(value.im)) ? atan2(value.im, value.re) : 0.0;
+            const double phase = atan2(value.im, value.re);
             magnitudes[index] = (float)magnitude;
             phases[index] = (float)phase;
             positions[offset] = (float)(((sigma - (sigma_min + sigma_max) * 0.5) /

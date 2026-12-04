@@ -160,7 +160,7 @@ static int32_t generate_expression(uint32_t requested_count, uint32_t max_attemp
                                             predicate_variables, parameter_count + 2u,
                                             0, &keep, &error);
             ok = ok && isfinite(keep.re) && isfinite(keep.im) &&
-                (keep.re != 0.0 || keep.im != 0.0);
+                (fabs(keep.re) > 1e-12 || fabs(keep.im) > 1e-12);
         }
         if (ok && accepted < output_capacity) output[accepted++] = value;
         if (attempt_errors && attempts < error_capacity) attempt_errors[attempts] = error;
@@ -230,12 +230,11 @@ int32_t ce_generate_discrete_values(uint32_t kind, uint32_t requested_count,
     } else if (kind == 3u) {
         for (uint32_t index = 0; index < requested_count; ++index) {
             const double denominator = start + (double)index * step;
-            append_finite(source_complex(denominator == 0.0 ? NAN : 1.0 / denominator, 0.0),
+            append_finite(source_complex(fabs(denominator) <= 1e-12 ? NAN : 1.0 / denominator, 0.0),
                           output, output_capacity, &generated, &invalid);
         }
     } else if (kind == 4u) {
-        if (!isfinite(minimum) || !isfinite(maximum)) return -1;
-        int64_t candidate = minimum <= 2.0 ? 2 : (int64_t)ceil(minimum);
+        int64_t candidate = minimum <= 2.0 ? 2 : (int64_t)floor(minimum);
         if (candidate > 2 && !(candidate & 1)) ++candidate;
         const uint32_t target = (flags & SOURCE_INCLUDE_NEGATIVE)
             ? (requested_count + 1u) / 2u : requested_count;

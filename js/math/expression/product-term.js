@@ -105,21 +105,12 @@ function product(factors) {
     return expressions.map(expression => `(${expression})`).join(' * ');
 }
 
-function wrapNumeratorForDivision(expression) {
-    const ast = unwrapGroup(parseExpression(expression));
-    if (['literal', 'variable', 'call', 'postfix'].includes(ast.type) ||
-        (ast.type === 'binary' && (ast.op === '*' || ast.op === '^'))) {
-        return expression;
-    }
-    return `(${expression})`;
-}
-
 export function composeProductExpression(factors) {
     if (!Array.isArray(factors)) throw new Error('Product composition requires a factor array.');
     const numerator = product(factors.filter(factor => !factor.denominator));
     const denominator = factors.filter(factor => factor.denominator);
     if (!denominator.length) return numerator;
-    return `${wrapNumeratorForDivision(numerator)} / (${product(denominator)})`;
+    return `${numerator} / (${product(denominator)})`;
 }
 
 export function createProductFactor(denominator = false) {

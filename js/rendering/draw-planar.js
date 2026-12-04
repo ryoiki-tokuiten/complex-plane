@@ -13,25 +13,27 @@ import { LINE_WIDTH_NORMAL, PARTICLE_RADIUS } from '../constants/rendering.js';
 import { mapToCanvasCoords } from '../utils/canvas-utils.js';
 import { requireVisibleViewport, requireFiniteNumber, isFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { getMappedTransformProfile, nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { getStreamlineColorByMagnitude } from '../analysis/streamline.js';
+import { traceStreamlines, getStreamlineColorByMagnitude } from '../analysis/streamline.js';
 import { getActiveMediaRaster, isMediaInputShape } from '../utils/raster-media.js';
 import { drawRasterWithWebGL } from './draw-image-webgl.js';
 import { generateCurrentInputShapePointSets, generateRadialDiscreteStepPointSets } from './shape-generators.js';
 import { hslToRgb, withSavedContext, drawCircleMarker } from './canvas-primitives.js';
 import { filterGraphFullGridPointSets } from './transformation-graph.js';
 import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
-import { nativeMapOptions } from '../native/complex-engine.js';
-import { queryComputeChannel } from '../native/compute-scheduler.js';
+import {
+    buildNativePlanarLines, buildNativePlanarPolyline, buildNativeVectorField,
+    evaluateNativePoints, nativeMapOptions, projectNativePrecisePixels,
+    projectNativePrecisePixelsToCanvas, projectNativeValuesToPrecise
+} from '../native/complex-engine.js';
 
 const EPS = 1e-9;
 const STREAMLINE_COLOR_BUCKETS = 32;
+const STREAMLINE_MAX_STEPS = 650;
 const PROBE_SEGMENTS = 60;
 const PARTICLE_REF_FPS = 60;
-const LINEAR_ROLES = new Set([
-    'grid-horizontal', 'grid-vertical', 'grid-diagonal', 'grid-curvilinear-vertical',
-    'polar-angular', 'logpolar-angular', 'line-horizontal', 'line-vertical'
-]);
-const transformGridCaches = new Map();
+const LINEAR_ROLES = new Set(['grid-horizontal', 'grid-vertical', 'polar-angular', 'logpolar-angular', 'line-horizontal', 'line-vertical']);
+const streamlineProgress = { key: null, nextSeedOffset: 0, redrawScheduled: false };
+const transformGridCaches = new WeakMap();
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const nowMs = () => typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -39,6 +41,7 @@ const isFinitePt = pt => !!pt && isFiniteNumber(pt.x) && isFiniteNumber(pt.y);
 const hasFastMap = p => !!(p?.origin && p?.scale && isFiniteNumber(p.origin.x) && isFiniteNumber(p.origin.y) && isFiniteNumber(p.scale.x) && isFiniteNumber(p.scale.y));
 const isWheelActive = () => runtime.interaction.wheelUntil > 0 && nowMs() < runtime.interaction.wheelUntil;
 const isViewportManipulating = () => !!(runtime.interaction.panZ.isPanning || runtime.interaction.panW.isPanning || isWheelActive());
+const isInteracting = () => isViewportManipulating() || !!appState.particleAnimationEnabled;
 
 function getPathCtor(ctx) {
     if (typeof Path2D !== 'function') throw new Error('Planar rendering requires Path2D.');
@@ -55,21 +58,21 @@ function roundStroke(ctx, color, width) {
 
 const toCanvasXY = (re, im, p, fast) => fast ? { x: p.origin.x + re * p.scale.x, y: p.origin.y - im * p.scale.y } : mapToCanvasCoords(re, im, p);
 
-function appendPairsToTarget(target, pairs, scaleX = 1, scaleY = 1, offsetX = 0, offsetY = 0) {
+function appendPairsToTarget(target, pairs, scaleX = 1, scaleY = 1) {
     let open = false;
     for (let i = 0; i < pairs.length; i += 2) {
         const a = pairs[i], b = pairs[i + 1];
         if (!Number.isFinite(a) || !Number.isFinite(b)) { open = false; continue; }
-        const x = (a - offsetX) * scaleX, y = (b - offsetY) * scaleY;
+        const x = a * scaleX, y = b * scaleY;
         if (open) target.lineTo(x, y);
         else { target.moveTo(x, y); open = true; }
     }
     return open;
 }
 
-function buildPairPath2D(PathCtor, pairs, scaleX = 1, scaleY = 1, offsetX = 0, offsetY = 0) {
+function buildPairPath2D(PathCtor, pairs, scaleX = 1, scaleY = 1) {
     const path = new PathCtor();
-    appendPairsToTarget(path, pairs, scaleX, scaleY, offsetX, offsetY);
+    appendPairsToTarget(path, pairs, scaleX, scaleY);
     return path;
 }
 
@@ -120,43 +123,22 @@ function planarMapOpts(mappedTransform, map) {
 
 function getTransformGridTuning() {
     const interacting = isViewportManipulating();
+    const heavy = appState.chainingEnabled && appState.chainCount > 8;
     return {
-        toleranceSq: interacting ? 0.36 : 0.04,
-        outputSamples: interacting ? 96 : 160
+        toleranceSq: interacting ? 0.36 : 0.01,
+        outputSamples: interacting ? (heavy ? 64 : Math.max(DEFAULT_POINTS_PER_LINE, 256)) : Math.max(DEFAULT_POINTS_PER_LINE, 512)
     };
 }
 
-function getGridCache(signature) {
-    const key = String(signature || 'default');
-    let cache = transformGridCaches.get(key);
-    if (!cache) {
-        if (transformGridCaches.size >= 12) transformGridCaches.delete(transformGridCaches.keys().next().value);
-        cache = new Map();
-        transformGridCaches.set(key, cache);
-    }
+function getGridCache(mappedTransform) {
+    const owner = mappedTransform?.renderCacheOwner || mappedTransform;
+    let cache = transformGridCaches.get(owner);
+    if (!cache) { cache = new Map(); transformGridCaches.set(owner, cache); }
     return cache;
 }
 
-function quantizedVisibleWindow(planeParams) {
-    const vp = requireVisibleViewport(planeParams);
-    const [x0, x1] = vp.currentVisXRange;
-    const [y0, y1] = vp.currentVisYRange;
-    const sx = Math.max(EPS, x1 - x0);
-    const sy = Math.max(EPS, y1 - y0);
-    // Quantize pan tile to 0.5*span and pad by 0.5*span so panning gets instant Path2D cache hits
-    // while keeping Float64 anchor near viewport center (zero Float32 Path2D quantization).
-    const stepX = sx * 0.5, stepY = sy * 0.5;
-    const cx = Math.round(((x0 + x1) * 0.5) / stepX) * stepX;
-    const cy = Math.round(((y0 + y1) * 0.5) / stepY) * stepY;
-    return {
-        visXMin: cx - sx, visXMax: cx + sx,
-        visYMin: cy - sy, visYMax: cy + sy,
-        anchorRe: cx, anchorIm: cy
-    };
-}
-
 const gridSafetyLimit = limit => (limit > 0 && Number.isFinite(limit)) ? 2 ** Math.ceil(Math.log2(limit * 1.25)) : limit;
-const gridKey = (s, e, n, p, win, tol) => `${n}|${s.re}|${s.im}|${e.re}|${e.im}|${p.scale.x}|${p.scale.y}|${win.visXMin}|${win.visXMax}|${win.visYMin}|${win.visYMax}|${tol}`;
+const gridKey = (s, e, n, p, lim, jump, tol) => `${n}|${s.re}|${s.im}|${e.re}|${e.im}|${p.scale.x}|${p.scale.y}|${lim}|${jump}|${tol}`;
 
 function getPointSetEndpoints(pointSet) {
     const pts = pointSet?.points;
@@ -166,251 +148,158 @@ function getPointSetEndpoints(pointSet) {
     return count >= 2 ? { start, end } : null;
 }
 
-const polyKey = (ps, zPts, p, win, tol) => {
-    const first = zPts[0], mid = zPts[zPts.length >> 1], last = zPts[zPts.length - 1];
-    return `poly|${ps?.role || ''}|${zPts.length}|${first?.re}|${first?.im}|${mid?.re}|${mid?.im}|${last?.re}|${last?.im}|${p.scale.x}|${p.scale.y}|${win.visXMin}|${win.visXMax}|${win.visYMin}|${win.visYMax}|${tol}`;
-};
-
-function drawCachedEntry(ctx, planeParams, entry, color, lineWidth) {
-    if (!entry?.points || !entry.points.length) return;
-    roundStroke(ctx, color, lineWidth);
-    if (entry.kind === 'dots') {
-        ctx.fillStyle = color;
-        const r = Math.max(1.5, lineWidth * 0.75);
-        for (let k = 0; k < entry.points.length; k += 2) {
-            const re = entry.points[k], im = entry.points[k + 1];
-            if (!Number.isFinite(re) || !Number.isFinite(im)) continue;
-            const cp = mapToCanvasCoords(re, im, planeParams);
-            ctx.beginPath(); ctx.arc(cp.x, cp.y, r, 0, TWO_PI); ctx.fill();
-        }
-        return;
-    }
-    if (entry.kind === 'canvas') {
-        if (entry.isDots) {
-            ctx.fillStyle = color;
-            const r = Math.max(1.5, lineWidth * 0.75);
-            for (let k = 0; k < entry.points.length; k += 2) {
-                if (!Number.isFinite(entry.points[k]) || !Number.isFinite(entry.points[k + 1])) continue;
-                ctx.beginPath(); ctx.arc(entry.points[k], entry.points[k + 1], r, 0, TWO_PI); ctx.fill();
-            }
-        } else {
-            ctx.beginPath(); if (appendPairsToTarget(ctx, entry.points)) ctx.stroke();
-        }
-        return;
-    }
+function drawCachedGridGeometry(ctx, planeParams, entry, color) {
+    if (!entry?.points) return;
+    roundStroke(ctx, color);
     const PathCtor = getPathCtor(ctx);
+    if (typeof ctx.translate !== 'function') throw new Error('Transformed-grid rendering requires cached geometry and canvas transforms.');
     if (!entry.path || entry.pathCtor !== PathCtor) {
-        entry.path = entry.kind === 'anchored'
-            ? buildPairPath2D(PathCtor, entry.points)
-            : buildPairPath2D(PathCtor, entry.points, planeParams.scale.x, -planeParams.scale.y, entry.anchorRe, entry.anchorIm);
+        entry.path = buildPairPath2D(PathCtor, entry.points, planeParams.scale.x, -planeParams.scale.y);
         entry.pathCtor = PathCtor;
     }
     withSavedContext(ctx, () => {
-        ctx.translate(
-            planeParams.origin.x + entry.anchorRe * planeParams.scale.x,
-            planeParams.origin.y - entry.anchorIm * planeParams.scale.y
-        );
+        ctx.translate(planeParams.origin.x, planeParams.origin.y);
         ctx.stroke(entry.path);
     });
 }
 
-function buildPreciseDescriptor(pointSet, planeParams, mappedTransform, map) {
-    const outputViewport = planeParams.preciseViewport && { ...planeParams.preciseViewport, width: planeParams.width, height: planeParams.height };
-    const mapOptions = mappedTransform ? planarMapOpts(mappedTransform, map) : nativeMapOptions(appState, { functionKey: 'identity', chainingEnabled: false, chainCount: 1 });
-    const isDots = pointSet.role === 'grid-dots';
-    const interacting = isViewportManipulating();
-    const curveOpts = { toleranceSq: interacting ? 1.0 : 0.25, maxDepth: interacting ? 6 : 10 };
-    if (pointSet.canvasPoints && zPlaneParams.preciseViewport) {
-        const inputViewport = { ...zPlaneParams.preciseViewport, width: zPlaneParams.width, height: zPlaneParams.height };
-        if (outputViewport) {
-            return isDots
-                ? { kind: 'precise-pixels', options: { mapOptions, inputViewport, outputViewport, mapPoints: !!mappedTransform }, pixels: pointSet.canvasPoints, isDots: true }
-                : { kind: 'precise-curve', options: { mapOptions, inputViewport, outputViewport, mapPoints: !!mappedTransform, pixels: pointSet.canvasPoints, ...curveOpts }, isDots: false };
-        }
-        if (mappedTransform) {
-            return isDots
-                ? { kind: 'precise-pixels-canvas', options: { mapOptions, inputViewport, outputOrigin: planeParams.origin, outputScale: planeParams.scale, mapPoints: true }, pixels: pointSet.canvasPoints, isDots: true }
-                : { kind: 'precise-curve', options: { mapOptions, inputViewport, outputOrigin: planeParams.origin, outputScale: planeParams.scale, mapPoints: true, pixels: pointSet.canvasPoints, ...curveOpts }, isDots: false };
-        }
-        return { kind: 'direct-canvas', points: pointSet.canvasPoints, isDots };
-    }
-    if (!outputViewport) return null;
-    return isDots
-        ? { kind: 'precise-values', options: { mapOptions, outputViewport, mapPoints: !!mappedTransform }, points: pointSet.points, isDots: true }
-        : { kind: 'precise-curve', options: { mapOptions, outputViewport, mapPoints: !!mappedTransform, points: pointSet.points, ...curveOpts }, isDots: false };
-}
-
-export function resolvePlanarTransformedFrame(planeParams, job) {
-    const pointSets = job?.pointSets;
-    const mappedTransform = job?.transformProfile;
-    if (!Array.isArray(pointSets) || !pointSets.length || !mappedTransform) return { ready: true, entries: [], isConstant: false, constantValue: null };
-    if (mappedTransform.isConstant) return { ready: true, entries: [], isConstant: true, constantValue: mappedTransform.constantValue };
-
-    const win = quantizedVisibleWindow(planeParams);
+function prepareNativeLinearGeometries(planeParams, mappedTransform, pointSets, startIndex, endIndex, map) {
+    const renderLimit = gridSafetyLimit(getRenderLimit(planeParams));
+    const jumpThresholdSq = getJumpThresholdSq(planeParams);
     const tuning = getTransformGridTuning();
-    const interacting = isViewportManipulating();
-    const cache = getGridCache(job.map.signature);
-    const entries = new Array(pointSets.length).fill(null);
+    const cache = getGridCache(mappedTransform);
     const missing = [];
-    const missingKeys = [];
-    const missingIndices = [];
-
-    for (let i = 0; i < pointSets.length; i++) {
+    const entries = new Map();
+    for (let i = startIndex; i < endIndex; i++) {
         const ps = pointSets[i];
-        if (!ps || !Array.isArray(ps.points) || !ps.points.length) continue;
-        if (planeParams.preciseViewport || (ps.canvasPoints && zPlaneParams.preciseViewport)) {
-            const desc = buildPreciseDescriptor(ps, planeParams, mappedTransform, job.map);
-            if (desc?.kind === 'direct-canvas') {
-                entries[i] = { kind: 'canvas', points: desc.points, isDots: desc.isDots };
-            } else if (desc) {
-                missing.push(desc);
-                missingKeys.push(null);
-                missingIndices.push(i);
-            }
-            continue;
-        }
-        if (ps.role === 'grid-dots') {
-            const k = `dots|${ps.points.length}|${ps.points[0]?.re}|${ps.points[0]?.im}|${ps.points[ps.points.length - 1]?.re}|${ps.points[ps.points.length - 1]?.im}`;
-            const hit = cache.get(k);
-            if (hit) entries[i] = hit;
-            else { missing.push({ kind: 'dots', points: ps.points }); missingKeys.push(k); missingIndices.push(i); }
-            continue;
-        }
-        if (ps.isLinear || LINEAR_ROLES.has(ps.role)) {
-            const ep = getPointSetEndpoints(ps);
-            if (!ep) continue;
-            const k = gridKey(ep.start, ep.end, tuning.outputSamples, planeParams, win, tuning.toleranceSq);
-            const hit = cache.get(k);
-            if (hit) entries[i] = hit;
-            else { missing.push({ kind: 'linear', start: ep.start, end: ep.end, sampleCount: tuning.outputSamples }); missingKeys.push(k); missingIndices.push(i); }
-            continue;
-        }
-        const k = polyKey(ps, ps.points, planeParams, win, tuning.toleranceSq);
-        const hit = cache.get(k);
-        if (hit) entries[i] = hit;
-        else { missing.push({ kind: 'polyline', points: ps.points }); missingKeys.push(k); missingIndices.push(i); }
+        if (!ps || !LINEAR_ROLES.has(ps.role) || !Array.isArray(ps.points)) continue;
+        const ep = getPointSetEndpoints(ps);
+        if (!ep) continue;
+        const key = gridKey(ep.start, ep.end, tuning.outputSamples, planeParams, renderLimit, jumpThresholdSq, tuning.toleranceSq);
+        const existing = cache.get(key);
+        if (existing) entries.set(i, existing);
+        else missing.push({ ...ep, sampleCount: tuning.outputSamples, key, index: i });
     }
-
-    if (!missing.length) return { ready: true, entries, isConstant: false, constantValue: null };
-
-    const mapOptions = planarMapOpts(mappedTransform, job.map);
-    const frameKey = [
-        job.map.signature, job.inputShape, pointSets.length,
-        win.visXMin, win.visXMax, win.visYMin, win.visYMax,
-        planeParams.scale.x, planeParams.scale.y, tuning.toleranceSq,
-        planeParams.preciseViewport?.centerRe, planeParams.preciseViewport?.centerIm, planeParams.preciseViewport?.zoomPower,
-        zPlaneParams.preciseViewport?.centerRe, zPlaneParams.preciseViewport?.centerIm, zPlaneParams.preciseViewport?.zoomPower,
-        missingKeys.map((k, idx) => k ?? `p${idx}`).join(';')
-    ].join('|');
-
-    const res = queryComputeChannel('planar-w', frameKey, 'buildPlanarFrame', [{
-        mapOptions, win,
-        scaleX: planeParams.scale.x, scaleY: planeParams.scale.y,
-        renderLimit: gridSafetyLimit(getRenderLimit(planeParams)),
-        jumpThresholdSq: getJumpThresholdSq(planeParams),
-        toleranceSq: tuning.toleranceSq,
-        maxSegmentSq: interacting ? 1024 : 64,
-        maxDepth: interacting ? 10 : 18,
-        hasBranchCuts: baseExpressionHasBranches(appState),
-        branchCutAngle: appState.branchCutAngle,
-        items: missing
-    }]);
-
-    if (!res.ready || !res.value) return { ready: false, entries: null, isConstant: false, constantValue: null };
-    if (res.value.isConstant) return { ready: true, entries: [], isConstant: true, constantValue: res.value.constantValue };
-
-    if (cache.size + missing.length >= 2048) cache.clear();
-    for (let k = 0; k < missingIndices.length; k++) {
-        const computed = res.value.results[k];
-        if (!computed) continue;
-        const entry = {
-            kind: computed.kind, points: computed.points,
-            isDots: Boolean(missing[k]?.isDots),
-            anchorRe: win.anchorRe, anchorIm: win.anchorIm,
-            path: null, pathCtor: null
-        };
-        if (missingKeys[k]) cache.set(missingKeys[k], entry);
-        entries[missingIndices[k]] = entry;
-    }
-    return { ready: true, entries, isConstant: false, constantValue: null };
-}
-
-export function drawResolvedPlanarFrame(ctx, planeParams, job, resolved) {
-    const ps = job.pointSets;
-    const colorOf = s => job.highlightContour && (s.role === 'shape-curve' || s.role === 'shape-arbitrary') ? COLOR_CAUCHY_CONTOUR_W : s.color;
-    const widthOf = s => job.highlightContour && (s.role === 'shape-curve' || s.role === 'shape-arbitrary') ? 3.5 : (s.lineWidth || LINE_WIDTH_NORMAL);
-    withSavedContext(ctx, () => {
-        roundStroke(ctx);
-        if (resolved.isConstant) {
-            const first = ps.find(c => c && colorOf(c));
-            if (first && isFiniteComplex(resolved.constantValue)) {
-                drawCircleMarker(ctx, mapToCanvasCoords(resolved.constantValue.re, resolved.constantValue.im, planeParams), 7, colorOf(first), 'rgba(255, 255, 255, 0.8)', 2);
-            }
-            return;
-        }
-        for (let i = 0; i < ps.length; i++) {
-            const entry = resolved.entries[i];
-            if (!entry) continue;
-            const color = colorOf(ps[i]), lw = widthOf(ps[i]);
-            if (color && lw) drawCachedEntry(ctx, planeParams, entry, color, lw);
-        }
-    });
-    if (appState.currentInputShape === 'line' && (appState.currentFunction === 'cos' || appState.currentFunction === 'sin')) {
-        withSavedContext(ctx, () => {
-            const f1 = mapToCanvasCoords(1, 0, planeParams), f2 = mapToCanvasCoords(-1, 0, planeParams);
-            drawCircleMarker(ctx, f1, 4, COLOR_FOCI);
-            drawCircleMarker(ctx, f2, 4, COLOR_FOCI);
-            ctx.font = "10px 'SF Pro Text',sans-serif"; ctx.textAlign = 'center'; ctx.fillStyle = getCanvasTextColor();
-            ctx.fillText('Foci: ±1', planeParams.origin.x, f1.y + (f1.y < 20 ? 15 : -10));
+    if (missing.length) {
+        const geoms = buildNativePlanarLines({
+            map: planarMapOpts(mappedTransform, map),
+            lines: missing, scaleX: planeParams.scale.x, scaleY: planeParams.scale.y,
+            renderLimit, jumpThresholdSq, toleranceSq: tuning.toleranceSq,
+            hasBranchCuts: baseExpressionHasBranches(appState) || appState.currentFunction === 'power',
+            branchCutAngle: appState.branchCutAngle
+        });
+        if (cache.size + geoms.length >= 2048) cache.clear();
+        geoms.forEach((pts, idx) => {
+            const entry = { points: pts, path: null, pathCtor: null };
+            cache.set(missing[idx].key, entry);
+            entries.set(missing[idx].index, entry);
         });
     }
+    return entries;
+}
+
+function preciseMappedGeometry(pointSet, planeParams, mappedTransform, map) {
+    const outputViewport = planeParams.preciseViewport && { ...planeParams.preciseViewport, width: planeParams.width, height: planeParams.height };
+    const mapOptions = mappedTransform ? planarMapOpts(mappedTransform, map) : nativeMapOptions(appState, { functionKey: 'identity', chainingEnabled: false, chainCount: 1 });
+    if (pointSet.canvasPoints && zPlaneParams.preciseViewport) {
+        const inputViewport = { ...zPlaneParams.preciseViewport, width: zPlaneParams.width, height: zPlaneParams.height };
+        if (outputViewport) return projectNativePrecisePixels({ mapOptions, inputViewport, outputViewport, mapPoints: !!mappedTransform }, pointSet.canvasPoints);
+        if (mappedTransform) return projectNativePrecisePixelsToCanvas({ mapOptions, inputViewport, outputOrigin: planeParams.origin, outputScale: planeParams.scale, mapPoints: true }, pointSet.canvasPoints);
+        return pointSet.canvasPoints;
+    }
+    return outputViewport ? projectNativeValuesToPrecise({ mapOptions, outputViewport, mapPoints: !!mappedTransform }, pointSet.points) : null;
 }
 
 export function drawComplexLineSetOnPlane(ctx, planeParams, points) {
     if (Array.isArray(points)) strokeComplexArrayOnPlane(ctx, planeParams, points);
 }
 
+export function drawPlanarTransformedLine(ctx, planeParams, mappedTransform, zPts, col, map = null) {
+    if (!Array.isArray(zPts) || !zPts.length || !mappedTransform || !hasFastMap(planeParams)) return;
+    const interacting = isViewportManipulating();
+    const heavy = appState.chainingEnabled && appState.chainCount > 8;
+    const geometry = buildNativePlanarPolyline({
+        map: planarMapOpts(mappedTransform, map), points: zPts,
+        originX: planeParams.origin.x, originY: planeParams.origin.y,
+        scaleX: planeParams.scale.x, scaleY: planeParams.scale.y,
+        renderLimit: getRenderLimit(planeParams), jumpThresholdSq: getJumpThresholdSq(planeParams),
+        toleranceSq: interacting ? 1 : 0.001, maxSegmentSq: interacting ? 1296 : 16,
+        maxDepth: ((interacting && heavy) || (appState.chainingEnabled && appState.chainCount > 25)) ? 0 : (interacting ? 4 : 16),
+        hasBranchCuts: baseExpressionHasBranches(appState) || appState.currentFunction === 'power',
+        branchCutAngle: appState.branchCutAngle
+    });
+    roundStroke(ctx, col);
+    ctx.stroke(buildPairPath2D(getPathCtor(ctx), geometry));
+}
+
 export function drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, options = {}) {
     if (!Array.isArray(pointSets) || !pointSets.length) return;
     const colorOf = options.colorResolver || (ps => ps.color);
     const widthOf = options.lineWidthResolver || (ps => ps.lineWidth || LINE_WIDTH_NORMAL);
+    const prepare = options.preparePointSet || (ps => ps);
+    const mappedTransform = options.transformProfile || (options.transformFunc ? getMappedTransformProfile(appState.currentFunction, options.transformFunc) : null);
     const startIndex = clamp(Math.floor(options.startIndex === undefined ? 0 : requireFiniteNumber(options.startIndex, 'Point-set start index')), 0, pointSets.length);
     const endIndex = clamp(Math.floor(options.endIndex === undefined ? pointSets.length : requireFiniteNumber(options.endIndex, 'Point-set end index')), startIndex, pointSets.length);
+    const linearEntries = mappedTransform && !mappedTransform.isConstant
+        ? prepareNativeLinearGeometries(planeParams, mappedTransform, pointSets, startIndex, endIndex, options.map)
+        : null;
 
     withSavedContext(ctx, () => {
         roundStroke(ctx);
         if (options.lineDash && ctx.setLineDash) ctx.setLineDash(options.lineDash);
         if (options.globalAlpha !== undefined) ctx.globalAlpha = options.globalAlpha;
 
+        if (mappedTransform?.isConstant) {
+            const first = pointSets.find(c => c && colorOf(c));
+            if (!first) throw new Error('Constant-map rendering requires a visible point-set color.');
+            const w = mappedTransform.constantValue;
+            if (isFiniteComplex(w)) drawCircleMarker(ctx, mapToCanvasCoords(w.re, w.im, planeParams), 7, colorOf(first), 'rgba(255, 255, 255, 0.8)', 2);
+            return;
+        }
+
         for (let i = startIndex; i < endIndex; i++) {
-            const ps = pointSets[i];
-            if (!ps) continue;
-            const color = colorOf(ps), lw = widthOf(ps);
-            if (!color || !lw) continue;
-            ctx.lineWidth = lw;
-            if (ps.canvasPoints && zPlaneParams.preciseViewport) {
-                if (ps.role === 'grid-dots') {
+            const src = pointSets[i];
+            const precise = src && (planeParams.preciseViewport || (mappedTransform && src.canvasPoints && zPlaneParams.preciseViewport))
+                ? preciseMappedGeometry(src, planeParams, mappedTransform, options.map) : null;
+            if (precise) {
+                const color = colorOf(src), lw = widthOf(src);
+                if (!color || !lw) continue;
+                ctx.lineWidth = lw; ctx.strokeStyle = color;
+                if (src.role === 'grid-dots') {
                     ctx.fillStyle = color;
                     const r = Math.max(1.5, lw * 0.75);
-                    for (let k = 0; k < ps.canvasPoints.length; k += 2) {
-                        if (!Number.isFinite(ps.canvasPoints[k]) || !Number.isFinite(ps.canvasPoints[k + 1])) continue;
-                        ctx.beginPath(); ctx.arc(ps.canvasPoints[k], ps.canvasPoints[k + 1], r, 0, TWO_PI); ctx.fill();
+                    for (let k = 0; k < precise.length; k += 2) {
+                        if (!Number.isFinite(precise[k]) || !Number.isFinite(precise[k + 1])) continue;
+                        ctx.beginPath(); ctx.arc(precise[k], precise[k + 1], r, 0, TWO_PI); ctx.fill();
                     }
                 } else {
-                    ctx.strokeStyle = color;
-                    ctx.beginPath(); if (appendPairsToTarget(ctx, ps.canvasPoints)) ctx.stroke();
+                    ctx.beginPath(); if (appendPairsToTarget(ctx, precise)) ctx.stroke();
                 }
                 continue;
             }
-            if (!Array.isArray(ps.points)) continue;
+            if (linearEntries?.has(i)) {
+                const color = colorOf(src), lw = widthOf(src);
+                if (color && lw) { ctx.lineWidth = lw; drawCachedGridGeometry(ctx, planeParams, linearEntries.get(i), color); }
+                continue;
+            }
+
+            const ps = prepare(src, options.transformFunc, planeParams);
+            if (!ps || !Array.isArray(ps.points)) continue;
+            const color = colorOf(ps), lw = widthOf(ps);
+            if (!color || !lw) continue;
+            ctx.lineWidth = lw;
+
             if (ps.role === 'grid-dots') {
                 ctx.fillStyle = color;
                 const r = Math.max(1.5, lw * 0.75);
-                for (const m of ps.points) {
+                const pts = mappedTransform ? evaluateNativePoints(nativeOptionsForActiveMap(options.map), ps.points).values : ps.points;
+                for (const m of pts) {
                     if (!isFiniteComplex(m)) continue;
                     const cp = mapToCanvasCoords(m.re, m.im, planeParams);
                     ctx.beginPath(); ctx.arc(cp.x, cp.y, r, 0, TWO_PI); ctx.fill();
                 }
+            } else if (mappedTransform) {
+                drawPlanarTransformedLine(ctx, planeParams, mappedTransform, ps.points, color, options.map);
             } else {
                 ctx.strokeStyle = color;
                 strokeComplexArrayOnPlane(ctx, planeParams, ps.points);
@@ -423,44 +312,49 @@ export function drawStreamlinesOnZPlane(ctx, planeParams, state, map, options = 
     const vp = requireVisibleViewport(planeParams);
     const [xMin, xMax] = vp.currentVisXRange, [yMin, yMax] = vp.currentVisYRange;
     const progressKey = options?.cacheKey || [
-        map.signature, state.vectorFieldFunction,
+        state.currentFunction, state.vectorFieldFunction,
         requireFiniteNumber(state.streamlineStepSize, 'Streamline step size'),
         requireFiniteNumber(state.streamlineMaxLength, 'Streamline maximum length'),
         requireFiniteNumber(state.streamlineSeedDensityFactor, 'Streamline seed-density factor'),
         xMin, xMax, yMin, yMax, planeParams.width, planeParams.height
     ].join('|');
-
-    const rows = Math.max(2, Math.floor(Math.min(40, requireFiniteNumber(state.gridDensity * state.streamlineSeedDensityFactor, 'Streamline seed density'))));
-    const seeds = [];
-    for (let r = 0; r <= rows; r++) {
-        const y = yMin + (r / rows) * (yMax - yMin);
-        for (let c = 0; c <= rows; c++) seeds.push({ x: xMin + (c / rows) * (xMax - xMin), y });
+    if (options?.fresh || streamlineProgress.key !== progressKey) {
+        streamlineProgress.key = progressKey;
+        streamlineProgress.nextSeedOffset = 0;
     }
-    const viewSpan = Math.max(xMax - xMin, yMax - yMin);
-    const res = queryComputeChannel('z-flow', `stream|${progressKey}`, 'traceNativeStreamlines', [{
-        map: nativeOptionsForActiveMap(map),
-        seeds, xRange: [xMin, xMax], yRange: [yMin, yMax],
-        stepSize: state.streamlineStepSize * viewSpan * 0.1,
-        maxSteps: state.streamlineMaxLength,
-        inverse: state.vectorFieldFunction === '1/f(z)'
-    }]);
-    if (!res.ready || !res.value) return false;
 
-    options?.onReadyClear?.();
-    const magRange = Math.max(EPS, STREAMLINE_COLOR_MAX_MAG - STREAMLINE_COLOR_MIN_MAG);
-    const buckets = Array.from({ length: STREAMLINE_COLOR_BUCKETS + 1 }, () => []);
-    for (const path of res.value) {
-        if (!Array.isArray(path) || path.length < 2) continue;
-        for (let k = 0; k < path.length - 1; k++) {
-            const a = mapToCanvasCoords(path[k].x, path[k].y, planeParams);
-            const b = mapToCanvasCoords(path[k + 1].x, path[k + 1].y, planeParams);
-            if (isFinitePt(a) && isFinitePt(b)) {
-                buckets[Math.round(clamp((path[k].magnitude - STREAMLINE_COLOR_MIN_MAG) / magRange, 0, 1) * STREAMLINE_COLOR_BUCKETS)].push(a.x, a.y, b.x, b.y);
-            }
-        }
-    }
+    let completed = true;
     withSavedContext(ctx, () => {
         roundStroke(ctx, undefined, state.streamlineThickness);
+        const rows = Math.max(2, Math.floor(Math.min(40, requireFiniteNumber(state.gridDensity * state.streamlineSeedDensityFactor, 'Streamline seed density'))));
+        const seeds = [];
+        for (let r = 0; r <= rows; r++) {
+            const y = yMin + (r / rows) * (yMax - yMin);
+            for (let c = 0; c <= rows; c++) seeds.push(xMin + (c / rows) * (xMax - xMin), y);
+        }
+
+        const startOff = Math.min(streamlineProgress.nextSeedOffset, Math.max(0, seeds.length - (seeds.length % 2)));
+        const maxSteps = Math.min(STREAMLINE_MAX_STEPS, state.streamlineMaxLength);
+        const pathBudget = Math.max(1, Math.floor((isInteracting() ? 3500 : 12000) / Math.max(1, maxSteps)));
+        const endOff = Math.min(seeds.length, startOff + pathBudget * 2);
+        const batch = [];
+        for (let o = startOff; o < endOff; o += 2) batch.push({ x: seeds[o], y: seeds[o + 1] });
+
+        const magRange = Math.max(EPS, STREAMLINE_COLOR_MAX_MAG - STREAMLINE_COLOR_MIN_MAG);
+        const buckets = Array.from({ length: STREAMLINE_COLOR_BUCKETS + 1 }, () => []);
+        for (const path of traceStreamlines(batch, nativeOptionsForActiveMap(map), planeParams, state, { maxSteps })) {
+            if (!Array.isArray(path) || path.length < 2) continue;
+            for (let k = 0; k < path.length - 1; k++) {
+                const a = mapToCanvasCoords(path[k].x, path[k].y, planeParams);
+                const b = mapToCanvasCoords(path[k + 1].x, path[k + 1].y, planeParams);
+                if (isFinitePt(a) && isFinitePt(b)) {
+                    buckets[Math.round(clamp((path[k].magnitude - STREAMLINE_COLOR_MIN_MAG) / magRange, 0, 1) * STREAMLINE_COLOR_BUCKETS)].push(a.x, a.y, b.x, b.y);
+                }
+            }
+        }
+        streamlineProgress.nextSeedOffset = endOff;
+        if (endOff < seeds.length) completed = false;
+
         buckets.forEach((segs, idx) => {
             if (!segs.length) return;
             ctx.strokeStyle = getStreamlineColorByMagnitude(STREAMLINE_COLOR_MIN_MAG + (idx / STREAMLINE_COLOR_BUCKETS) * magRange);
@@ -469,22 +363,26 @@ export function drawStreamlinesOnZPlane(ctx, planeParams, state, map, options = 
             ctx.stroke();
         });
     });
-    return true;
+
+    if (!completed && !streamlineProgress.redrawScheduled) {
+        streamlineProgress.redrawScheduled = true;
+        const req = () => { streamlineProgress.redrawScheduled = false; requestUiRedraw(); };
+        typeof setTimeout === 'function' ? setTimeout(req, 0) : req();
+    }
+    return completed;
 }
 
 export function drawPlanarInputShape(ctx, planeParams) {
     const shape = appState.currentInputShape;
     if (isMediaInputShape(shape)) return drawRasterWithWebGL(ctx, planeParams, false, null, getActiveMediaRaster());
     const generated = generateCurrentInputShapePointSets(planeParams, { currentFunction: appState.currentFunction, zetaContinuationEnabled: appState.zetaContinuationEnabled });
-    const pointSets = appState.graphViewEnabled && appState.graphFullGridEnabled ? filterGraphFullGridPointSets(generated) : generated;
+    const pointSets = appState.graphFullGridEnabled ? filterGraphFullGridPointSets(generated) : generated;
     const highlight = appState.cauchyIntegralModeEnabled && (shape === 'circle' || shape === 'arbitrary');
     drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, {
         colorResolver: ps => highlight && (ps.role === 'shape-curve' || ps.role === 'shape-arbitrary') ? COLOR_CAUCHY_CONTOUR_Z : ps.color,
         lineWidthResolver: ps => highlight && (ps.role === 'shape-curve' || ps.role === 'shape-arbitrary') ? 3.5 : (ps.lineWidth || LINE_WIDTH_NORMAL)
     });
 }
-
-const particleStepState = { gen: 0, lastAppliedGen: -1 };
 
 export function updateAndDrawParticles(ctx, planeParams, state, map, timestamp = null) {
     if (!state.particleAnimationEnabled) {
@@ -508,41 +406,27 @@ export function updateAndDrawParticles(ctx, planeParams, state, map, timestamp =
     const dist = requireFiniteNumber(state.particleSpeed, 'Particle speed') * viewSpan * 0.1 * PARTICLE_REF_FPS * dt;
     const maxLife = Math.max(0, requireFiniteNumber(state.particleMaxLifetime, 'Particle maximum lifetime')) / PARTICLE_REF_FPS;
     const fast = hasFastMap(planeParams);
-
-    if (dist > 0 && particles.length) {
-        const key = `pt|${particleStepState.gen}|${map.signature}|${state.vectorFieldFunction}`;
-        const res = queryComputeChannel('particles', key, 'traceNativeStreamlines', [{
-            map: nativeOptionsForActiveMap(map),
-            seeds: particles.map(p => ({ x: p.x, y: p.y })),
-            xRange: [minX, maxX], yRange: [minY, maxY],
-            stepSize: dist, maxSteps: 2,
-            inverse: state.vectorFieldFunction === '1/f(z)'
-        }], { onReady: null });
-        if (res.ready && res.value && particleStepState.lastAppliedGen !== particleStepState.gen) {
-            particleStepState.lastAppliedGen = particleStepState.gen;
-            particleStepState.gen++;
-            const paths = res.value;
-            particles.forEach((p, i) => {
-                p.lifetime = requireFiniteNumber(p.lifetime, 'Particle lifetime') + dt;
-                const alive = Array.isArray(paths[i]) && paths[i].length >= 2;
-                if (alive) { p.x = paths[i][1].x; p.y = paths[i][1].y; }
-                if (!alive || p.lifetime > maxLife || p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
-                    p.x = minX + Math.random() * spanX; p.y = minY + Math.random() * spanY; p.lifetime = 0;
-                }
-            });
-        }
-    }
+    const paths = dist > 0 ? traceStreamlines(
+        particles.map(p => ({ x: p.x, y: p.y })), nativeOptionsForActiveMap(map), planeParams,
+        { ...state, streamlineStepSize: dist / viewSpan / 0.1, streamlineMaxLength: 2 }, { maxSteps: 2 }
+    ) : particles.map(() => []);
 
     withSavedContext(ctx, () => {
         ctx.fillStyle = COLOR_PARTICLE;
         ctx.beginPath();
-        for (const p of particles) {
+        particles.forEach((p, i) => {
+            p.lifetime = requireFiniteNumber(p.lifetime, 'Particle lifetime') + dt;
+            const alive = paths[i].length >= 2;
+            if (alive) { p.x = paths[i][1].x; p.y = paths[i][1].y; }
+            if (!alive || p.lifetime > maxLife || p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+                p.x = minX + Math.random() * spanX; p.y = minY + Math.random() * spanY; p.lifetime = 0;
+            }
             const cp = toCanvasXY(p.x, p.y, planeParams, fast);
             if (cp.x >= 0 && cp.x <= planeParams.width && cp.y >= 0 && cp.y <= planeParams.height) {
                 ctx.moveTo(cp.x + PARTICLE_RADIUS, cp.y);
                 ctx.arc(cp.x, cp.y, PARTICLE_RADIUS, 0, TWO_PI);
             }
-        }
+        });
         ctx.fill();
     });
 }
@@ -636,8 +520,19 @@ export function drawPlanarTransformedShape(ctx, planeParams, map, options = {}) 
     if (typeof map?.evaluate !== 'function') throw new Error('Transformed planar rendering requires an active native map.');
     const job = options.renderJob || createPlanarTransformedShapeRenderJob(map);
     let rendered = true;
-    if (options.includeGeometry !== false && isMediaInputShape(job.inputShape)) {
-        rendered = drawRasterWithWebGL(ctx, planeParams, true, map, getActiveMediaRaster());
+    if (options.includeGeometry !== false) {
+        if (isMediaInputShape(job.inputShape)) {
+            rendered = drawRasterWithWebGL(ctx, planeParams, true, map, getActiveMediaRaster());
+        } else {
+            const ps = job.pointSets;
+            const startIndex = clamp(Math.floor(options.startIndex === undefined ? 0 : requireFiniteNumber(options.startIndex, 'Transformed-shape start index')), 0, ps.length);
+            const endIndex = clamp(Math.floor(options.endIndex === undefined ? ps.length : requireFiniteNumber(options.endIndex, 'Transformed-shape end index')), startIndex, ps.length);
+            drawPointSetCollectionOnPlane(ctx, planeParams, ps, {
+                transformFunc: job.transformFunc, transformProfile: job.transformProfile, map, startIndex, endIndex,
+                colorResolver: s => job.highlightContour && (s.role === 'shape-curve' || s.role === 'shape-arbitrary') ? COLOR_CAUCHY_CONTOUR_W : s.color,
+                lineWidthResolver: s => job.highlightContour && (s.role === 'shape-curve' || s.role === 'shape-arbitrary') ? 3.5 : (s.lineWidth || LINE_WIDTH_NORMAL)
+            });
+        }
     }
     if (options.includeOverlays !== false && appState.currentInputShape === 'line' && (appState.currentFunction === 'cos' || appState.currentFunction === 'sin')) {
         withSavedContext(ctx, () => {
@@ -652,19 +547,12 @@ export function drawPlanarTransformedShape(ctx, planeParams, map, options = {}) 
 }
 
 export function drawPlanarTransformedProbe(ctx, planeParams, map) {
-    if (!isFiniteComplex(appState.probeZ)) return;
-    const nb = probeNeighborhoodCircle(appState.probeZ, appState.probeNeighborhoodSize);
-    const cross = probeCrosshair(appState.probeZ, appState.probeNeighborhoodSize / PROBE_CROSSHAIR_SIZE_FACTOR);
-    const probeKey = `${map.signature}|${appState.probeZ.re}|${appState.probeZ.im}|${appState.probeNeighborhoodSize}`;
-    const res = queryComputeChannel('probe', probeKey, 'evaluateNativePoints', [
-        nativeOptionsForActiveMap(map), [appState.probeZ, ...nb, ...cross]
-    ]);
-    const mapped = res.value?.values;
-    const valid = res.value?.valid;
-    if (!mapped || !valid) return;
     withSavedContext(ctx, () => {
         const limit = getRenderLimit(planeParams);
-        if (valid[0] && isFiniteComplex(mapped[0])) drawCircleMarker(ctx, mapToCanvasCoords(mapped[0].re, mapped[0].im, planeParams), 5, COLOR_PROBE_MARKER);
+        const nb = probeNeighborhoodCircle(appState.probeZ, appState.probeNeighborhoodSize);
+        const cross = probeCrosshair(appState.probeZ, appState.probeNeighborhoodSize / PROBE_CROSSHAIR_SIZE_FACTOR);
+        const mapped = evaluateNativePoints(nativeOptionsForActiveMap(map), [appState.probeZ, ...nb, ...cross]).values;
+        if (isFiniteComplex(mapped[0])) drawCircleMarker(ctx, mapToCanvasCoords(mapped[0].re, mapped[0].im, planeParams), 5, COLOR_PROBE_MARKER);
 
         roundStroke(ctx, COLOR_PROBE_NEIGHBORHOOD, 1.5);
         const fast = hasFastMap(planeParams);
@@ -672,7 +560,7 @@ export function drawPlanarTransformedProbe(ctx, planeParams, map) {
         ctx.beginPath();
         for (let i = 1; i <= nb.length; i++) {
             const w = mapped[i];
-            if (!valid[i] || !isFiniteComplex(w) || Math.abs(w.re) > limit || Math.abs(w.im) > limit) {
+            if (!isFiniteComplex(w) || Math.abs(w.re) > limit || Math.abs(w.im) > limit) {
                 if (open) { ctx.stroke(); ctx.beginPath(); open = false; }
                 broken = true;
                 continue;
@@ -685,8 +573,8 @@ export function drawPlanarTransformedProbe(ctx, planeParams, map) {
 
         const off = 1 + nb.length;
         roundStroke(ctx, undefined, 2);
-        if (valid[off] && valid[off + 1]) drawProbeSegment(ctx, planeParams, mapped[off], mapped[off + 1], COLOR_PROBE_CONFORMAL_LINE_W_H);
-        if (valid[off + 2] && valid[off + 3]) drawProbeSegment(ctx, planeParams, mapped[off + 2], mapped[off + 3], COLOR_PROBE_CONFORMAL_LINE_W_V);
+        drawProbeSegment(ctx, planeParams, mapped[off], mapped[off + 1], COLOR_PROBE_CONFORMAL_LINE_W_H);
+        drawProbeSegment(ctx, planeParams, mapped[off + 2], mapped[off + 3], COLOR_PROBE_CONFORMAL_LINE_W_V);
     });
 }
 
@@ -717,7 +605,7 @@ export function drawConformalIndicatrices(ctx, planeParams, indicatrices, view) 
     });
 }
 
-export function drawZPlaneVectorField(ctx, planeParams, map, options = null) {
+export function drawZPlaneVectorField(ctx, planeParams, map) {
     const vp = requireVisibleViewport(planeParams);
     const density = clamp(Math.floor(requireFiniteNumber(appState.gridDensity, 'Vector-field density') * 0.75), 5, 25);
     const arrowScale = requireFiniteNumber(appState.vectorFieldScale, 'Vector-field arrow scale');
@@ -727,14 +615,10 @@ export function drawZPlaneVectorField(ctx, planeParams, map, options = null) {
     const cell = Math.min(planeParams.width / density, planeParams.height / density);
     const len = cell * 0.38 * arrowScale, head = cell * headSize * 0.04;
     const fast = hasFastMap(planeParams);
-    const vfKey = `vf|${map.signature}|${appState.vectorFieldFunction}|${density}|${vp.currentVisXRange.join(',')}|${vp.currentVisYRange.join(',')}`;
-    const res = queryComputeChannel('z-flow', vfKey, 'buildNativeVectorField', [{
+    const vectors = buildNativeVectorField({
         map: nativeOptionsForActiveMap(map), xRange: vp.currentVisXRange, yRange: vp.currentVisYRange,
         density, inverse: appState.vectorFieldFunction === '1/f(z)'
-    }]);
-    if (!res.ready || !res.value) return false;
-    options?.onReadyClear?.();
-    const vectors = res.value;
+    });
 
     withSavedContext(ctx, () => {
         roundStroke(ctx, undefined, thickness);
@@ -758,5 +642,4 @@ export function drawZPlaneVectorField(ctx, planeParams, map, options = null) {
             ctx.closePath(); ctx.fill();
         }
     });
-    return true;
 }

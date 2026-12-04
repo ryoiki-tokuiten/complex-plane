@@ -91,22 +91,6 @@ async function pasteZPlaneCoordinates(rawText, p = zPlaneParams) {
 const panelSubmenu = panel => [{ type: 'custom', panel }];
 const checkItem = (id, label, checked, onClick, extra = {}) => ({ id, label, type: 'checkbox', checked: Boolean(checked), onClick, ...extra });
 
-function toggleDomainColoring() {
-    state.domainColoringEnabled = !state.domainColoringEnabled;
-    if (state.domainColoringEnabled) {
-        if (state.manifold3dViewEnabled) Object.assign(state, { manifold3dViewEnabled: false, manifoldTransformationEnabled: false });
-        if (state.currentInputShape !== 'empty_grid') {
-            if (state.currentInputShape === 'media' && state.videoIsPlaying) pauseUploadedVideoPlayback();
-            state.currentInputShape = 'empty_grid';
-        }
-    }
-    requestDomainRedraw(true);
-    requestUiRedraw();
-}
-
-const toggleDeriv = () => { state.mapPresentation = state.mapPresentation === 'derivative' ? 'function' : 'derivative'; requestDomainRedraw(); };
-const toggleTaylor = () => { state.taylorSeriesEnabled = !state.taylorSeriesEnabled; requestDomainRedraw(true); };
-
 function toggleGraphView() {
     if (!isGraphViewSupported(state.currentInputShape)) return;
     const next = !state.graphViewEnabled && !state.laplaceModeEnabled;
@@ -144,15 +128,18 @@ function getVectorFieldSubmenu() {
         requestDomainRedraw(true); requestUiRedraw();
     };
     return [
-        checkItem('vector_field_sub_item', 'Vector field', state.vectorFieldEnabled, toggle('vectorFieldEnabled', 'streamlineFlowEnabled'), { keepOpenOnClick: true }),
+        checkItem('vector_field_sub_item', 'Vector Field', state.vectorFieldEnabled, toggle('vectorFieldEnabled', 'streamlineFlowEnabled'), { keepOpenOnClick: true }),
         checkItem('streamlines_sub_item', 'Streamlines', state.streamlineFlowEnabled, toggle('streamlineFlowEnabled', 'vectorFieldEnabled'), { keepOpenOnClick: true }),
-        checkItem('particle_motion_sub_item', 'Particle motion', state.particleAnimationEnabled, () => {
+        checkItem('particle_motion_sub_item', 'Particle Motion', state.particleAnimationEnabled, () => {
             state.particleAnimationEnabled = !state.particleAnimationEnabled;
             if (state.particleAnimationEnabled && !state.vectorFieldEnabled && !state.streamlineFlowEnabled) state.vectorFieldEnabled = true;
             requestDomainRedraw(true); requestUiRedraw();
         }, { keepOpenOnClick: true })
     ];
 }
+
+const toggleDeriv = () => { state.mapPresentation = state.mapPresentation === 'derivative' ? 'function' : 'derivative'; requestDomainRedraw(); };
+const toggleTaylor = () => { state.taylorSeriesEnabled = !state.taylorSeriesEnabled; requestDomainRedraw(true); };
 
 export function getZPlaneMenuItems() {
     if (state.laplaceModeEnabled) return null;
@@ -162,47 +149,54 @@ export function getZPlaneMenuItems() {
     };
     const items = [
         {
-            id: 'download_image_z', label: 'Download PNG', icon: 'download', type: 'action',
+            id: 'download_image_z', label: 'Download Image', icon: 'download', type: 'action',
             onClick: () => {
                 const domain = context.zDomainColorCanvas;
                 downloadCanvasImage(domain && !domain.hidden ? composeCanvasLayers([domain, context.zCanvas]) : context.zCanvas, 'z-plane.png');
             }
         },
         { type: 'divider' },
-        checkItem('domain_coloring_z', 'Domain coloring', state.domainColoringEnabled, toggleDomainColoring, { children: panelSubmenu('domain') }),
+        checkItem('domain_coloring_z', 'Domain Coloring', state.domainColoringEnabled, () => {
+            state.domainColoringEnabled = !state.domainColoringEnabled;
+            if (state.domainColoringEnabled) {
+                if (state.manifold3dViewEnabled) Object.assign(state, { manifold3dViewEnabled: false, manifoldTransformationEnabled: false });
+                if (state.currentInputShape !== 'empty_grid') clearToEmpty();
+            }
+            requestDomainRedraw(true); requestUiRedraw();
+        }, { children: panelSubmenu('domain') }),
         {
             id: 'analysis_z', label: 'Analysis', type: 'menuitem',
             children: [
-                checkItem('show_zeros_poles', 'Zeros & poles', state.showZerosPoles, () => { state.showZerosPoles = !state.showZerosPoles; requestUiRedraw(); }),
-                checkItem('show_critical_points', 'Critical points', state.showCriticalPoints, () => { state.showCriticalPoints = !state.showCriticalPoints; requestUiRedraw(); }),
-                checkItem('cauchy_integral', 'Cauchy integral', state.cauchyIntegralModeEnabled, () => { state.cauchyIntegralModeEnabled = !state.cauchyIntegralModeEnabled; requestUiRedraw(); }),
-                checkItem('conformal_grid', 'Conformal grid', state.conformalGridEnabled, () => {
+                checkItem('show_zeros_poles', 'Show zeroes & poles', state.showZerosPoles, () => { state.showZerosPoles = !state.showZerosPoles; requestUiRedraw(); }),
+                checkItem('show_critical_points', 'Show critical points', state.showCriticalPoints, () => { state.showCriticalPoints = !state.showCriticalPoints; requestUiRedraw(); }),
+                checkItem('cauchy_integral', 'Cauchy Integral', state.cauchyIntegralModeEnabled, () => { state.cauchyIntegralModeEnabled = !state.cauchyIntegralModeEnabled; requestUiRedraw(); }),
+                checkItem('conformal_grid', 'Conformal Grid', state.conformalGridEnabled, () => {
                     state.conformalGridEnabled = !state.conformalGridEnabled;
                     if (state.conformalGridEnabled) { clearToEmpty(); fitConformalGridOutputViewport(); }
                     requestUiRedraw();
                 }),
                 { type: 'divider' },
-                { id: 'copy_current_coordinates_z', label: 'Copy coordinates', type: 'action', onClick: () => copyCurrentZPlaneCoordinates() },
-                { id: 'paste_coordinates_z', label: 'Paste coordinates', type: 'action', onClick: () => { void pasteZPlaneCoordinates(); } }
+                { id: 'copy_current_coordinates_z', label: 'Copy current co-ordinates', type: 'action', onClick: () => copyCurrentZPlaneCoordinates() },
+                { id: 'paste_coordinates_z', label: 'Paste co-ordinates', type: 'action', onClick: () => { void pasteZPlaneCoordinates(); } }
             ]
         }
     ];
     if (state.domainColoringEnabled) {
         items.push(
             checkItem('show_derivative_z', 'Show derivative', state.mapPresentation === 'derivative', toggleDeriv),
-            checkItem('taylor_series_z', 'Taylor series', state.taylorSeriesEnabled, toggleTaylor, { children: panelSubmenu('taylor') })
+            checkItem('taylor_series_z', 'Taylor Series', state.taylorSeriesEnabled, toggleTaylor, { children: panelSubmenu('taylor') })
         );
     }
     const anyFlow = state.vectorFieldEnabled || state.streamlineFlowEnabled || state.particleAnimationEnabled;
     items.push(
-        checkItem('vector_field_z', 'Vector field', anyFlow, () => {
+        checkItem('vector_field_z', 'Vector Field', anyFlow, () => {
             Object.assign(state, anyFlow
                 ? { vectorFieldEnabled: false, streamlineFlowEnabled: false, particleAnimationEnabled: false }
                 : { vectorFieldEnabled: true, streamlineFlowEnabled: false });
             requestDomainRedraw(true); requestUiRedraw();
         }, { getSubmenu: getVectorFieldSubmenu }),
-        checkItem('take_radial_steps', 'Radial steps', state.radialDiscreteStepsEnabled, () => { state.radialDiscreteStepsEnabled = !state.radialDiscreteStepsEnabled; requestDomainRedraw(); }),
-        checkItem('dynamic_plotting_z', 'Dynamic plotting', state.dynamicPlotting?.enabled, () => {
+        checkItem('take_radial_steps', 'Take radial steps', state.radialDiscreteStepsEnabled, () => { state.radialDiscreteStepsEnabled = !state.radialDiscreteStepsEnabled; requestDomainRedraw(); }),
+        checkItem('dynamic_plotting_z', 'Dynamic Plotting', state.dynamicPlotting?.enabled, () => {
             const next = !state.dynamicPlotting?.enabled;
             updateDynamicPlotting(d => { d.enabled = next; if (!next) d.playback.playing = false; }, { preservePreset: true });
         })
@@ -215,22 +209,22 @@ export function getWPlaneMenuItems() {
     const graphOk = isGraphViewSupported(state.currentInputShape);
     const fullGridOk = isFullGridPerspectiveSupported(state.currentInputShape);
     return [
-        { id: 'download_image_w', label: 'Download PNG', icon: 'download', type: 'action', onClick: () => downloadCanvasImage(context.wCanvas, 'w-plane.png') },
+        { id: 'download_image_w', label: 'Download Image', icon: 'download', type: 'action', onClick: () => downloadCanvasImage(context.wCanvas, 'w-plane.png') },
         { type: 'divider' },
-        checkItem('show_derivative_w', 'Show derivative', state.mapPresentation === 'derivative', toggleDeriv),
-        checkItem('taylor_series_w', 'Taylor series', state.taylorSeriesEnabled, toggleTaylor, { children: panelSubmenu('taylor') }),
-        checkItem('inverse_preimage_explorer_w', 'Preimage explorer', state.preimageExplorerEnabled, () => {
+        checkItem('show_derivative_w', 'Show Derivative', state.mapPresentation === 'derivative', toggleDeriv),
+        checkItem('taylor_series_w', 'Taylor Series', state.taylorSeriesEnabled, toggleTaylor, { children: panelSubmenu('taylor') }),
+        checkItem('inverse_preimage_explorer_w', 'Inverse / Preimage Explorer', state.preimageExplorerEnabled, () => {
             state.preimageExplorerEnabled = !state.preimageExplorerEnabled;
             if (!state.preimageExplorerEnabled) Object.assign(state, { preimageTarget: null, preimageRoots: [], preimageStatus: '' });
             requestUiRedraw();
         }),
-        checkItem('show_folds_3d', '3D folds', state.foldSurface3dEnabled, () => {
+        checkItem('show_folds_3d', 'Show folds in 3d', state.foldSurface3dEnabled, () => {
             state.foldSurface3dEnabled = !state.foldSurface3dEnabled;
             if (state.foldSurface3dEnabled) Object.assign(state, { riemannSurfaceEnabled: false, manifold3dViewEnabled: false, manifoldTransformationEnabled: false });
             syncGridDensityControls({ applyFoldDefault: state.foldSurface3dEnabled });
             requestDomainRedraw();
         }),
-        checkItem('manifold_3d_w', '3D manifolds', state.manifold3dViewEnabled, () => {
+        checkItem('manifold_3d_w', '3D Manifolds', state.manifold3dViewEnabled, () => {
             state.manifold3dViewEnabled = !state.manifold3dViewEnabled;
             if (state.manifold3dViewEnabled) {
                 Object.assign(state, {
@@ -241,7 +235,7 @@ export function getWPlaneMenuItems() {
             } else state.manifoldTransformationEnabled = false;
             requestDomainRedraw(true); requestUiRedraw();
         }, { children: panelSubmenu('manifold') }),
-        checkItem('riemann_surface_w', 'Riemann surface', state.riemannSurfaceEnabled, () => {
+        checkItem('riemann_surface_w', 'Riemann Surface', state.riemannSurfaceEnabled, () => {
             state.riemannSurfaceEnabled = !state.riemannSurfaceEnabled;
             if (state.riemannSurfaceEnabled) {
                 Object.assign(state, { foldSurface3dEnabled: false, realPlotsEnabled: false, manifold3dViewEnabled: false, manifoldTransformationEnabled: false });
@@ -249,12 +243,12 @@ export function getWPlaneMenuItems() {
             } else state.show2DContourPlot = false;
             requestDomainRedraw(true); requestUiRedraw();
         }, { children: panelSubmenu('riemann') }),
-        checkItem('view_graph', 'Transformation graph', state.graphViewEnabled, toggleGraphView, {
+        checkItem('view_graph', 'View Graph', state.graphViewEnabled, toggleGraphView, {
             disabled: !graphOk,
             children: [
-                checkItem('enable_graph_view_sub', 'Show graph', state.graphViewEnabled, toggleGraphView, { disabled: !graphOk }),
-                checkItem('view_full_grid_sub', 'Full grid perspective', state.graphFullGridEnabled, () => { if (!state.graphViewEnabled) toggleGraphView(); if (state.graphViewEnabled) toggleFullGrid(); }, { disabled: !fullGridOk }),
-                checkItem('lock_layer_sub', 'Lock layer', state.graphLayerLockEnabled, () => {
+                checkItem('enable_graph_view_sub', 'View Graph', state.graphViewEnabled, toggleGraphView, { disabled: !graphOk }),
+                checkItem('view_full_grid_sub', 'Full Grid Perspective', state.graphFullGridEnabled, () => { if (!state.graphViewEnabled) toggleGraphView(); if (state.graphViewEnabled) toggleFullGrid(); }, { disabled: !fullGridOk }),
+                checkItem('lock_layer_sub', 'Lock Layer', state.graphLayerLockEnabled, () => {
                     if (!state.graphLayerLockEnabled) {
                         if (!state.graphViewEnabled) toggleGraphView();
                         if (state.graphViewEnabled && !state.graphFullGridEnabled) toggleFullGrid();

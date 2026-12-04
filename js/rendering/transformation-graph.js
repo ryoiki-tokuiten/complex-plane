@@ -1,8 +1,6 @@
 import * as THREE from 'three';
 import { state, context, zPlaneParams } from '../store/state.js';
 import { resolveActiveMap } from '../math/active-map.js';
-import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { NUM_POINTS_CURVE } from '../constants/numerical.js';
 import { mapCanvasToWorldCoords, mapToCanvasCoords } from '../utils/canvas-utils.js';
 import { buildInputShapeGeometryConfig, generateInputShapePointSets } from './shape-generators.js';
@@ -21,11 +19,10 @@ const AXIS_COLOR = 0xaeb8cc, GRID_COLOR = 0x43506b, INPUT_TICK_COLOR = 0xf3f6ff;
 const RE_COLOR = 0xffd45f, IM_COLOR = 0x5dd8e8, TRACE_COLOR = 0xdfe8ff;
 const FOCUS_BOX_COLOR = 0xffd43b, INTERSECTION_COLOR = 0xf8fafc;
 const RE_EMISSIVE = 0x4c3504, IM_EMISSIVE = 0x053846;
-const SAMPLE_COUNT = 121, FULL_GRID_SAMPLE_COUNT = 81;
+const SAMPLE_COUNT = 241, FULL_GRID_SAMPLE_COUNT = 161;
 const INPUT_AXIS_HALF = 4.4, OUTPUT_AXIS_HALF = 2.05, DEPTH_AXIS_HALF = 2.05;
-const GRAPH_CLIP_RATIO = 1.15, CLIP_Y = OUTPUT_AXIS_HALF * GRAPH_CLIP_RATIO, CLIP_Z = DEPTH_AXIS_HALF * GRAPH_CLIP_RATIO;
 const MAX_TICK_LABELS = 5, CURVE_RADIUS = 0.026, AXIS_RADIUS = 0.014, GRID_RADIUS = 0.0045, TRACE_RADIUS = 0.014;
-const FRUSTUM_HEIGHT = 6.3, FULL_GRID_FRAME_SPACING = 7.5, FOURIER_RING_RADIUS = 0.72;
+const FRUSTUM_HEIGHT = 6.3, FRUSTUM_MIN_HALF_WIDTH = 5.65, FULL_GRID_FRAME_SPACING = 7.5, FOURIER_RING_RADIUS = 0.72;
 const EPS = 1e-10;
 
 let activeGraphRenderer = null;
@@ -242,6 +239,15 @@ function pointSetLabel(ps) {
     return formatComplexPoint(first);
 }
 
+function evaluateSamples(inputSamples, map) {
+    const outputs = map.evaluateBatch(inputSamples);
+    return inputSamples.map((input, i) => ({
+        input: { re: input.re, im: input.im },
+        output: outputs[i],
+        t: inputSamples.length <= 1 ? 0 : i / (inputSamples.length - 1)
+    }));
+}
+
 function polylineParameterAtPoint(points, target) {
     const safe = points.filter(isFiniteComplex);
     if (safe.length < 2) return 0;
@@ -326,41 +332,20 @@ function buildLockedGridData(pointSets, lockedIndex, map, inputKey, sampleCount)
         .filter(({ pointSet }) => gridFamilyForPointSet(pointSet) !== lockedFamily)
         .sort((a, b) => gridFamilySortValue(a.pointSet) - gridFamilySortValue(b.pointSet));
 
-    const curveInputs = [
-        resamplePolyline(lockedSet.points, sampleCount),
-        ...crossingSets.map(({ pointSet }) => resamplePolyline(pointSet.points, sampleCount))
-    ];
-    const anchorMeta = crossingSets.map(({ pointSet, sourceIndex }) => {
-        const input = gridIntersectionPoint(lockedSet, pointSet);
-        return {
-            input,
-            sourceIndex,
-            lockedT: input ? polylineParameterAtPoint(lockedSet.points, input) : 0,
-            crossingT: input ? polylineParameterAtPoint(pointSet.points, input) : 0
-        };
-    });
-    const anchorPoints = anchorMeta.filter(m => m.input).map(m => m.input);
-    const res = queryComputeChannel('graph-3d', inputKey, 'computeGraphCurvesTask', [{
-        mapOptions: nativeOptionsForActiveMap(map),
-        curves: curveInputs,
-        anchors: anchorPoints,
-        dims: { inputHalf: INPUT_AXIS_HALF, outputHalf: OUTPUT_AXIS_HALF, depthHalf: DEPTH_AXIS_HALF, maxDepth: 6, lockScaleToFirst: true }
-    }]);
-    if (!res.ready || !res.value) return fullGridDataCache?.data || null;
-
-    const lockedSamples = res.value.curves[0].map(s => ({ ...s }));
+    const lockedSamples = evaluateSamples(resamplePolyline(lockedSet.points, sampleCount), map);
     const intersections = [];
-    let anchorCursor = 0;
-    const crossingCurves = crossingSets.map(({ pointSet, sourceIndex }, idx) => {
-        const meta = anchorMeta[idx];
-        const samples = res.value.curves[idx + 1].map(s => ({ ...s }));
-        if (meta.input) {
-            const mapped = { input: { ...meta.input }, output: res.value.anchorOutputs[anchorCursor++], t: meta.lockedT };
-            insertMappedSample(lockedSamples, mapped, meta.lockedT);
-            insertMappedSample(samples, mapped, meta.crossingT);
-            intersections.push({ input: mapped.input, output: mapped.output, t: meta.lockedT, sourceIndex });
+    const crossingCurves = crossingSets.map(({ pointSet, sourceIndex }) => {
+        const input = gridIntersectionPoint(lockedSet, pointSet);
+        const lockedT = input ? polylineParameterAtPoint(lockedSet.points, input) : 0;
+        const crossingT = input ? polylineParameterAtPoint(pointSet.points, input) : 0;
+        const mapped = input ? { input: { ...input }, output: map.evaluate(input.re, input.im), t: lockedT } : null;
+        if (mapped) insertMappedSample(lockedSamples, mapped, lockedT);
+        const samples = evaluateSamples(resamplePolyline(pointSet.points, sampleCount), map);
+        if (mapped) {
+            insertMappedSample(samples, mapped, crossingT);
+            intersections.push({ input: mapped.input, output: mapped.output, t: lockedT, sourceIndex });
         }
-        return { sourceIndex, role: pointSet.role || '', label: pointSetLabel(pointSet), samples, intersectionT: meta.lockedT, anchorT: meta.crossingT };
+        return { sourceIndex, role: pointSet.role || '', label: pointSetLabel(pointSet), samples, intersectionT: lockedT, anchorT: crossingT };
     });
 
     const reScale = normalizedComponentScale(lockedSamples, 're');
@@ -392,30 +377,23 @@ function buildFullGridData(planeParams = zPlaneParams) {
     const data = state.graphLayerLockEnabled
         ? buildLockedGridData(pointSets, lockedIdx, map, inputKey, FULL_GRID_SAMPLE_COUNT)
         : (() => {
-            const matched = pointSets
+            const curves = pointSets
                 .map((pointSet, sourceIndex) => ({ pointSet, sourceIndex }))
                 .filter(({ pointSet }) => pointSetMatchesGridFamily(pointSet))
-                .sort((a, b) => gridFamilySortValue(a.pointSet) - gridFamilySortValue(b.pointSet));
-            const res = queryComputeChannel('graph-3d', inputKey, 'computeGraphCurvesTask', [{
-                mapOptions: nativeOptionsForActiveMap(map),
-                curves: matched.map(({ pointSet }) => resamplePolyline(pointSet.points, FULL_GRID_SAMPLE_COUNT)),
-                anchors: [],
-                dims: { inputHalf: INPUT_AXIS_HALF, outputHalf: OUTPUT_AXIS_HALF, depthHalf: DEPTH_AXIS_HALF, maxDepth: 5 }
-            }]);
-            if (!res.ready || !res.value) return fullGridDataCache?.data || null;
-            const curves = matched.map(({ pointSet, sourceIndex }, idx) => {
-                const samples = res.value.curves[idx];
-                return {
-                    sourceIndex, role: pointSet.role || '', label: pointSetLabel(pointSet), samples,
-                    fourierReScale: linearComponentScale(samples, 're'), fourierImScale: linearComponentScale(samples, 'im'),
-                    reScale: normalizedComponentScale(samples, 're'), imScale: normalizedComponentScale(samples, 'im')
-                };
-            });
+                .sort((a, b) => gridFamilySortValue(a.pointSet) - gridFamilySortValue(b.pointSet))
+                .map(({ pointSet, sourceIndex }) => {
+                    const samples = evaluateSamples(resamplePolyline(pointSet.points, FULL_GRID_SAMPLE_COUNT), map);
+                    return {
+                        sourceIndex, role: pointSet.role || '', label: pointSetLabel(pointSet), samples,
+                        fourierReScale: linearComponentScale(samples, 're'), fourierImScale: linearComponentScale(samples, 'im'),
+                        reScale: normalizedComponentScale(samples, 're'), imScale: normalizedComponentScale(samples, 'im')
+                    };
+                });
             const finiteCount = curves.reduce((n, c) => n + c.samples.filter(s => isFiniteComplex(s.output)).length, 0);
             return { mode: 'grid', geometryKey: inputKey, key: makeGraphDisplayKey(inputKey), curves, finiteCount };
         })();
     if (!data) return null;
-    if (data.geometryKey === inputKey) fullGridDataCache = { inputKey, data, pointSets };
+    fullGridDataCache = { inputKey, data, pointSets };
     return syncFullGridSelection(data, pointSets);
 }
 
@@ -446,14 +424,7 @@ export function buildTransformationGraphData(planeParams = zPlaneParams) {
 
     const inputSamples = resamplePolyline(selected.points, SAMPLE_COUNT);
     if (inputSamples.length < 2) return null;
-    const res = queryComputeChannel('graph-3d', inputKey, 'computeGraphCurvesTask', [{
-        mapOptions: nativeOptionsForActiveMap(map),
-        curves: [inputSamples],
-        anchors: [],
-        dims: { inputHalf: INPUT_AXIS_HALF, outputHalf: OUTPUT_AXIS_HALF, depthHalf: DEPTH_AXIS_HALF, maxDepth: 7 }
-    }]);
-    if (!res.ready || !res.value) return graphDataCache?.data || null;
-    const samples = res.value.curves[0];
+    const samples = evaluateSamples(inputSamples, map);
     const data = {
         mode: 'single', geometryKey: inputKey, key: makeGraphDisplayKey(inputKey), samples,
         fourierReScale: linearComponentScale(samples, 're'), fourierImScale: linearComponentScale(samples, 'im'),
@@ -565,87 +536,19 @@ function hasGraphPoleJump(prev, cur, scales, comps) {
     });
 }
 
-function isPointInGraphBox(pt, zOffset = 0) {
-    return Boolean(pt) && Math.abs(pt.y) <= CLIP_Y + EPS && Math.abs(pt.z - zOffset) <= CLIP_Z + EPS;
-}
-
-function clipSegmentToGraphBox(p0, p1, zOffset = 0) {
-    const yMin = -CLIP_Y, yMax = CLIP_Y, zMin = zOffset - CLIP_Z, zMax = zOffset + CLIP_Z;
-    if ((p0.y > yMax && p1.y < yMin) || (p0.y < yMin && p1.y > yMax)) return null;
-    if ((p0.z > zMax && p1.z < zMin) || (p0.z < zMin && p1.z > zMax)) return null;
-    let a = p0, b = p1, entered = false, exited = false;
-    const clipPlane = (axis, bound, keepLe) => {
-        const va = a[axis], vb = b[axis];
-        if (Number.isNaN(va) || Number.isNaN(vb)) return false;
-        const aIn = keepLe ? va <= bound : va >= bound;
-        const bIn = keepLe ? vb <= bound : vb >= bound;
-        if (aIn && bIn) return true;
-        if (!aIn && !bIn) return false;
-        const inPt = aIn ? a : b, outPt = aIn ? b : a;
-        const den = outPt[axis] - inPt[axis];
-        const t = !Number.isFinite(den) || Math.abs(den) <= EPS ? 0 : clamp((bound - inPt[axis]) / den, 0, 1);
-        const step = (i, o) => (t === 0 ? i : Number.isFinite(o - i) ? i + (o - i) * t : i * (1 - t) + o * t);
-        const hit = new THREE.Vector3(
-            axis === 'x' ? bound : step(inPt.x, outPt.x),
-            axis === 'y' ? bound : step(inPt.y, outPt.y),
-            axis === 'z' ? bound : step(inPt.z, outPt.z)
-        );
-        if (!Number.isFinite(hit.x) || !Number.isFinite(hit.y) || !Number.isFinite(hit.z)) return false;
-        if (aIn) { b = hit; exited = true; } else { a = hit; entered = true; }
-        return true;
-    };
-    if (!clipPlane('y', yMax, true) || !clipPlane('y', yMin, false)
-        || !clipPlane('z', zMax, true) || !clipPlane('z', zMin, false)) return null;
-    if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || !Number.isFinite(a.z)
-        || !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.z)) return null;
-    return { c0: a, c1: b, entered, exited };
-}
-
-function projectClippedGraphPoints(samples, scales, comps, project, zOffset = 0) {
-    const out = [];
-    let prevSample = null, prevPt = null, inRun = false, lastPt = null;
-    const endRun = () => {
-        if (inRun) { out.push(null); inRun = false; lastPt = null; }
-    };
+function segmentByPoleJumps(samples, scales, comps, project) {
+    const pts = [];
+    let prev = null;
     for (const s of samples) {
-        const curPt = project(s);
-        if (!curPt) {
-            endRun();
-            prevSample = s;
-            prevPt = null;
-            continue;
-        }
-        if (prevPt) {
-            const clipped = hasGraphPoleJump(prevSample, s, scales, comps) ? null : clipSegmentToGraphBox(prevPt, curPt, zOffset);
-            if (!clipped || clipped.c0.distanceToSquared(clipped.c1) <= 1e-12) {
-                endRun();
-            } else {
-                if (!inRun || clipped.entered) {
-                    endRun();
-                    out.push(clipped.c0, clipped.c1);
-                    inRun = true;
-                    lastPt = clipped.c1;
-                } else if (!lastPt || lastPt.distanceToSquared(clipped.c1) > 1e-12) {
-                    out.push(clipped.c1);
-                    lastPt = clipped.c1;
-                }
-                if (clipped.exited) endRun();
-            }
-        }
-        prevSample = s;
-        prevPt = curPt;
+        if (hasGraphPoleJump(prev, s, scales, comps)) pts.push(null);
+        pts.push(project(s));
+        prev = s;
     }
-    return out;
+    return pts;
 }
 
 const graphPointsForSamples = (samples, scales, mode, zOffset = 0) =>
-    projectClippedGraphPoints(
-        samples,
-        scales,
-        mode === 're' ? ['re'] : mode === 'im' ? ['im'] : ['re', 'im'],
-        s => graphPointFor(s, scales, mode, zOffset),
-        zOffset
-    );
+    segmentByPoleJumps(samples, scales, mode === 're' ? ['re'] : mode === 'im' ? ['im'] : ['re', 'im'], s => graphPointFor(s, scales, mode, zOffset));
 
 const curveIsClosed = curve => {
     const a = curve?.samples?.[0]?.input, b = curve?.samples?.at(-1)?.input;
@@ -677,7 +580,7 @@ function connectedGraphPointsForSamples(samples, curve, mode) {
     const ordered = !curve.locked && curveIsClosed(curve)
         ? samples.slice(0, -1).sort((a, b) => connectedLayerRatio(a, curve) - connectedLayerRatio(b, curve))
         : samples;
-    return projectClippedGraphPoints(ordered, curve, [mode], s => connectedGraphPointFor(s, curve, mode), 0);
+    return segmentByPoleJumps(ordered, curve, [mode], s => connectedGraphPointFor(s, curve, mode));
 }
 
 const ringPoints = (center, radius, plane) => Array.from({ length: 97 }, (_, i) => {
@@ -751,10 +654,14 @@ class TransformationGraphRenderer {
         this.container = container;
         Object.assign(this, createOrthographicSceneHost(container, {
             cameraBounds: [-5, 5, 3, -3, 0.08, 5000],
-            cameraTarget: [0, 0, 0],
+            cameraTarget: [0.1, 0, 0],
             cameraOffset: [6.7, 4.9, 6.5],
             cameraDistance: 2000,
-            getFrustum: aspect => ({ halfHeight: FRUSTUM_HEIGHT * 0.5, halfWidth: FRUSTUM_HEIGHT * 0.5 * aspect }),
+            getFrustum(aspect) {
+                let halfHeight = FRUSTUM_HEIGHT * 0.5, halfWidth = halfHeight * aspect;
+                if (halfWidth < FRUSTUM_MIN_HALF_WIDTH) { halfWidth = FRUSTUM_MIN_HALF_WIDTH; halfHeight = halfWidth / Math.max(0.1, aspect); }
+                return { halfWidth, halfHeight };
+            },
             render: () => this.render()
         }));
         this.resize();
@@ -772,6 +679,8 @@ class TransformationGraphRenderer {
             ? [geometryKey, state.laplaceFrequency, state.laplaceAmplitude, state.laplaceTimeWindow, state.laplaceSamples, state.laplaceOmega, state.laplaceAnimationTime].join('|')
             : `${geometryKey}|fourier:off`;
 
+        if (this.dataMode !== undefined && data.mode !== this.dataMode) this.controls.reset();
+        this.dataMode = data.mode;
         this.dataKey = data.key;
         if (geometryKey !== this.geometryKey) {
             disposeThreeObject(this.contentGroup);
@@ -817,7 +726,7 @@ class TransformationGraphRenderer {
         if (!state.graphTraceEnabled || data.mode === 'locked-grid') return;
         if (data.mode === 'grid') {
             const segs = [], centerIdx = (data.curves.length - 1) * 0.5;
-            data.curves.forEach((c, i) => appendPolylineSegments(segs, graphPointsForSamples(c.samples, c, 'trace', (i - centerIdx) * FULL_GRID_FRAME_SPACING)));
+            data.curves.forEach((c, i) => appendPolylineSegments(segs, graphPointsForSamples(selectEvenly(c.samples, FULL_GRID_SAMPLE_COUNT), c, 'trace', (i - centerIdx) * FULL_GRID_FRAME_SPACING)));
             addLineSegments(group, segs, { color: TRACE_COLOR, opacity: 0.5 });
         } else {
             addSegmentedTube(group, graphPointsForSamples(data.samples, data, 'trace'), {
@@ -869,8 +778,9 @@ class TransformationGraphRenderer {
                 const x = lerp(x0, x1, curve.samples[sIdx].t);
                 inputTicks.push([new THREE.Vector3(x, -0.07, z), new THREE.Vector3(x, 0.07, z)]);
             }
-            appendPolylineSegments(reCurves, graphPointsForSamples(curve.samples, curve, 're', z));
-            appendPolylineSegments(imCurves, graphPointsForSamples(curve.samples, curve, 'im', z));
+            const s = selectEvenly(curve.samples, FULL_GRID_SAMPLE_COUNT);
+            appendPolylineSegments(reCurves, graphPointsForSamples(s, curve, 're', z));
+            appendPolylineSegments(imCurves, graphPointsForSamples(s, curve, 'im', z));
             addLabel(group, curve.label, new THREE.Vector3(0, y1 + 0.36, z), { color: 'rgba(235, 239, 250, 0.9)', height: 0.25, fontSize: 40 });
         });
 
@@ -900,9 +810,7 @@ class TransformationGraphRenderer {
         addLineSegments(group, crossingIm, { color: IM_COLOR, opacity: 0.72 });
         this.#addCurves(group, data);
 
-        const toPts = mode => data.intersections
-            .map(ix => connectedGraphPointFor(ix, data.lockedCurve, mode))
-            .filter(pt => isPointInGraphBox(pt, 0));
+        const toPts = mode => data.intersections.map(ix => connectedGraphPointFor(ix, data.lockedCurve, mode)).filter(Boolean);
         const reIx = toPts('re'), imIx = toPts('im');
         addPointCloud(group, reIx, { color: RE_COLOR, size: 5, opacity: 0.92 });
         addPointCloud(group, imIx, { color: IM_COLOR, size: 5, opacity: 0.92 });
@@ -1022,9 +930,7 @@ class TransformationGraphRenderer {
                     addSegmentedPolyline(group, graphPointsForSamples(activeSamples, item, 'im'), { color: 0xff7bcf, opacity: 0.62 });
                 }
             }
-            [graphPointFor(cursorSample, item, 're', z), graphPointFor(cursorSample, item, 'im', z)]
-                .filter(pt => isPointInGraphBox(pt, z))
-                .forEach(pt => {
+            [graphPointFor(cursorSample, item, 're', z), graphPointFor(cursorSample, item, 'im', z)].filter(Boolean).forEach(pt => {
                 if (isGrid) cursors.push(pt);
                 else { addSphereMarker(group, pt, 0xff9add, 0.095, true, 0.18); addSphereMarker(group, pt, 0xff9add, 0.035); }
             });
@@ -1060,10 +966,8 @@ export function drawTransformationGraph() {
         return;
     }
     const data = buildTransformationGraphData();
-    if (!data) return;
-    if (data.finiteCount === 0) {
-        activeGraphRenderer?.dispose();
-        activeGraphRenderer = null;
+    if (!data || data.finiteCount === 0) {
+        disposeTransformationGraphRenderer();
         container.replaceChildren();
         return;
     }
@@ -1074,7 +978,6 @@ export function drawTransformationGraph() {
 export const resizeTransformationGraphRenderer = () => activeGraphRenderer?.resize();
 
 export function disposeTransformationGraphRenderer() {
-    cancelComputeChannel('graph-3d');
     graphDataCache = null;
     fullGridDataCache = null;
     activeGraphRenderer?.dispose();

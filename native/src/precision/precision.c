@@ -190,32 +190,19 @@ static void pc_cosh(ce_precise_complex *output, const ce_precise_complex *value)
 
 static void pc_sqrt(ce_precise_complex *output, const ce_precise_complex *value) {
     const mpfr_prec_t precision = mpfr_get_prec(output->re);
-    mpfr_t magnitude, real, imaginary, denom;
-    mpfr_inits2(precision, magnitude, real, imaginary, denom, (mpfr_ptr)0);
+    mpfr_t magnitude, real, imaginary;
+    mpfr_inits2(precision, magnitude, real, imaginary, (mpfr_ptr)0);
     mpfr_hypot(magnitude, value->re, value->im, MPFR_RNDN);
-    if (mpfr_zero_p(magnitude)) {
-        mpfr_set_zero(output->re, 0);
-        mpfr_set_zero(output->im, 0);
-    } else if (mpfr_sgn(value->re) >= 0) {
-        mpfr_add(real, magnitude, value->re, MPFR_RNDN);
-        mpfr_div_ui(real, real, 2u, MPFR_RNDN);
-        mpfr_sqrt(real, real, MPFR_RNDN);
-        mpfr_mul_ui(denom, real, 2u, MPFR_RNDN);
-        mpfr_div(imaginary, value->im, denom, MPFR_RNDN);
-        mpfr_set(output->re, real, MPFR_RNDN);
-        mpfr_set(output->im, imaginary, MPFR_RNDN);
-    } else {
-        mpfr_sub(imaginary, magnitude, value->re, MPFR_RNDN);
-        mpfr_div_ui(imaginary, imaginary, 2u, MPFR_RNDN);
-        mpfr_sqrt(imaginary, imaginary, MPFR_RNDN);
-        mpfr_mul_ui(denom, imaginary, 2u, MPFR_RNDN);
-        mpfr_abs(real, value->im, MPFR_RNDN);
-        mpfr_div(real, real, denom, MPFR_RNDN);
-        if (mpfr_signbit(value->im)) mpfr_neg(imaginary, imaginary, MPFR_RNDN);
-        mpfr_set(output->re, real, MPFR_RNDN);
-        mpfr_set(output->im, imaginary, MPFR_RNDN);
-    }
-    mpfr_clears(magnitude, real, imaginary, denom, (mpfr_ptr)0);
+    mpfr_add(real, magnitude, value->re, MPFR_RNDN);
+    mpfr_div_ui(real, real, 2u, MPFR_RNDN);
+    mpfr_sqrt(real, real, MPFR_RNDN);
+    mpfr_sub(imaginary, magnitude, value->re, MPFR_RNDN);
+    mpfr_div_ui(imaginary, imaginary, 2u, MPFR_RNDN);
+    mpfr_sqrt(imaginary, imaginary, MPFR_RNDN);
+    if (mpfr_signbit(value->im)) mpfr_neg(imaginary, imaginary, MPFR_RNDN);
+    mpfr_set(output->re, real, MPFR_RNDN);
+    mpfr_set(output->im, imaginary, MPFR_RNDN);
+    mpfr_clears(magnitude, real, imaginary, (mpfr_ptr)0);
 }
 
 static int pc_finite(const ce_precise_complex *value);
@@ -260,6 +247,20 @@ static int pc_finite(const ce_precise_complex *value) {
     return mpfr_number_p(value->re) && mpfr_number_p(value->im);
 }
 
+static int pc_bailout(const ce_precise_complex *value) {
+    if (mpfr_cmp_d(value->re, 1e8) >= 0 || mpfr_cmp_d(value->re, -1e8) <= 0 ||
+        mpfr_cmp_d(value->im, 1e8) >= 0 || mpfr_cmp_d(value->im, -1e8) <= 0) return 1;
+    const mpfr_prec_t precision = mpfr_get_prec(value->re);
+    mpfr_t magnitude, scratch;
+    mpfr_inits2(precision, magnitude, scratch, (mpfr_ptr)0);
+    mpfr_sqr(magnitude, value->re, MPFR_RNDN);
+    mpfr_sqr(scratch, value->im, MPFR_RNDN);
+    mpfr_add(magnitude, magnitude, scratch, MPFR_RNDN);
+    const int escaped = mpfr_cmp_d(magnitude, CE_ESCAPE_RADIUS_SQ) > 0;
+    mpfr_clears(magnitude, scratch, (mpfr_ptr)0);
+    return escaped;
+}
+
 static void pc_gamma(ce_precise_complex *output, const ce_precise_complex *z);
 
 static void pc_gamma(ce_precise_complex *output, const ce_precise_complex *z) {
@@ -272,10 +273,6 @@ static void pc_gamma(ce_precise_complex *output, const ce_precise_complex *z) {
     ce_precise_complex a, b, c, sum, term;
     pc_init(&a, precision); pc_init(&b, precision); pc_init(&c, precision);
     pc_init(&sum, precision); pc_init(&term, precision);
-    if (mpfr_zero_p(z->im) && mpfr_sgn(z->re) <= 0 && mpfr_integer_p(z->re)) {
-        mpfr_set_nan(output->re); mpfr_set_nan(output->im);
-        goto done;
-    }
     if (mpfr_cmp_d(z->re, 0.5) < 0) {
         pc_set_d(&a, 1.0, 0.0);
         pc_sub(&a, &a, z);
@@ -321,33 +318,24 @@ done:
 }
 
 static void pc_bessel(ce_precise_complex *output, const ce_precise_complex *z,
-                      const ce_precise_complex *order, const ce_function_config *config) {
+                      const ce_precise_complex *order) {
     const mpfr_prec_t precision = mpfr_get_prec(output->re);
-    ce_precise_complex half, logarithm, gamma_arg, gamma_value, exponent, term, sum, step, denominator, eff_order;
+    ce_precise_complex half, logarithm, gamma_arg, gamma_value, exponent, term, sum, step, denominator;
     pc_init(&half, precision); pc_init(&logarithm, precision); pc_init(&gamma_arg, precision);
     pc_init(&gamma_value, precision); pc_init(&exponent, precision); pc_init(&term, precision);
     pc_init(&sum, precision); pc_init(&step, precision); pc_init(&denominator, precision);
-    pc_init(&eff_order, precision);
-    pc_set(&eff_order, order);
-    int negate_result = 0;
-    if (mpfr_zero_p(eff_order.im) && mpfr_sgn(eff_order.re) < 0 && mpfr_integer_p(eff_order.re)) {
-        mpfr_neg(eff_order.re, eff_order.re, MPFR_RNDN);
-        if (mpfr_fits_ulong_p(eff_order.re, MPFR_RNDN) && (mpfr_get_ui(eff_order.re, MPFR_RNDN) & 1u)) {
-            negate_result = 1;
-        }
-    }
     if (mpfr_zero_p(z->re) && mpfr_zero_p(z->im)) {
-        if (mpfr_zero_p(eff_order.re) && mpfr_zero_p(eff_order.im)) pc_set_d(output, 1.0, 0.0);
-        else if (mpfr_sgn(eff_order.re) > 0) pc_set_d(output, 0.0, 0.0);
+        if (mpfr_zero_p(order->re) && mpfr_zero_p(order->im)) pc_set_d(output, 1.0, 0.0);
+        else if (mpfr_sgn(order->re) > 0) pc_set_d(output, 0.0, 0.0);
         else { mpfr_set_nan(output->re); mpfr_set_nan(output->im); }
         goto done;
     }
     pc_set(&half, z);
     mpfr_div_ui(half.re, half.re, 2u, MPFR_RNDN);
     mpfr_div_ui(half.im, half.im, 2u, MPFR_RNDN);
-    pc_log(&logarithm, &half, config);
-    pc_mul(&exponent, &eff_order, &logarithm);
-    pc_set(&gamma_arg, &eff_order);
+    pc_log(&logarithm, &half, NULL);
+    pc_mul(&exponent, order, &logarithm);
+    pc_set(&gamma_arg, order);
     mpfr_add_ui(gamma_arg.re, gamma_arg.re, 1u, MPFR_RNDN);
     pc_gamma(&gamma_value, &gamma_arg);
     pc_log(&gamma_value, &gamma_value, NULL);
@@ -359,9 +347,8 @@ static void pc_bessel(ce_precise_complex *output, const ce_precise_complex *z,
     mpfr_div_si(step.im, step.im, -4l, MPFR_RNDN);
     mpfr_t term_magnitude, sum_magnitude;
     mpfr_inits2(precision, term_magnitude, sum_magnitude, (mpfr_ptr)0);
-    int converged = 0;
     for (uint32_t k = 0; k < 160u; ++k) {
-        pc_set(&denominator, &eff_order);
+        pc_set(&denominator, order);
         mpfr_add_ui(denominator.re, denominator.re, k + 1u, MPFR_RNDN);
         mpfr_mul_ui(denominator.re, denominator.re, k + 1u, MPFR_RNDN);
         mpfr_mul_ui(denominator.im, denominator.im, k + 1u, MPFR_RNDN);
@@ -372,165 +359,71 @@ static void pc_bessel(ce_precise_complex *output, const ce_precise_complex *z,
         mpfr_hypot(sum_magnitude, sum.re, sum.im, MPFR_RNDN);
         if (mpfr_cmp_ui(sum_magnitude, 1u) < 0) mpfr_set_ui(sum_magnitude, 1u, MPFR_RNDN);
         mpfr_mul_d(sum_magnitude, sum_magnitude, 1e-30, MPFR_RNDN);
-        if (mpfr_cmp(term_magnitude, sum_magnitude) <= 0) {
-            converged = 1;
-            break;
-        }
+        if (mpfr_cmp(term_magnitude, sum_magnitude) <= 0) break;
     }
-    if (converged) {
-        if (negate_result) pc_neg(output, &sum);
-        else pc_set(output, &sum);
-    } else {
-        mpfr_set_nan(output->re);
-        mpfr_set_nan(output->im);
-    }
+    pc_set(output, &sum);
     mpfr_clears(term_magnitude, sum_magnitude, (mpfr_ptr)0);
 
 done:
     pc_clear(&half); pc_clear(&logarithm); pc_clear(&gamma_arg); pc_clear(&gamma_value);
     pc_clear(&exponent); pc_clear(&term); pc_clear(&sum); pc_clear(&step); pc_clear(&denominator);
-    pc_clear(&eff_order);
-}
-
-static void pc_zeta_em(ce_precise_complex *output, const ce_precise_complex *s) {
-    static const long num[8] = { 1, -1, 1, -1, 1, -691, 1, -3617 };
-    static const char *den[8] = {
-        "12", "720", "30240", "1209600", "47900160",
-        "1307674368000", "74724249600", "10670622842880000"
-    };
-    const mpfr_prec_t precision = mpfr_get_prec(output->re);
-    ce_precise_complex sum, neg_s, m_neg_s, term, f1, f2, s_minus_1, tmp;
-    mpfr_t ln_n, mag, ang, cs, sn, coeff, den_v;
-    pc_init(&sum, precision); pc_init(&neg_s, precision); pc_init(&m_neg_s, precision);
-    pc_init(&term, precision); pc_init(&f1, precision); pc_init(&f2, precision);
-    pc_init(&s_minus_1, precision); pc_init(&tmp, precision);
-    mpfr_inits2(precision, ln_n, mag, ang, cs, sn, coeff, den_v, (mpfr_ptr)0);
-
-    pc_set(&s_minus_1, s);
-    mpfr_sub_ui(s_minus_1.re, s_minus_1.re, 1u, MPFR_RNDN);
-    mpfr_hypot(mag, s_minus_1.re, s_minus_1.im, MPFR_RNDN);
-    if (mpfr_cmp_d(mag, 1e-30) < 0) {
-        mpfr_set_nan(output->re); mpfr_set_nan(output->im);
-        goto done;
-    }
-
-    uint32_t M = (uint32_t)ceil(1.25 * fabs(mpfr_get_d(s->im, MPFR_RNDN)) + 16.0);
-    if (M < 16u) M = 16u;
-    if (M > 256u) M = 256u;
-
-    pc_neg(&neg_s, s);
-    pc_set_d(&sum, 0.0, 0.0);
-    for (uint32_t n = 1u; n <= M; ++n) {
-        mpfr_log_ui(ln_n, n, MPFR_RNDN);
-        mpfr_mul(mag, neg_s.re, ln_n, MPFR_RNDN);
-        mpfr_exp(mag, mag, MPFR_RNDN);
-        mpfr_mul(ang, neg_s.im, ln_n, MPFR_RNDN);
-        mpfr_sin_cos(sn, cs, ang, MPFR_RNDN);
-        mpfr_mul(tmp.re, mag, cs, MPFR_RNDN);
-        mpfr_mul(tmp.im, mag, sn, MPFR_RNDN);
-        if (n < M) pc_add(&sum, &sum, &tmp);
-        else pc_set(&m_neg_s, &tmp);
-    }
-
-    /* + M^(1-s)/(s-1) + 0.5*M^(-s) */
-    mpfr_mul_ui(tmp.re, m_neg_s.re, M, MPFR_RNDN);
-    mpfr_mul_ui(tmp.im, m_neg_s.im, M, MPFR_RNDN);
-    pc_div(&tmp, &tmp, &s_minus_1);
-    pc_add(&sum, &sum, &tmp);
-    mpfr_mul_d(tmp.re, m_neg_s.re, 0.5, MPFR_RNDN);
-    mpfr_mul_d(tmp.im, m_neg_s.im, 0.5, MPFR_RNDN);
-    pc_add(&sum, &sum, &tmp);
-
-    /* Bernoulli asymptotic tail */
-    mpfr_div_ui(tmp.re, m_neg_s.re, M, MPFR_RNDN);
-    mpfr_div_ui(tmp.im, m_neg_s.im, M, MPFR_RNDN);
-    pc_mul(&term, s, &tmp);
-    const unsigned long M2 = (unsigned long)M * (unsigned long)M;
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        mpfr_set_si(coeff, num[k], MPFR_RNDN);
-        mpfr_set_str(den_v, den[k], 10, MPFR_RNDN);
-        mpfr_div(coeff, coeff, den_v, MPFR_RNDN);
-        mpfr_mul(tmp.re, term.re, coeff, MPFR_RNDN);
-        mpfr_mul(tmp.im, term.im, coeff, MPFR_RNDN);
-        pc_add(&sum, &sum, &tmp);
-        if (k < 7u) {
-            pc_set(&f1, s); mpfr_add_ui(f1.re, f1.re, 2u * k + 1u, MPFR_RNDN);
-            pc_set(&f2, s); mpfr_add_ui(f2.re, f2.re, 2u * k + 2u, MPFR_RNDN);
-            pc_mul(&tmp, &f1, &f2);
-            pc_mul(&term, &term, &tmp);
-            mpfr_div_ui(term.re, term.re, M2, MPFR_RNDN);
-            mpfr_div_ui(term.im, term.im, M2, MPFR_RNDN);
-        }
-    }
-    pc_set(output, &sum);
-
-done:
-    mpfr_clears(ln_n, mag, ang, cs, sn, coeff, den_v, (mpfr_ptr)0);
-    pc_clear(&sum); pc_clear(&neg_s); pc_clear(&m_neg_s);
-    pc_clear(&term); pc_clear(&f1); pc_clear(&f2);
-    pc_clear(&s_minus_1); pc_clear(&tmp);
 }
 
 static void pc_zeta(ce_precise_complex *output, const ce_precise_complex *z,
                     const ce_function_config *config) {
     const mpfr_prec_t precision = mpfr_get_prec(output->re);
+    ce_precise_complex sum, base, exponent, powered, denominator, two;
+    pc_init(&sum, precision); pc_init(&base, precision);
+    pc_init(&exponent, precision); pc_init(&powered, precision); pc_init(&denominator, precision);
+    pc_init(&two, precision);
+    pc_set_d(&sum, 0.0, 0.0);
+    pc_set_d(&two, 2.0, 0.0);
     if (!config->zeta_continuation) {
         if (mpfr_cmp_ui(z->re, 1u) <= 0) {
-            mpfr_set_nan(output->re); mpfr_set_nan(output->im);
-            return;
+            mpfr_set_nan(output->re);
+            mpfr_set_nan(output->im);
+            goto done;
         }
-        pc_zeta_em(output, z);
-        return;
+        pc_neg(&exponent, z);
+        for (uint32_t n = 1; n <= 100u; ++n) {
+            pc_set_d(&base, (double)n, 0.0);
+            pc_pow(&powered, &base, &exponent, NULL);
+            pc_add(&sum, &sum, &powered);
+        }
+        pc_set(output, &sum);
+        goto done;
     }
-    if (mpfr_cmp_d(z->re, 0.5) >= 0) {
-        pc_zeta_em(output, z);
-        return;
+    pc_neg(&exponent, z);
+    const uint32_t levels = 32u;
+    mpfr_t binomial, cumulative, weight;
+    mpfr_inits2(precision, binomial, cumulative, weight, (mpfr_ptr)0);
+    mpfr_set_ui(binomial, 1u, MPFR_RNDN);
+    mpfr_set_ui(cumulative, 0u, MPFR_RNDN);
+    for (uint32_t k = 0; k < levels; ++k) {
+        if (k) {
+            mpfr_mul_ui(binomial, binomial, levels - k + 1u, MPFR_RNDN);
+            mpfr_div_ui(binomial, binomial, k, MPFR_RNDN);
+        }
+        mpfr_add(cumulative, cumulative, binomial, MPFR_RNDN);
+        mpfr_div_2ui(weight, cumulative, levels, MPFR_RNDN);
+        mpfr_ui_sub(weight, 1u, weight, MPFR_RNDN);
+        if (k & 1u) mpfr_neg(weight, weight, MPFR_RNDN);
+        pc_set_d(&base, (double)k + 1.0, 0.0);
+        pc_pow(&powered, &base, &exponent, NULL);
+        mpfr_mul(powered.re, powered.re, weight, MPFR_RNDN);
+        mpfr_mul(powered.im, powered.im, weight, MPFR_RNDN);
+        pc_add(&sum, &sum, &powered);
     }
-    if (mpfr_zero_p(z->re) && mpfr_zero_p(z->im)) {
-        pc_set_d(output, -0.5, 0.0);
-        return;
-    }
-    if (mpfr_zero_p(z->im) && mpfr_sgn(z->re) < 0 && mpfr_integer_p(z->re)) {
-        mpfr_t half_z;
-        mpfr_init2(half_z, precision);
-        mpfr_div_ui(half_z, z->re, 2u, MPFR_RNDN);
-        const int is_even = mpfr_integer_p(half_z);
-        mpfr_clear(half_z);
-        if (is_even) { pc_set_d(output, 0.0, 0.0); return; }
-    }
-    /* Exact Riemann functional equation: zeta(s) = 2^s * pi^(s-1) * sin(pi*s/2) * Gamma(1-s) * zeta(1-s) */
-    ce_precise_complex one_minus_s, zref, gval, sval, p2, ppi, base, expn;
-    pc_init(&one_minus_s, precision); pc_init(&zref, precision); pc_init(&gval, precision);
-    pc_init(&sval, precision); pc_init(&p2, precision); pc_init(&ppi, precision);
-    pc_init(&base, precision); pc_init(&expn, precision);
-
     pc_set_d(&base, 1.0, 0.0);
-    pc_sub(&one_minus_s, &base, z);
-    pc_zeta_em(&zref, &one_minus_s);
-    pc_gamma(&gval, &one_minus_s);
+    pc_sub(&exponent, &base, z);
+    pc_pow(&powered, &two, &exponent, NULL);
+    pc_sub(&denominator, &base, &powered);
+    pc_div(output, &sum, &denominator);
+    mpfr_clears(binomial, cumulative, weight, (mpfr_ptr)0);
 
-    mpfr_const_pi(base.re, MPFR_RNDN);
-    mpfr_set_zero(base.im, 0);
-    mpfr_mul_d(expn.re, z->re, 0.5, MPFR_RNDN);
-    mpfr_mul_d(expn.im, z->im, 0.5, MPFR_RNDN);
-    pc_mul(&sval, &base, &expn);
-    pc_sin(&sval, &sval);
-
-    pc_set(&expn, z);
-    mpfr_sub_ui(expn.re, expn.re, 1u, MPFR_RNDN);
-    pc_pow(&ppi, &base, &expn, NULL);
-
-    pc_set_d(&base, 2.0, 0.0);
-    pc_pow(&p2, &base, z, NULL);
-
-    pc_mul(output, &p2, &ppi);
-    pc_mul(output, output, &sval);
-    pc_mul(output, output, &gval);
-    pc_mul(output, output, &zref);
-
-    pc_clear(&one_minus_s); pc_clear(&zref); pc_clear(&gval);
-    pc_clear(&sval); pc_clear(&p2); pc_clear(&ppi);
-    pc_clear(&base); pc_clear(&expn);
+done:
+    pc_clear(&sum); pc_clear(&base); pc_clear(&exponent);
+    pc_clear(&powered); pc_clear(&denominator); pc_clear(&two);
 }
 
 static int pc_eval_function(ce_precise_complex *output, uint32_t function_id,
@@ -543,6 +436,7 @@ static int pc_eval_expression(ce_precise_complex *output, const ce_precise_compl
         pc_set(output, z);
         return 1;
     }
+    if (config->expression_count > CE_PRECISE_STACK_LIMIT) return 0;
     const mpfr_prec_t precision = mpfr_get_prec(output->re);
     ce_precise_complex stack[CE_PRECISE_STACK_LIMIT];
     for (uint32_t index = 0; index < CE_PRECISE_STACK_LIMIT; ++index) pc_init(&stack[index], precision);
@@ -551,9 +445,9 @@ static int pc_eval_expression(ce_precise_complex *output, const ce_precise_compl
     for (uint32_t index = 0; index < config->expression_count && valid; ++index) {
         const ce_expression_instruction *instruction = &config->expression[index];
         switch (instruction->opcode) {
-            case 0: if (size >= CE_PRECISE_STACK_LIMIT) { valid = 0; break; } pc_set_complex(&stack[size++], instruction->value); break;
-            case 1: if (size >= CE_PRECISE_STACK_LIMIT) { valid = 0; break; } pc_set(&stack[size++], z); break;
-            case 2: if (size >= CE_PRECISE_STACK_LIMIT) { valid = 0; break; } pc_set(&stack[size++], c); break;
+            case 0: pc_set_complex(&stack[size++], instruction->value); break;
+            case 1: pc_set(&stack[size++], z); break;
+            case 2: pc_set(&stack[size++], c); break;
             case 8:
                 if (!size) { valid = 0; break; }
                 pc_neg(&stack[size - 1u], &stack[size - 1u]);
@@ -644,12 +538,25 @@ static int pc_eval_dynamic(ce_precise_complex *output, const ce_map_config *conf
 
 static int pc_eval_step(ce_precise_complex *output, const ce_map_config *config,
                         const ce_precise_complex *current, const ce_precise_complex *parameter) {
-    if (config->use_taylor) return pc_eval_taylor(output, config, current);
     if (config->dynamic_source_count) return pc_eval_dynamic(output, config, current);
+    if (config->use_taylor) return pc_eval_taylor(output, config, current);
     if (config->kernel_kind == CE_MAP_KERNEL_QUADRATIC_PARAMETER) {
         pc_mul(output, current, current);
         pc_add(output, output, parameter);
         return pc_finite(output);
+    }
+    if (config->kernel_kind == CE_MAP_KERNEL_NEWTON_CUBIC) {
+        const mpfr_prec_t precision = mpfr_get_prec(output->re);
+        ce_precise_complex inverse;
+        pc_init(&inverse, precision);
+        pc_mul(output, current, current);
+        pc_set_d(&inverse, 1.0 / 3.0, 0.0);
+        const int valid = pc_div(&inverse, &inverse, output);
+        mpfr_mul_d(output->re, current->re, 2.0 / 3.0, MPFR_RNDN);
+        mpfr_mul_d(output->im, current->im, 2.0 / 3.0, MPFR_RNDN);
+        pc_add(output, output, &inverse);
+        pc_clear(&inverse);
+        return valid && pc_finite(output);
     }
     if (config->kernel_kind == CE_MAP_KERNEL_POLYNOMIAL_PARAMETER) {
         const mpfr_prec_t precision = mpfr_get_prec(output->re);
@@ -712,13 +619,13 @@ static int pc_eval_map_point(ce_precise_complex *output, const ce_map_config *co
     pc_init(&current, precision); pc_init(&next, precision);
     if (config->zero_seed) pc_set_complex(&current, config->chain_seed);
     else pc_set(&current, point);
-    int valid = 1;
+    int valid = 0;
     const uint32_t count = config->chain_count;
     for (uint32_t iteration = 0; iteration < count; ++iteration) {
         valid = pc_eval_step(&next, config, &current, point);
         if (!valid) break;
-        if (mpfr_equal_p(next.re, current.re) && mpfr_equal_p(next.im, current.im)) break;
         pc_set(&current, &next);
+        if (pc_bailout(&current)) break;
     }
     if (valid) pc_set(output, &current);
     pc_clear(&current); pc_clear(&next);
@@ -847,26 +754,16 @@ static int pc_eval_function(ce_precise_complex *output, uint32_t function_id,
             pc_cos(&a, z); valid = pc_div(output, &one, &a);
             break;
         case CE_FN_EXP:
-            if (config->exp_base.im == 0.0 && fabs(config->exp_base.re - 2.71828182845904523536) < 1e-12) {
-                pc_exp(output, z);
-            } else {
-                pc_set_complex(&a, config->exp_base);
-                pc_log(&a, &a, NULL);
-                pc_mul(&a, z, &a);
-                pc_exp(output, &a);
-            }
+            pc_set_complex(&a, config->exp_base);
+            pc_log(&a, &a, NULL);
+            pc_mul(&a, z, &a);
+            pc_exp(output, &a);
             break;
         case CE_FN_LN:
             pc_log(&a, z, config);
-            if (config->log_base.im == 0.0 && fabs(config->log_base.re - 2.71828182845904523536) < 1e-12) {
-                pc_set(output, &a);
-            } else if (config->log_base.re == 0.0 && config->log_base.im == 0.0) {
-                valid = 0;
-            } else {
-                pc_set_complex(&b, config->log_base);
-                pc_log(&b, &b, NULL);
-                valid = pc_div(output, &a, &b);
-            }
+            pc_set_complex(&b, config->log_base);
+            pc_log(&b, &b, NULL);
+            valid = pc_div(output, &a, &b);
             break;
         case CE_FN_SINH:
             pc_sinh(output, z);
@@ -874,24 +771,17 @@ static int pc_eval_function(ce_precise_complex *output, uint32_t function_id,
         case CE_FN_TANH:
             pc_sinh(&a, z); pc_cosh(&b, z); valid = pc_div(output, &a, &b);
             break;
-        case CE_FN_ASIN: {
-            const int flip = mpfr_sgn(z->im) > 0;
-            ce_precise_complex w;
-            pc_init(&w, precision);
-            if (flip) pc_neg(&w, z); else pc_set(&w, z);
-            pc_mul(&a, &w, &w);
+        case CE_FN_ASIN:
+            pc_mul(&a, z, z);
             pc_sub(&a, &one, &a);
             pc_sqrt(&a, &a);
-            mpfr_neg(b.re, w.im, MPFR_RNDN);
-            mpfr_set(b.im, w.re, MPFR_RNDN);
+            mpfr_neg(b.re, z->im, MPFR_RNDN);
+            mpfr_set(b.im, z->re, MPFR_RNDN);
             pc_add(&a, &a, &b);
             pc_log(&a, &a, NULL);
             mpfr_set(output->re, a.im, MPFR_RNDN);
             mpfr_neg(output->im, a.re, MPFR_RNDN);
-            if (flip) pc_neg(output, output);
-            pc_clear(&w);
             break;
-        }
         case CE_FN_ATAN:
             mpfr_sub(a.re, one.re, z->im, MPFR_RNDN);
             mpfr_set(a.im, z->re, MPFR_RNDN);
@@ -908,7 +798,7 @@ static int pc_eval_function(ce_precise_complex *output, uint32_t function_id,
             pc_gamma(&a, z); pc_log(output, &a, NULL);
             break;
         case CE_FN_BESSEL:
-            pc_set_complex(&a, config->bessel_order); pc_bessel(output, z, &a, config);
+            pc_set_complex(&a, config->bessel_order); pc_bessel(output, z, &a);
             break;
         case CE_FN_POWER:
             pc_set_d(&a, config->fractional_power, 0.0); pc_pow(output, z, &a, config);
@@ -1067,7 +957,7 @@ static int pc_eval_dynamic_expression(ce_precise_complex *output,
             case 39:
                 if (size < 2u) { valid = 0; break; }
                 right = &stack[--size]; left = &stack[size - 1u];
-                pc_bessel(left, right, left, &base_config->function);
+                pc_bessel(left, right, left);
                 break;
             case 38:
                 if (!instruction->argument || instruction->argument > 2u || size < instruction->argument) {
@@ -1498,156 +1388,4 @@ int32_t ce_project_values_to_precise(const ce_map_config *config,
     pc_clear(&point); pc_clear(&mapped);
     pc_viewport_clear(&output_viewport);
     return 0;
-}
-
-typedef struct { double u0, v0, x0, y0, u1, v1, x1, y1; uint8_t ok0, ok1; uint32_t depth; } pc_curve_frame;
-
-/* Unified adaptive MPFR curve builder for deep-zoom planar rendering (precise->precise, precise->canvas, float64->precise). */
-int32_t ce_build_precise_curve(const ce_map_config *config, uint32_t map_points,
-                               uint32_t precision_bits,
-                               const char *input_center_re, const char *input_center_im,
-                               double input_zoom_power, uint32_t input_width, uint32_t input_height,
-                               const float *input_pixels, const ce_complex *source_points,
-                               uint32_t point_count,
-                               const char *output_center_re, const char *output_center_im,
-                               double output_zoom_power, uint32_t output_width, uint32_t output_height,
-                               double output_origin_x, double output_origin_y,
-                               double output_scale_x, double output_scale_y,
-                               double tolerance_sq, uint32_t max_depth,
-                               float *output_pixels, uint32_t output_capacity) {
-    const int has_in_vp = input_center_re && input_center_im && input_pixels;
-    const int has_out_vp = output_center_re && output_center_im;
-    if ((!has_in_vp && !source_points) || !output_pixels || !output_capacity || point_count < 2u ||
-        !ce_precision_valid(precision_bits) || (map_points && !config) || max_depth > 16u) return -1;
-    const mpfr_prec_t precision = ce_precision(precision_bits);
-    ce_precise_viewport in_vp, out_vp;
-    if (has_in_vp) {
-        pc_viewport_init(&in_vp, precision);
-        if (!pc_viewport_set(&in_vp, input_center_re, input_center_im, input_zoom_power, input_width, input_height)) {
-            pc_viewport_clear(&in_vp);
-            return -2;
-        }
-    }
-    if (has_out_vp) {
-        pc_viewport_init(&out_vp, precision);
-        if (!pc_viewport_set(&out_vp, output_center_re, output_center_im, output_zoom_power, output_width, output_height)) {
-            if (has_in_vp) pc_viewport_clear(&in_vp);
-            pc_viewport_clear(&out_vp);
-            return -2;
-        }
-    }
-
-    ce_precise_complex point, mapped;
-    pc_init(&point, precision); pc_init(&mapped, precision);
-    mpfr_t scratch;
-    mpfr_init2(scratch, precision);
-    const double tol_sq = fmax(tolerance_sq, 0.04);
-    const double min_sq = fmax(0.25, tol_sq);
-    const double max_sq = 1024.0;
-    const double box_w = has_out_vp ? (double)output_width : 4096.0;
-    const double box_h = has_out_vp ? (double)output_height : 4096.0;
-    const double pad = 0.5 * fmax(box_w, box_h);
-
-    #define PC_EVAL_PT(u, v, ox, oy, ok_out) do { \
-        if (has_in_vp) { \
-            ce_pixel_coordinate(point.re, in_vp.center_re, in_vp.x_span, input_width, (u), 0, scratch); \
-            ce_pixel_coordinate(point.im, in_vp.center_im, in_vp.y_span, input_height, (v), 1, scratch); \
-        } else { \
-            pc_set_d(&point, (u), (v)); \
-        } \
-        int _ok = isfinite(u) && isfinite(v) && (map_points \
-            ? pc_eval_map_derivative(&mapped, config, &point, config->derivative) \
-            : (pc_set(&mapped, &point), 1)); \
-        if (_ok) { \
-            if (has_out_vp) { \
-                float _pair[2]; \
-                pc_project_value(&out_vp, &mapped, scratch, _pair); \
-                (ox) = _pair[0]; (oy) = _pair[1]; \
-            } else { \
-                (ox) = output_origin_x + mpfr_get_d(mapped.re, MPFR_RNDN) * output_scale_x; \
-                (oy) = output_origin_y - mpfr_get_d(mapped.im, MPFR_RNDN) * output_scale_y; \
-            } \
-            _ok = isfinite(ox) && isfinite(oy) && fabs(ox) < 1e7 && fabs(oy) < 1e7; \
-        } else { (ox) = NAN; (oy) = NAN; } \
-        (ok_out) = (uint8_t)_ok; \
-    } while (0)
-
-    #define PC_OUTCODE(x, y) (((x) < -pad ? 1u : (x) > box_w + pad ? 2u : 0u) | ((y) < -pad ? 4u : (y) > box_h + pad ? 8u : 0u))
-
-    uint32_t count = 0u;
-    int open = 0, has_prev = 0;
-    double pu = 0.0, pv = 0.0, px = NAN, py = NAN;
-    uint8_t pok = 0u;
-    pc_curve_frame stack[48];
-
-    #define PC_EMIT(x, y) do { \
-        if (!open && count && !isnan(output_pixels[(count - 1u) * 2u])) { \
-            output_pixels[count * 2u] = NAN; output_pixels[count * 2u + 1u] = NAN; ++count; \
-        } \
-        output_pixels[count * 2u] = (float)(x); output_pixels[count * 2u + 1u] = (float)(y); ++count; \
-        open = 1; \
-    } while (0)
-
-    for (uint32_t i = 0u; i < point_count; ++i) {
-        const double u = has_in_vp ? (double)input_pixels[i * 2u] : source_points[i].re;
-        const double v = has_in_vp ? (double)input_pixels[i * 2u + 1u] : source_points[i].im;
-        if (!isfinite(u) || !isfinite(v)) { has_prev = 0; open = 0; continue; }
-        double ox, oy; uint8_t ok;
-        PC_EVAL_PT(u, v, ox, oy, ok);
-        if (!has_prev) { has_prev = 1; pu = u; pv = v; px = ox; py = oy; pok = ok; continue; }
-
-        uint32_t sp = 0u, span_splits = 0u;
-        stack[sp++] = (pc_curve_frame){pu, pv, px, py, u, v, ox, oy, pok, ok, 0u};
-        pu = u; pv = v; px = ox; py = oy; pok = ok;
-
-        while (sp > 0u) {
-            const pc_curve_frame f = stack[--sp];
-            const int can_split = span_splits < 256u && f.depth < max_depth && count + 8u < output_capacity && sp + 2u <= 48u;
-            const double um = 0.5 * (f.u0 + f.u1), vm = 0.5 * (f.v0 + f.v1);
-            double mx, my; uint8_t okm;
-            PC_EVAL_PT(um, vm, mx, my, okm);
-
-            if (!f.ok0 || !f.ok1 || !okm) {
-                if ((f.ok0 || f.ok1 || okm) && can_split) {
-                    ++span_splits;
-                    stack[sp++] = (pc_curve_frame){um, vm, mx, my, f.u1, f.v1, f.x1, f.y1, okm, f.ok1, f.depth + 1u};
-                    stack[sp++] = (pc_curve_frame){f.u0, f.v0, f.x0, f.y0, um, vm, mx, my, f.ok0, okm, f.depth + 1u};
-                } else open = 0;
-                continue;
-            }
-            const uint32_t cull_all = has_out_vp ? (PC_OUTCODE(f.x0, f.y0) & PC_OUTCODE(mx, my) & PC_OUTCODE(f.x1, f.y1)) : 0u;
-            if (f.depth >= 1u && cull_all) { open = 0; continue; }
-
-            const double dx = f.x1 - f.x0, dy = f.y1 - f.y0, len_sq = dx * dx + dy * dy;
-            const double ux = mx - f.x0, uy = my - f.y0, vx = f.x1 - mx, vy = f.y1 - my;
-            const double dot = ux * vx + uy * vy;
-            const double dmx = mx - 0.5 * (f.x0 + f.x1), dmy = my - 0.5 * (f.y0 + f.y1);
-            const double mid_sq = dmx * dmx + dmy * dmy;
-            const double cross = ux * dy - uy * dx;
-            const double perp_sq = len_sq > 1e-18 ? (cross * cross) / len_sq : (ux * ux + uy * uy);
-            const int sub = len_sq <= min_sq && mid_sq <= min_sq;
-            const int smooth = sub || (perp_sq <= tol_sq && mid_sq <= tol_sq * 16.0 && dot >= 0.0 && len_sq <= max_sq);
-            if (!smooth) {
-                if (can_split) {
-                    ++span_splits;
-                    stack[sp++] = (pc_curve_frame){um, vm, mx, my, f.u1, f.v1, f.x1, f.y1, okm, f.ok1, f.depth + 1u};
-                    stack[sp++] = (pc_curve_frame){f.u0, f.v0, f.x0, f.y0, um, vm, mx, my, f.ok0, okm, f.depth + 1u};
-                } else open = 0;
-                continue;
-            }
-            if (cull_all || count + 4u > output_capacity) { open = 0; continue; }
-            if (!open) PC_EMIT(f.x0, f.y0);
-            if (!sub) PC_EMIT(mx, my);
-            PC_EMIT(f.x1, f.y1);
-        }
-    }
-    #undef PC_EVAL_PT
-    #undef PC_OUTCODE
-    #undef PC_EMIT
-
-    mpfr_clear(scratch);
-    pc_clear(&point); pc_clear(&mapped);
-    if (has_in_vp) pc_viewport_clear(&in_vp);
-    if (has_out_vp) pc_viewport_clear(&out_vp);
-    return (int32_t)count;
 }

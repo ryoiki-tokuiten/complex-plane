@@ -9,49 +9,54 @@ int32_t ce_compute_taylor_coefficients(const ce_map_config *map_config,
                                        double center_re, double center_im, double radius,
                                        uint32_t step_count, uint32_t order,
                                        ce_complex *coefficients) {
-    if (!map_config || !coefficients || !(radius > 0.0) || !step_count || order > 128u ||
-        step_count <= order) return -1;
-    ce_complex *samples = (ce_complex *)malloc((size_t)step_count * sizeof(ce_complex));
-    ce_complex *values = (ce_complex *)malloc((size_t)step_count * sizeof(ce_complex));
-    uint8_t *valid = (uint8_t *)malloc((size_t)step_count);
+    if (!map_config || !coefficients || !(radius > 0.0) || !step_count || order > 128) return -1;
+    const ce_complex center = {center_re, center_im};
     double *acc_re = (double *)calloc((size_t)order + 1u, sizeof(double));
     double *acc_im = (double *)calloc((size_t)order + 1u, sizeof(double));
-    if (!samples || !values || !valid || !acc_re || !acc_im) {
-        free(samples); free(values); free(valid); free(acc_re); free(acc_im);
-        return -2;
-    }
-    for (uint32_t k = 0; k < step_count; ++k) {
-        const double theta = ((double)k / step_count) * CE_TWO_PI;
-        samples[k].re = center_re + radius * cos(theta);
-        samples[k].im = center_im + radius * sin(theta);
-    }
-    int32_t status = ce_evaluate_points(map_config, samples, step_count, values, valid);
-    if (status == 0) {
-        for (uint32_t k = 0; k < step_count; ++k) {
-            if (!valid[k] || !isfinite(values[k].re) || !isfinite(values[k].im)) { status = -3; break; }
-            const double theta = ((double)k / step_count) * CE_TWO_PI;
-            const double step_re = cos(-theta), step_im = sin(-theta);
-            double rot_re = 1.0, rot_im = 0.0;
-            for (uint32_t n = 0; n <= order; ++n) {
-                acc_re[n] += values[k].re * rot_re - values[k].im * rot_im;
-                acc_im[n] += values[k].re * rot_im + values[k].im * rot_re;
-                const double next_re = rot_re * step_re - rot_im * step_im;
-                rot_im = rot_re * step_im + rot_im * step_re;
-                rot_re = next_re;
-            }
+    if (!acc_re || !acc_im) { free(acc_re); free(acc_im); return -2; }
+    double previous_re = center.re + radius;
+    double previous_im = center.im;
+    for (uint32_t step = 1; step <= step_count; ++step) {
+        const double t = ((double)step / step_count) * CE_TWO_PI;
+        const double current_re = center.re + radius * cos(t);
+        const double current_im = center.im + radius * sin(t);
+        const double dz_re = current_re - previous_re;
+        const double dz_im = current_im - previous_im;
+        const ce_complex midpoint = {(previous_re + current_re) * 0.5,
+                                     (previous_im + current_im) * 0.5};
+        const ce_complex function_value = ce_eval_function(
+            map_config->function_id, midpoint, midpoint, &map_config->function
+        );
+        if (!isfinite(function_value.re) || !isfinite(function_value.im)) {
+            free(acc_re); free(acc_im); return -3;
         }
-    }
-    if (status == 0) {
-        const double inv_n = 1.0 / (double)step_count;
+        const double delta_re = midpoint.re - center.re;
+        const double delta_im = midpoint.im - center.im;
+        const double denominator = delta_re * delta_re + delta_im * delta_im;
+        if (!(denominator > 0.0) || !isfinite(denominator)) {
+            free(acc_re); free(acc_im); return -3;
+        }
+        const double inverse_re = delta_re / denominator;
+        const double inverse_im = -delta_im / denominator;
+        double power_re = inverse_re;
+        double power_im = inverse_im;
         for (uint32_t n = 0; n <= order; ++n) {
-            const double denom = pow(radius, (double)n);
-            const double cr = (acc_re[n] * inv_n) / denom;
-            const double ci = (acc_im[n] * inv_n) / denom;
-            if (!isfinite(cr) || !isfinite(ci)) { status = -3; break; }
-            coefficients[n].re = cr;
-            coefficients[n].im = ci;
+            const double fp_re = function_value.re * power_re - function_value.im * power_im;
+            const double fp_im = function_value.re * power_im + function_value.im * power_re;
+            acc_re[n] += fp_re * dz_re - fp_im * dz_im;
+            acc_im[n] += fp_re * dz_im + fp_im * dz_re;
+            const double next_re = power_re * inverse_re - power_im * inverse_im;
+            power_im = power_re * inverse_im + power_im * inverse_re;
+            power_re = next_re;
         }
+        previous_re = current_re;
+        previous_im = current_im;
     }
-    free(samples); free(values); free(valid); free(acc_re); free(acc_im);
-    return status;
+    for (uint32_t n = 0; n <= order; ++n) {
+        coefficients[n].re = acc_im[n] / CE_TWO_PI;
+        coefficients[n].im = -acc_re[n] / CE_TWO_PI;
+    }
+    free(acc_re);
+    free(acc_im);
+    return 0;
 }

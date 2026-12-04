@@ -6,11 +6,33 @@ import { requestUiRedraw } from '../../rendering/redraw-scheduler.js';
 import { getWPlaneMenuItems, getZPlaneMenuItems } from '../context-menu-model.js';
 import { setPlaneContextMenuHandlers } from '../ui-state.js';
 import { Overlays } from '../shell/overlays.jsx';
-import { Icon } from './icon.jsx';
 
 const VIEWPORT_MARGIN = 8;
-const SUBMENU_OFFSET = 6;
-const SUBMENU_CLOSE_DELAY_MS = 280;
+const SUBMENU_OFFSET = 10;
+const SUBMENU_CLOSE_DELAY_MS = 350;
+
+function CheckIcon() {
+    return <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+        <polyline points="20 6 9 17 4 12" />
+    </svg>;
+}
+
+function DownloadIcon() {
+    return <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <polyline points="7 10 12 15 17 10" />
+        <line x1="12" y1="15" x2="12" y2="3" />
+    </svg>;
+}
+
+function SubmenuArrow() {
+    return <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+        <polyline points="9 18 15 12 9 6" />
+    </svg>;
+}
 
 function childrenFor(item) {
     return typeof item.getSubmenu === 'function' ? item.getSubmenu() : item.children;
@@ -45,12 +67,12 @@ function MenuButton({ item, topLevel = false, openSubmenu, hideSubmenu, close, c
         disabled={item.disabled} onClick={run} onMouseEnter={enter}
         onMouseLeave={children?.length ? scheduleClose : undefined}>
         {item.type === 'checkbox'
-            ? <span class="plane-context-menu-check">{item.checked && <Icon name="check" size={14} />}</span>
+            ? <span class="plane-context-menu-check">{item.checked && <CheckIcon />}</span>
             : topLevel
-                ? <span class="plane-context-menu-icon">{item.icon === 'download' && <Icon name="download" size={15} />}</span>
+                ? <span class="plane-context-menu-icon">{item.icon === 'download' && <DownloadIcon />}</span>
                 : <span class="plane-context-menu-check" />}
         <span class="plane-context-menu-label">{item.label}</span>
-        {children?.length ? <span class="plane-context-menu-arrow"><Icon name="chevron-right" size={14} /></span> : null}
+        {children?.length ? <span class="plane-context-menu-arrow"><SubmenuArrow /></span> : null}
     </button>;
 }
 
@@ -164,11 +186,13 @@ export function PlaneContextMenu({ theme }) {
             const items = planeType === 'z' ? getZPlaneMenuItems() : getWPlaneMenuItems();
             if (!items?.length) return close();
             hideSubmenu();
-            const isButton = event.type === 'click' && event.currentTarget?.getBoundingClientRect;
-            const rect = isButton ? event.currentTarget.getBoundingClientRect() : null;
-            const x = rect ? rect.left : event.clientX;
-            const y = rect ? rect.bottom + 4 : event.clientY;
-            setMenu({ items, requestedLeft: x, requestedTop: y, left: x, top: y });
+            setMenu({
+                items,
+                requestedLeft: event.clientX,
+                requestedTop: event.clientY,
+                left: event.clientX,
+                top: event.clientY
+            });
         };
         const unregister = setPlaneContextMenuHandlers(open, close);
         const dismiss = event => {

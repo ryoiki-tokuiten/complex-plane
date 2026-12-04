@@ -55,11 +55,11 @@ int32_t ce_generate_transform_signal(uint32_t signal_type, double frequency, dou
                 value = amplitude * sin(omega * t + modulation_index * sin(mod_freq * t));
                 break;
             }
-            case 7: { // chirp: instant_freq(t) = w0 + (w1 - w0) * (t / T), phase = integral = w0*t + 0.5*(w1 - w0)*t^2/T
+            case 7: { // chirp
                 const double start_freq = omega;
                 const double end_freq = omega * 3.0;
-                const double phase = start_freq * t + 0.5 * (end_freq - start_freq) * t * t / time_window;
-                value = amplitude * sin(phase);
+                const double instant_freq = start_freq + (end_freq - start_freq) * (t / time_window);
+                value = amplitude * sin(instant_freq * t);
                 break;
             }
             case 8: { // damped_sine
@@ -114,7 +114,7 @@ int32_t ce_generate_transform_signal(uint32_t signal_type, double frequency, dou
 int32_t ce_compute_spectrum(const double *values, uint32_t count,
                                    double *frequencies, double *reals, double *imags,
                                    double *magnitudes, double *phases) {
-    if (!values || !count || count > 0x40000000u || !frequencies || !reals || !imags || !magnitudes || !phases) return -1;
+    if (!values || !count || !frequencies || !reals || !imags || !magnitudes || !phases) return -1;
     uint32_t padded = 1;
     while (padded < count) padded <<= 1u;
     ce_complex *data = calloc(padded, sizeof(ce_complex));
@@ -154,11 +154,10 @@ int32_t ce_compute_spectrum(const double *values, uint32_t count,
         }
     }
     const double inverse_count = 1.0 / (double)count;
-    const double freq_scale = (double)count / (double)padded;
     for (uint32_t i = 0; i < count; ++i) {
         const double real = data[i].re * inverse_count;
         const double imag = data[i].im * inverse_count;
-        frequencies[i] = (double)i * freq_scale;
+        frequencies[i] = (double)i;
         reals[i] = real;
         imags[i] = imag;
         magnitudes[i] = hypot(real, imag);
@@ -189,7 +188,9 @@ int32_t ce_build_laplace_winding(const double *times, const double *values,
         max_amplitude = fmax(max_amplitude, fabs(values[i]));
     }
 
-    const double cutoff = times[0] + (times[count - 1u] - times[0]) * progress;
+    const double dt = times[1] - times[0];
+    if (!isfinite(dt) || dt <= 0.0) return -4;
+    const double cutoff = times[count - 1u] * progress;
     uint32_t visible = 0u;
     double sum_re = 0.0;
     double sum_im = 0.0;
@@ -208,11 +209,8 @@ int32_t ce_build_laplace_winding(const double *times, const double *values,
         const double imaginary = weighted_value * sin(angle);
         if (!isfinite(real) || !isfinite(imaginary)) return -6;
         wound[visible] = (ce_complex){real, imaginary};
-        if (visible > 0u) {
-            const double step_dt = times[i] - times[i - 1u];
-            sum_re += 0.5 * (wound[visible - 1u].re + real) * step_dt;
-            sum_im += 0.5 * (wound[visible - 1u].im + imaginary) * step_dt;
-        }
+        sum_re += real * dt;
+        sum_im += imaginary * dt;
         radius = fmax(radius, hypot(real, imaginary));
         radius = fmax(radius, hypot(sum_re, sum_im));
         visible += 1u;
