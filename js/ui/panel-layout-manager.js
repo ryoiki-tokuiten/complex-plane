@@ -3,9 +3,9 @@ import { state, subscribeState } from '../store/state.js';
 import { setupVisualParameters } from '../utils/dom-utils.js';
 import { requestDomainRedraw } from '../rendering/redraw-scheduler.js';
 
-const GAP = 24, MIN_W = 220, MIN_H = 180, MAX_W = 2560, MAX_H = 2000, SNAP = 28;
+const GAP = 12, MIN_W = 220, MIN_H = 180, MAX_W = 2560, MAX_H = 2000, SNAP = 24;
 const STORAGE_PREFIX = 'complex_panelLayout_';
-const LAYOUT_VERSION = 'v8';
+const LAYOUT_VERSION = 'v9';
 const NORMAL_PANELS = ['z_plane_column', 'w_plane_column', 'graph_column'];
 
 const layout = signal({});
@@ -20,13 +20,12 @@ let layoutKey = '', zIndex = 10, redrawFrame = null;
 const px = v => `${Math.round(v)}px`;
 const num = v => Number.parseFloat(v) || 0;
 const rect = (l, t, w, h) => ({ left: px(l), top: px(t), width: px(w), height: px(h) });
-const vertical = () => Boolean(state.verticalLayoutEnabled);
 const mode = () => state.laplaceModeEnabled ? 'laplace' : state.realPlotsEnabled ? 'real_plots' : 'normal';
-const storageKey = () => `${STORAGE_PREFIX}${mode()}_${vertical() ? 'vert' : 'horiz'}_${LAYOUT_VERSION}`;
+const storageKey = () => `${STORAGE_PREFIX}${mode()}_${LAYOUT_VERSION}`;
 
 const panelSize = (w, h) => ({
-    width: Math.max(MIN_W, vertical() ? w : Math.floor((Math.max(480, w) - GAP) / 2)),
-    height: Math.max(MIN_H, vertical() ? Math.floor((Math.max(400, h) - GAP) / 2) : h)
+    width: Math.max(MIN_W, Math.floor((Math.max(480, w) - GAP) / 2)),
+    height: Math.max(MIN_H, h)
 });
 
 function visiblePanelIds() {
@@ -40,9 +39,7 @@ function visiblePanelIds() {
 
 function computeNormalModeLayout(width, height) {
     const s = panelSize(width, height);
-    return Object.fromEntries(NORMAL_PANELS.map((id, i) => [id, rect(
-        vertical() ? 0 : i * (s.width + GAP), vertical() ? i * (s.height + GAP) : 0, s.width, s.height
-    )]));
+    return Object.fromEntries(NORMAL_PANELS.map((id, i) => [id, rect(i * (s.width + GAP), 0, s.width, s.height)]));
 }
 
 function computeRealPlotsLayout(width, height) {
@@ -50,22 +47,11 @@ function computeRealPlotsLayout(width, height) {
     const s = panelSize(width, height);
     return {
         real_plots_column: rect(0, 0, s.width, s.height),
-        contour_2d_column: vertical() ? rect(0, s.height + GAP, s.width, s.height) : rect(s.width + GAP, 0, s.width, s.height)
+        contour_2d_column: rect(s.width + GAP, 0, s.width, s.height)
     };
 }
 
 function computeLaplaceModeLayout(width, height) {
-    if (vertical()) {
-        const pw = Math.max(MIN_W, width), ph = Math.max(MIN_H, Math.floor((Math.max(400, height) - GAP) / 2));
-        const hw = Math.max(MIN_W, Math.floor((pw - GAP) / 2));
-        const r3 = Math.max(340, Math.floor(ph * 0.85)), r4 = Math.max(280, Math.floor(ph * 0.7)), r5 = Math.max(500, Math.floor(ph * 1.4));
-        const t2 = ph + GAP, t3 = t2 + ph + GAP, t4 = t3 + r3 + GAP, t5 = t4 + r4 + GAP;
-        return {
-            z_plane_column: rect(0, 0, pw, ph), w_plane_column: rect(0, t2, pw, ph),
-            fourier_3d_column: rect(0, t3, pw, r3), laplace_com_column: rect(0, t4, hw, r4),
-            laplace_spectrum_column: rect(hw + GAP, t4, hw, r4), laplace_3d_column: rect(0, t5, pw, r5)
-        };
-    }
     const track = Math.max(460, Math.floor((Math.max(800, width) - GAP) / 2)), comb = track * 2 + GAP;
     const sh = Math.max(480, height), r2 = Math.max(380, Math.floor(sh * 0.75)), r3 = Math.max(340, Math.floor(sh * 0.6));
     const t2 = sh + GAP, t3 = t2 + r2 + GAP;
@@ -80,13 +66,12 @@ function computeLaplaceModeLayout(width, height) {
 function nextSlot(panels, w, h) {
     const vals = Object.values(panels);
     if (!vals.length) return rect(0, 0, w, h);
-    let right = 0, bottom = 0, top = Infinity;
+    let right = 0, top = Infinity;
     for (const p of vals) {
         right = Math.max(right, num(p.left) + (num(p.width) || w));
-        bottom = Math.max(bottom, num(p.top) + (num(p.height) || h));
         top = Math.min(top, num(p.top));
     }
-    return vertical() ? rect(0, bottom + GAP, w, h) : rect(right + GAP, top, w, h);
+    return rect(right + GAP, top, w, h);
 }
 
 function compactAxis(boxes, axis) {
@@ -113,11 +98,11 @@ function resolvePanelCollisions(panels, activeId = null) {
         const left = num(p.left), top = num(p.top), width = num(p.width) || 500, height = num(p.height) || 400;
         return { id, left, top, width, height, right: left + width, bottom: top + height };
     });
-    const pushAway = (pusher, target, forceY) => {
+    const pushAway = (pusher, target) => {
         const ox = Math.min(pusher.right, target.right) - Math.max(pusher.left, target.left);
         const oy = Math.min(pusher.bottom, target.bottom) - Math.max(pusher.top, target.top);
         if (ox <= 0 || oy <= 0) return false;
-        if (forceY || (ox > oy && (vertical() || target.top >= pusher.top + Math.floor(pusher.height * 0.4)))) {
+        if (ox > oy && target.top >= pusher.top + Math.floor(pusher.height * 0.4)) {
             target.top = pusher.bottom + GAP; target.bottom = target.top + target.height;
         } else {
             target.left = pusher.right + GAP; target.right = target.left + target.width;
@@ -127,18 +112,18 @@ function resolvePanelCollisions(panels, activeId = null) {
     for (let pass = 0; pass < 8; pass++) {
         let moved = false;
         const active = activeId ? boxes.find(b => b.id === activeId) : null;
-        if (active) for (const o of boxes) if (o !== active && pushAway(active, o, false)) moved = true;
+        if (active) for (const o of boxes) if (o !== active && pushAway(active, o)) moved = true;
         for (let i = 0; i < boxes.length; i++) {
             for (let j = i + 1; j < boxes.length; j++) {
                 let a = boxes[i], b = boxes[j];
                 if (active && (a === active || b === active)) continue;
-                if (vertical() ? a.top > b.top : (a.left > b.left || (a.left === b.left && a.top > b.top))) [a, b] = [b, a];
-                if (pushAway(a, b, vertical())) moved = true;
+                if (a.left > b.left || (a.left === b.left && a.top > b.top)) [a, b] = [b, a];
+                if (pushAway(a, b)) moved = true;
             }
         }
         if (!moved) break;
     }
-    if (!vertical()) compactAxis(boxes, 'x');
+    compactAxis(boxes, 'x');
     compactAxis(boxes, 'y');
     for (const b of boxes) { result[b.id].left = px(b.left); result[b.id].top = px(b.top); }
     return result;

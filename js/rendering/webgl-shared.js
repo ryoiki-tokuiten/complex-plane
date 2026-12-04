@@ -17,17 +17,23 @@ uniform float u_branchCutAngle;
 const float PI = 3.1415926535897932384626433832795;
 const float TWO_PI = 6.283185307179586476925286766559;
 const float LOG_TWO = 0.6931471805599453094172321214582;
-const int ZETA_GPU_TERMS = 72;
+const float LOG_PI = 1.1447298858494002;
 
-float safeExp(float x) { return exp(clamp(x, -87.0, 87.0)); }
-float coshCompat(float x) { return 0.5 * (safeExp(x) + safeExp(-x)); }
-float sinhCompat(float x) { return 0.5 * (safeExp(x) - safeExp(-x)); }
+float safeExp(float x) { return exp(x); }
+float coshCompat(float x) { return 0.5 * (exp(x) + exp(-x)); }
+float sinhCompat(float x) { return 0.5 * (exp(x) - exp(-x)); }
 bool isFiniteFloatCompat(float value) { return (value == value) && abs(value) < ${DOMAIN_DYNAMICS_MAX_FINITE_MAGNITUDE.toExponential(1)}; }
 bool isFiniteVec2Compat(vec2 value) { return isFiniteFloatCompat(value.x) && isFiniteFloatCompat(value.y); }
 vec2 complexAdd(vec2 a, vec2 b) { return a + b; }
 vec2 complexMul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
-vec2 complexDiv(vec2 num, vec2 den) { float denMagSq = max(dot(den, den), 1.0e-30); return vec2((num.x * den.x + num.y * den.y) / denMagSq, (num.y * den.x - num.x * den.y) / denMagSq); }
-vec2 complexExp(vec2 z) { float e = safeExp(z.x); return vec2(e * cos(z.y), e * sin(z.y)); }
+vec2 complexDiv(vec2 num, vec2 den) {
+  float m = max(abs(den.x), abs(den.y));
+  if (m == 0.0) return vec2(1.0e38);
+  vec2 ds = den / m;
+  float denMagSq = dot(ds, ds);
+  return vec2((num.x * ds.x + num.y * ds.y) / (denMagSq * m), (num.y * ds.x - num.x * ds.y) / (denMagSq * m));
+}
+vec2 complexExp(vec2 z) { float e = exp(z.x); return vec2(e * cos(z.y), e * sin(z.y)); }
 vec2 complexLn(vec2 z) { return vec2(log(length(z)), atan(z.y, z.x)); }
 float activeBranchArgument(vec2 z) {
   float argument = atan(z.y, z.x);
@@ -38,6 +44,30 @@ float activeBranchArgument(vec2 z) {
 vec2 complexLnActive(vec2 z) { return vec2(log(length(z)), activeBranchArgument(z)); }
 vec2 complexSin(vec2 z) { return vec2(sin(z.x) * coshCompat(z.y), cos(z.x) * sinhCompat(z.y)); }
 vec2 complexCos(vec2 z) { return vec2(cos(z.x) * coshCompat(z.y), -sin(z.x) * sinhCompat(z.y)); }
+vec2 complexTan(vec2 z) {
+  if (abs(z.y) >= 18.0) return vec2(0.0, z.y >= 0.0 ? 1.0 : -1.0);
+  vec2 d = complexCos(z);
+  return dot(d, d) == 0.0 ? vec2(1.0e38) : complexDiv(complexSin(z), d);
+}
+vec2 complexSec(vec2 z) {
+  if (abs(z.y) >= 18.0) {
+    float mag = 2.0 * exp(-abs(z.y));
+    return vec2(mag * cos(z.x), (z.y >= 0.0 ? mag : -mag) * sin(z.x));
+  }
+  vec2 d = complexCos(z);
+  return dot(d, d) == 0.0 ? vec2(1.0e38) : complexDiv(vec2(1.0, 0.0), d);
+}
+vec2 complexLogSinPi(vec2 z) {
+  float ay = abs(z.y);
+  float xr = z.x - 2.0 * floor(z.x * 0.5);
+  if (ay > 15.0) {
+    float re = PI * ay - LOG_TWO;
+    float im = z.y > 0.0 ? (0.5 * PI - PI * xr) : (-0.5 * PI + PI * xr);
+    im -= TWO_PI * floor((im + PI) / TWO_PI);
+    return vec2(re, im);
+  }
+  return complexLn(complexSin(vec2(PI * xr, PI * z.y)));
+}
 vec2 complexSqrt(vec2 z) { float r = length(z); if (r < 1.0e-20) return vec2(0.0); float a = atan(z.y, z.x) * 0.5; float sr = sqrt(r); return vec2(sr * cos(a), sr * sin(a)); }
 vec2 complexExpWithBase(vec2 z) {
   if (dot(u_expBase, u_expBase) < 1.0e-20) return vec2(1.0e31);
@@ -66,21 +96,51 @@ ${useGamma ? `vec2 complexLogGammaPositive(vec2 z) {
   return vec2(0.9189385332046727, 0.0) + complexMul(z - vec2(0.5, 0.0), complexLn(t)) - t + complexLn(x);
 }
 vec2 complexLogGamma(vec2 z) {
-  if (z.x < 0.5) return vec2(log(PI), 0.0) - complexLn(complexSin(PI * z)) - complexLogGammaPositive(vec2(1.0 - z.x, -z.y));
+  if (z.x < 0.5) return vec2(LOG_PI, 0.0) - complexLogSinPi(z) - complexLogGammaPositive(vec2(1.0 - z.x, -z.y));
   return complexLogGammaPositive(z);
 }
-vec2 complexGamma(vec2 z) { return complexExp(complexLogGamma(z)); }` : `
+vec2 complexGamma(vec2 z) {
+  if (z.y == 0.0 && z.x <= 0.0 && floor(z.x) == z.x) return vec2(1.0e38);
+  return complexExp(complexLogGamma(z));
+}` : `
 vec2 complexLogGamma(vec2 z) { return vec2(0.0); }
 vec2 complexGamma(vec2 z) { return vec2(0.0); }
 `}
 
-${useBessel ? `vec2 complexBesselJ(vec2 z, vec2 orderValue) {
+${useBessel ? `vec2 complexBesselHankel(vec2 z, vec2 orderValue) {
+  vec2 mu = 4.0 * complexMul(orderValue, orderValue);
+  vec2 inv8z = complexDiv(vec2(0.125, 0.0), z);
+  vec2 p = vec2(1.0, 0.0), q = vec2(0.0), term = vec2(1.0, 0.0);
+  float prevMag = 1.0;
+  for (int k = 1; k <= 12; k++) {
+    float odd = float(2 * k - 1);
+    vec2 next = complexDiv(complexMul(complexMul(term, vec2(mu.x - odd * odd, mu.y)), inv8z), vec2(float(k), 0.0));
+    float mag = length(next);
+    if (!isFiniteFloatCompat(mag) || (k > 2 && mag > prevMag)) break;
+    term = next; prevMag = mag;
+    float sgn = mod(floor(float(k) * 0.5), 2.0) > 0.5 ? -1.0 : 1.0;
+    if (mod(float(k), 2.0) > 0.5) q += sgn * term; else p += sgn * term;
+    if (mag <= 1.0e-7) break;
+  }
+  vec2 omega = vec2(z.x - 0.5 * PI * orderValue.x - 0.25 * PI, z.y - 0.5 * PI * orderValue.y);
+  vec2 scale = complexSqrt(complexDiv(vec2(2.0 / PI, 0.0), z));
+  return complexMul(scale, complexMul(p, complexCos(omega)) - complexMul(q, complexSin(omega)));
+}
+vec2 complexBesselJ(vec2 z, vec2 orderValue) {
   vec2 nu = orderValue;
   float signValue = 1.0;
   float nearest = floor(-nu.x + 0.5);
   if (abs(nu.y) < 1.0e-6 && nu.x < 0.0 && abs(-nu.x - nearest) < 1.0e-5) { nu.x = -nu.x; if (mod(nearest, 2.0) > 0.5) signValue = -1.0; }
-  if (dot(z, z) < 1.0e-20) return abs(nu.x) < 1.0e-6 && abs(nu.y) < 1.0e-6 ? vec2(signValue, 0.0) : vec2(0.0);
-  vec2 term = complexExp(complexMul(nu, complexLn(z * 0.5)) - complexLogGamma(nu + vec2(1.0, 0.0)));
+  if (dot(z, z) < 1.0e-20) return (abs(nu.x) < 1.0e-6 && abs(nu.y) < 1.0e-6) ? vec2(signValue, 0.0) : (nu.x > 0.0 ? vec2(0.0) : vec2(1.0e38));
+  if (length(z) >= 16.0 + 0.35 * dot(nu, nu)) {
+    if (z.x < 0.0) {
+      vec2 zp = -z;
+      vec2 phase = complexExp(complexMul(nu, complexLnActive(z) - complexLn(zp)));
+      return signValue * complexMul(phase, complexBesselHankel(zp, nu));
+    }
+    return signValue * complexBesselHankel(z, nu);
+  }
+  vec2 term = complexExp(complexMul(nu, complexLnActive(z * 0.5)) - complexLogGamma(nu + vec2(1.0, 0.0)));
   vec2 sum = term;
   vec2 stepValue = -0.25 * complexMul(z, z);
   for (int k = 0; k < 128; k++) {
@@ -96,25 +156,70 @@ ${usePoly ? `vec2 evalPolynomial(vec2 z, int degree, vec2 coeffs[11]) { vec2 acc
 
 vec2 complexPowPositiveRealBase(float positiveBase, vec2 exponent) { float lnBase = log(max(positiveBase, 1.0e-30)); float magnitude = safeExp(exponent.x * lnBase); float angle = exponent.y * lnBase; return vec2(magnitude * cos(angle), magnitude * sin(angle)); }
 
-${useZeta ? `bool evaluateZeta(vec2 s, float contEnabled, float reflBoundary, out vec2 value) { if (abs(s.x - 1.0) < 1.0e-6 && abs(s.y) < 1.0e-6) return false; if (contEnabled < 0.5 && s.x <= reflBoundary) return false; vec2 etaSum = vec2(0.0, 0.0); vec2 negS = vec2(-s.x, -s.y); for (int n = 1; n <= ZETA_GPU_TERMS; n++) { vec2 nPowNegS = complexPowPositiveRealBase(float(n), negS); float alternatingSign = (mod(float(n), 2.0) < 0.5) ? -1.0 : 1.0; etaSum += nPowNegS * alternatingSign; } vec2 oneMinusS = vec2(1.0 - s.x, -s.y); vec2 twoPowOneMinusS = complexPowPositiveRealBase(2.0, oneMinusS); vec2 denominator = vec2(1.0, 0.0) - twoPowOneMinusS; if (dot(denominator, denominator) < 1.0e-18) return false; value = complexDiv(etaSum, denominator); return isFiniteVec2Compat(value); }` : `bool evaluateZeta(vec2 s, float contEnabled, float reflBoundary, out vec2 value) { value = vec2(0.0); return false; }`}
+${useZeta ? `bool evaluateZetaEm(vec2 s, out vec2 value) {
+  vec2 sm1 = vec2(s.x - 1.0, s.y);
+  if (dot(sm1, sm1) < 1.0e-12) return false;
+  const int M = 16;
+  const float invM = 1.0 / 16.0;
+  const float invM2 = invM * invM;
+  vec2 negS = -s;
+  vec2 sum = vec2(1.0, 0.0);
+  vec2 mPow = vec2(0.0);
+  for (int n = 2; n <= M; n++) {
+    vec2 t = complexPowPositiveRealBase(float(n), negS);
+    if (n < M) sum += t; else mPow = t;
+  }
+  sum += complexDiv(mPow * float(M), sm1) + 0.5 * mPow;
+  vec2 term = complexMul(s, mPow * invM);
+  sum += term * (1.0 / 12.0);
+  term = complexMul(term, complexMul(s + vec2(1.0, 0.0), s + vec2(2.0, 0.0))) * invM2;
+  sum += term * (-1.0 / 720.0);
+  term = complexMul(term, complexMul(s + vec2(3.0, 0.0), s + vec2(4.0, 0.0))) * invM2;
+  sum += term * (1.0 / 30240.0);
+  term = complexMul(term, complexMul(s + vec2(5.0, 0.0), s + vec2(6.0, 0.0))) * invM2;
+  sum += term * (-1.0 / 1209600.0);
+  value = sum;
+  return isFiniteVec2Compat(value);
+}
+bool evaluateZeta(vec2 s, float contEnabled, float reflBoundary, out vec2 value) {
+  if (dot(s - vec2(1.0, 0.0), s - vec2(1.0, 0.0)) < 1.0e-12) return false;
+  if (contEnabled < 0.5) {
+    if (s.x <= reflBoundary) return false;
+    return evaluateZetaEm(s, value);
+  }
+  if (s.x == 0.0 && s.y == 0.0) { value = vec2(-0.5, 0.0); return true; }
+  if (s.y == 0.0 && s.x < 0.0 && floor(s.x) == s.x && mod(abs(s.x), 2.0) < 0.5) { value = vec2(0.0); return true; }
+  if (s.x >= 0.5) return evaluateZetaEm(s, value);
+  vec2 oneMinusS = vec2(1.0 - s.x, -s.y);
+  vec2 zetaRef = vec2(0.0);
+  if (!evaluateZetaEm(oneMinusS, zetaRef)) return false;
+  vec2 logPref = s * LOG_TWO + (s - vec2(1.0, 0.0)) * LOG_PI + complexLogSinPi(0.5 * s) + complexLogGamma(oneMinusS);
+  value = complexMul(complexExp(logPref), zetaRef);
+  return isFiniteVec2Compat(value);
+}` : `bool evaluateZeta(vec2 s, float contEnabled, float reflBoundary, out vec2 value) { value = vec2(0.0); return false; }`}
 
 vec2 complexSinh(vec2 z) { return vec2(sinhCompat(z.x) * cos(z.y), coshCompat(z.x) * sin(z.y)); }
 vec2 complexCosh(vec2 z) { return vec2(coshCompat(z.x) * cos(z.y), sinhCompat(z.x) * sin(z.y)); }
-vec2 complexTanh(vec2 z) { vec2 den = complexCosh(z); if (dot(den,den) < 1.0e-18) return vec2(0.0); return complexDiv(complexSinh(z), den); }
+vec2 complexTanh(vec2 z) {
+  if (abs(z.x) >= 18.0) return vec2(z.x >= 0.0 ? 1.0 : -1.0, 0.0);
+  vec2 den = complexCosh(z);
+  if (dot(den, den) == 0.0) return vec2(1.0e38);
+  return complexDiv(complexSinh(z), den);
+}
 
 bool evaluateBasicFuncShared(float fId, vec2 z, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped) {
   ${(!usedFids || usedFids.has(1)) ? `if (abs(fId - 1.0) < 0.5) { mapped = complexCos(z); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(2)) ? `if (abs(fId - 2.0) < 0.5) { mapped = complexSin(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(3)) ? `if (abs(fId - 3.0) < 0.5) { vec2 denTan = complexCos(z); if (dot(denTan, denTan) < 1.0e-18) return false; mapped = complexDiv(complexSin(z), denTan); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(4)) ? `if (abs(fId - 4.0) < 0.5) { vec2 denSec = complexCos(z); if (dot(denSec, denSec) < 1.0e-18) return false; mapped = complexDiv(vec2(1.0, 0.0), denSec); return isFiniteVec2Compat(mapped); }` : ''}
+  ${(!usedFids || usedFids.has(3)) ? `if (abs(fId - 3.0) < 0.5) { mapped = complexTan(z); return isFiniteVec2Compat(mapped); }` : ''}
+  ${(!usedFids || usedFids.has(4)) ? `if (abs(fId - 4.0) < 0.5) { mapped = complexSec(z); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(5)) ? `if (abs(fId - 5.0) < 0.5) { mapped = complexExpWithBase(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(6)) ? `if (abs(fId - 6.0) < 0.5) { if (dot(z, z) < 1.0e-20) return false; mapped = complexLogWithBase(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(8)) ? `if (abs(fId - 8.0) < 0.5) { vec2 num = complexAdd(complexMul(mA, z), mB); vec2 den = complexAdd(complexMul(mC, z), mD); if (dot(den, den) < 1.0e-18) return false; mapped = complexDiv(num, den); return isFiniteVec2Compat(mapped); }` : ''}
+  ${(!usedFids || usedFids.has(6)) ? `if (abs(fId - 6.0) < 0.5) { if (dot(z, z) == 0.0) return false; mapped = complexLogWithBase(z); return isFiniteVec2Compat(mapped); }` : ''}
+  ${(!usedFids || usedFids.has(8)) ? `if (abs(fId - 8.0) < 0.5) { vec2 num = complexAdd(complexMul(mA, z), mB); vec2 den = complexAdd(complexMul(mC, z), mD); if (dot(den, den) == 0.0) return false; mapped = complexDiv(num, den); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(9)) ? `if (abs(fId - 9.0) < 0.5) { mapped = evalPolynomial(z, polyDeg, polyCoeffs); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(11)) ? `if (abs(fId - 11.0) < 0.5) { return evaluateZeta(z, zetaCont, zetaRefl, mapped); }` : ''}
   ${(!usedFids || usedFids.has(12)) ? `if (abs(fId - 12.0) < 0.5) { mapped = complexSinh(z); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(14)) ? `if (abs(fId - 14.0) < 0.5) { mapped = complexTanh(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(15)) ? `if (abs(fId - 15.0) < 0.5) { if (dot(z,z) < 1.0e-20) { mapped = vec2(0.0); return true; } vec2 lnZ = complexLnActive(z); mapped = complexExp(vec2(fracPower * lnZ.x, fracPower * lnZ.y)); return isFiniteVec2Compat(mapped); }` : ''}
+  ${(!usedFids || usedFids.has(15)) ? `if (abs(fId - 15.0) < 0.5) { if (dot(z, z) == 0.0) { if (fracPower > 0.0) { mapped = vec2(0.0); return true; } if (fracPower == 0.0) { mapped = vec2(1.0, 0.0); return true; } return false; } vec2 lnZ = complexLnActive(z); mapped = complexExp(vec2(fracPower * lnZ.x, fracPower * lnZ.y)); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(18)) ? `if (abs(fId - 18.0) < 0.5) { mapped = complexArcsin(z); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(19)) ? `if (abs(fId - 19.0) < 0.5) { mapped = complexArctan(z); return isFiniteVec2Compat(mapped); }` : ''}
   ${(!usedFids || usedFids.has(20)) ? `if (abs(fId - 20.0) < 0.5) { mapped = complexGamma(z); return isFiniteVec2Compat(mapped); }` : ''}
@@ -303,30 +408,6 @@ export class WebGLProgramPipeline {
         this.pending.clear();
         this.ready.clear();
     }
-}
-
-export function getWebGLBackendInfoShared(gl) {
-    if (!gl) throw new Error('WebGL backend inspection requires a context.');
-    const info = {
-        vendor: gl.getParameter(gl.VENDOR),
-        renderer: gl.getParameter(gl.RENDERER),
-        version: gl.getParameter(gl.VERSION),
-        shadingLanguageVersion: gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
-        unmaskedVendor: null,
-        unmaskedRenderer: null,
-        softwareBackend: false
-    };
-
-    if (typeof info.renderer !== 'string' || !info.renderer) {
-        throw new Error('WebGL did not report a renderer.');
-    }
-    const rendererString = info.renderer.toLowerCase();
-    info.softwareBackend =
-        rendererString.includes('swiftshader') ||
-        rendererString.includes('llvmpipe') ||
-        rendererString.includes('softpipe') ||
-        rendererString.includes('software');
-    return info;
 }
 
 export function getWebGLFunctionIdShared(functionName, ignoreDynamic = false) {

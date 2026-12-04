@@ -1,4 +1,4 @@
-import { state, zPlaneParams } from '../store/state.js';
+import { state, zPlaneParams, getEffectiveChainCount } from '../store/state.js';
 import { getCanvasBackgroundColor } from '../frontend/theme.js';
 import { computeTaylorSeriesCoefficients } from '../native/map-runtime.js';
 import { ZETA_REFLECTION_POINT_RE } from '../constants/numerical.js';
@@ -17,7 +17,8 @@ import {
 import {
   BC_OP,
   BC_LIMITS,
-  compileStateToBytecode
+  compileStateToBytecode,
+  bytecodeSignature
 } from '../math/expression/gpu-bytecode.js';
 import {
   getBranchWindowLabel,
@@ -142,7 +143,8 @@ uniform vec2 u_taylorCoefficients[${TAYLOR_COEFFICIENT_COUNT}];
 #define u_wirePass u_branchParams.w
 #define u_contoursEnabled u_contourParams.x
 #define u_contourInterval u_contourParams.y
-#define u_contourThickness u_contourParams.z`;
+#define u_contourThickness u_contourParams.z
+#define u_taylorRadiusSq u_contourParams.w`;
 
 const EMPTY_DYNAMIC_AGGREGATE_GLSL = `bool evaluateDynamicAggregate(vec2 s, vec2 c, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped) { mapped = vec2(0.0); return false; }
 bool evaluateDynamicAggregateOnSheet(vec2 s, vec2 c, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped) { mapped = vec2(0.0); return false; }`;
@@ -191,7 +193,7 @@ bool pointTouchesActiveBranchCut(vec2 z, float branchCutWidth) {
 }
 bool complexNaturalLnOnSheet(vec2 z, float branchIndex, float branchCutWidth, out vec2 value) {
   float magnitude = length(z);
-  if (magnitude < 1.0e-20 || pointTouchesActiveBranchCut(z, branchCutWidth)) return false;
+  if (magnitude == 0.0 || pointTouchesActiveBranchCut(z, branchCutWidth)) return false;
   float argument = atan(z.y, z.x);
   if (argument > u_branchCutAngle) argument -= TWO_PI;
   if (argument <= u_branchCutAngle - TWO_PI) argument += TWO_PI;
@@ -211,7 +213,7 @@ vec2 evaluateTaylorSurface(vec2 z, vec2 center, int order, vec2 coefficients[${T
   return sum;
 }
 bool complexPowRealOnSheet(vec2 z, float exponent, float branchIndex, float branchCutWidth, out vec2 value) {
-  if (dot(z, z) < 1.0e-20) { if (exponent > 0.0) { value = vec2(0.0); return true; } return false; }
+  if (dot(z, z) == 0.0) { if (exponent > 0.0) { value = vec2(0.0); return true; } if (exponent == 0.0) { value = vec2(1.0, 0.0); return true; } return false; }
   vec2 lg = vec2(0.0);
   if (!complexNaturalLnOnSheet(z, branchIndex, branchCutWidth, lg)) return false;
   value = complexExp(vec2(exponent * lg.x, exponent * lg.y));
@@ -229,7 +231,11 @@ bool evaluateBasicOnSheet(float functionId, vec2 z, float branchIndex, float bra
   return evaluateBasicFuncShared(fId, z, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
 }
 bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, float useTaylor, vec2 taylorCenter, int taylorOrder, vec2 taylorCoefficients[${TAYLOR_COEFFICIENT_COUNT}], out vec2 mapped) {
-  if (useTaylor > 0.5) { mapped = evaluateTaylorSurface(z, taylorCenter, taylorOrder, taylorCoefficients); return isFiniteVec2Compat(mapped); }
+  if (useTaylor > 0.5) {
+    if (u_taylorRadiusSq > 0.0 && dot(z - taylorCenter, z - taylorCenter) > u_taylorRadiusSq) return false;
+    mapped = evaluateTaylorSurface(z, taylorCenter, taylorOrder, taylorCoefficients);
+    return isFiniteVec2Compat(mapped);
+  }
   float fId = floor(functionId + 0.5);
   if (abs(fId - 17.0) < 0.5) return evaluateDynamicAggregateOnSheet(z, c, branchIndex, branchCutWidth, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
   bool isBc = abs(fId - 16.0) < 0.5;
@@ -299,7 +305,7 @@ bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, fl
         else if (op == ${BC_OP.SUB}) acc = lhs - acc;
         else if (op == ${BC_OP.MUL}) acc = complexMul(lhs, acc);
         else if (op == ${BC_OP.DIV}) {
-          if (dot(acc, acc) < 1.0e-20) return false;
+          if (dot(acc, acc) == 0.0) return false;
           acc = complexDiv(lhs, acc);
         } else if (op == ${BC_OP.POW_COMPLEX}) {
           if (abs(acc.y) < 1.0e-6) {
@@ -318,7 +324,7 @@ bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, fl
       } else if (op == ${BC_OP.SQ}) {
         acc = complexMul(acc, acc);
       } else if (op == ${BC_OP.RCP}) {
-        if (dot(acc, acc) < 1.0e-20) return false;
+        if (dot(acc, acc) == 0.0) return false;
         acc = complexDiv(vec2(1.0, 0.0), acc);
       } else if (op == ${BC_OP.POW_INT}) {
         acc = complexPowIntSimple(acc, arg);
@@ -436,7 +442,7 @@ vec3 surfaceColor(vec2 value) {
 }
 bool mapSurfacePoint(vec2 z, out vec2 mapped, out float height) {
   if (pointTouchesActiveBranchCut(z, u_branchCutWidth)) return false;
-  float h = 1.0e-6 * max(1.0, max(abs(z.x), abs(z.y)));
+  float h = 1.0e-3 * max(1.0, max(abs(z.x), abs(z.y)));
   vec2 rv = vec2(0.0);
   bool deriv = u_derivativeMode > 0.5;
   for (int d = 0; d < 2; d++) {
@@ -517,17 +523,13 @@ vec4 iteratedDynamicsColor(vec2 param, int chainMode, float bf) {
       si = ok && isFiniteDomainDynamicsValue(nxt) ? domainDynamicsSmoothIteration(float(i), float(u_chainCount), nxt) : float(i) + 1.0;
       escaped = true; ev = ok && isFiniteDomainDynamicsValue(nxt) ? nxt : lastF; ei = float(i) + 1.0; break;
     }
-    if ((om == 2 || om == 3) && dot(nxt - cur, nxt - cur) <= 1.0e-14 * max(1.0, dot(nxt, nxt))) {
+    if (om == 2 && dot(nxt - cur, nxt - cur) <= 1.0e-14 * max(1.0, dot(nxt, nxt))) {
       converged = true; ev = nxt; ei = float(i) + 1.0; break;
     }
     cur = nxt; lastF = cur;
   }
   if (om == 1) return escaped ? dynamicsEscapeColor(si, bf) : vec4(0.0, 0.0, 0.0, 1.0);
   if (om == 2) return converged ? dynamicsPhaseEventColor(ev, convergenceIntensity(ei), bf) : vec4(0.0, 0.0, 0.0, 1.0);
-  if (om == 3) {
-    if (escaped) return dynamicsPhaseEventColor(ev, 1.0 - clamp(si / max(float(u_chainCount), 1.0), 0.0, 1.0), bf);
-    if (converged) return dynamicsPhaseEventColor(ev, convergenceIntensity(ei), bf);
-  }
   return dynamicsValueColor(cur, bf);
 }
 vec3 shadeSurface(vec3 color, vec3 normal, vec3 vp) {
@@ -556,7 +558,9 @@ void main() {
     if (d > 1.0e-6) {
       float iv = max(u_contourInterval, 1.0e-6);
       float dist = abs(v_heightVal / iv - floor(v_heightVal / iv + 0.5)) * iv / d;
-      finalColor = mix(finalColor, vec3(0.06), (1.0 - smoothstep(max(0.0, u_contourThickness - 0.75), u_contourThickness + 0.75, dist)) * 0.55);
+      float line = 1.0 - smoothstep(max(0.0, u_contourThickness - 0.5), u_contourThickness + 0.5, dist);
+      vec3 ink = dot(finalColor, vec3(0.2126, 0.7152, 0.0722)) < 0.45 ? vec3(0.96, 0.97, 1.0) : vec3(0.04, 0.05, 0.08);
+      finalColor = mix(finalColor, ink, line * 0.85);
     }
   }
   outColor = vec4(finalColor, 0.88);
@@ -723,7 +727,7 @@ class RiemannSurfaceRenderer {
     this.program = this.locations = this.mesh = null;
     this.continuationProgram = this.continuationLocations = this.continuationBuffer = null;
     this.drawStateConfigured = false;
-    this.activeProgram = this.boundGridMesh = this.boundGridProgram = this.programSignature = null;
+    this.activeProgram = this.boundGridMesh = this.boundGridProgram = this.programSignature = this.lastBcSig = null;
     this.forceUniformRefresh = this.modelViewDirty = this.projectionDirty = true;
     this.viewportWidth = this.viewportHeight = 0;
   }
@@ -822,6 +826,9 @@ class RiemannSurfaceRenderer {
       return;
     }
     const bc = compileStateToBytecode(state, { taylorActive: false });
+    const sig = bytecodeSignature(bc);
+    if (sig === this.lastBcSig) return;
+    this.lastBcSig = sig;
     this.bcUboI32[RIEMANN_BC_OFF.META] = bc.opCount;
     this.bcUboI32[RIEMANN_BC_OFF.META + 1] = bc.constCount;
     this.bcUboI32[RIEMANN_BC_OFF.META + 2] = 0;
@@ -924,7 +931,7 @@ class RiemannSurfaceRenderer {
     const [hScale, hClip, bright, contrast, sat, cycles, cInt, cThick] = nums;
 
     const chaining = Boolean(state.chainingEnabled);
-    const chainCount = chaining ? normalizeDomainDynamicsChainCount(state.chainCount) : 1;
+    const chainCount = chaining ? normalizeDomainDynamicsChainCount(getEffectiveChainCount(state)) : 1;
     const chainMode = chaining ? CHAIN_MODE_IDS[state.chainingMode] : 0;
     if (chaining && !chainMode) throw new Error(`Unsupported Riemann chain mode: ${state.chainingMode}.`);
     const seed = requireFiniteComplex(state.chainSeed ?? ZERO_COMPLEX, 'Riemann chain seed');
@@ -936,7 +943,9 @@ class RiemannSurfaceRenderer {
     gl.uniform4f(loc.uRenderParams, options.derivativeMode, hScale, Math.max(LIMITS.minHeightClip, hClip), useTaylor ? 1 : 0);
     gl.uniform4f(loc.uDomainParams, bright, contrast, sat, cycles);
     gl.uniform4f(loc.uDomainIntParams, getDomainPaletteShaderId(state.domainPalette), chainCount, useTaylor ? tOrder : 0, chaining ? orbitColoringModeId(state.orbitColoringMode) : 0);
-    gl.uniform4f(loc.uContourParams, state.contoursEnabled ? 1.0 : 0.0, cInt, cThick, 0.0);
+    const tRadius = Number(state.taylorSeriesConvergenceRadius);
+    const tRadiusSq = useTaylor && Number.isFinite(tRadius) && tRadius > 0 ? tRadius * tRadius : 0.0;
+    gl.uniform4f(loc.uContourParams, state.contoursEnabled ? 1.0 : 0.0, cInt, cThick, tRadiusSq);
   }
 
   #drawContinuationTrace() {
@@ -1016,7 +1025,7 @@ class RiemannSurfaceRenderer {
     }
     this.#setUniforms(options);
 
-    const hasBranches = baseExpressionHasBranches(state) || state.currentFunction === 'power';
+    const hasBranches = baseExpressionHasBranches(state);
     const branchIndices = getVisibleBranchIndices(
       requireInteger(state.riemannSurfaceSheets, 'Riemann sheet count'),
       requireInteger(state.riemannSurfaceBranchCenter, 'Riemann branch center'),
@@ -1040,7 +1049,9 @@ class RiemannSurfaceRenderer {
     this.#drawContinuationTrace();
     this.forceUniformRefresh = false;
 
-    const stageLabel = state.chainingEnabled ? `iteration ${options.stage}` : 'output';
+    const stageLabel = state.chainingEnabled
+      ? (state.progressiveIterationEnabled && state.chainCount > 1 ? `iteration ${options.stage}/${state.chainCount}` : `iteration ${options.stage}`)
+      : 'output';
     const branchLabel = hasBranches ? getBranchWindowLabel(branchIndices) : 'single-valued sheet';
     publishRiemannSurfaceHud({ text: `${stageLabel} | ${getSurfaceComponentLabel(state.riemannSurfaceComponent)} | ${branchLabel}` });
     return true;

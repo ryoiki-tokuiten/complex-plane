@@ -40,7 +40,7 @@ function drawLaplaceSurface() {
         overlays: buildLaplaceSurfaceOverlays(surface, options),
         contours: { enabled: state.contoursEnabled, interval: state.contourInterval, thickness: state.contourThickness }
     }, {
-        coordinateWheelZoom: event => applySurfaceCoordinateZoom(event, surface.viewportZoom ?? 1, (nextZoom, oldZoom) => {
+        coordinateWheelZoom: event => applySurfaceCoordinateZoom(event, state.laplaceSurface?.viewportZoom ?? 1, (nextZoom, oldZoom) => {
             scaleLaplaceSurfaceViewport(oldZoom / nextZoom, nextZoom);
             requestUiRedraw();
         })

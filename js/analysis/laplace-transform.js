@@ -318,7 +318,8 @@ export function laplaceSurfaceOverlayKey(surface, options = {}) {
     const poles = checkFeatures(state.laplacePoles, 'Laplace poles');
     const zeros = checkFeatures(state.laplaceZeros, 'Laplace zeros');
     return [
-        surface?.revision, options.showPolesZeros ? 1 : 0, options.showFourierLine ? 1 : 0,
+        surface?.revision, options.mode, ...(surface?.sigmaRange || []), ...(surface?.omegaRange || []),
+        options.showPolesZeros ? 1 : 0, options.showFourierLine ? 1 : 0,
         options.showROC ? 1 : 0, state.laplaceROC?.boundary,
         ...poles.flatMap(p => ['p', p.sigma, p.omega]), ...zeros.flatMap(z => ['z', z.sigma, z.omega])
     ].join('|');

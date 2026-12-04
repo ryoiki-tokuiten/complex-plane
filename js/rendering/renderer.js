@@ -1,4 +1,4 @@
-import { state, context, zPlaneParams, wPlaneParams } from '../store/state.js';
+import { state, context, zPlaneParams, wPlaneParams, getEffectiveChainCount } from '../store/state.js';
 import { runtime } from '../store/runtime.js';
 import { COLOR_CRITICAL_POINT_Z, COLOR_CRITICAL_VALUE_W, COLOR_FTA_C_MARKER, COLOR_W_ORIGIN_GLOW } from '../constants/colors.js';
 import { getCanvasBackgroundColor, getCanvasTextColor, getCanvasGridColors } from '../frontend/theme.js';
@@ -12,7 +12,7 @@ import { getActiveMediaRaster, isMediaInputShape } from '../utils/raster-media.j
 import { drawLaplaceWindingVisualization, drawLaplaceTimeDomain } from './draw-laplace-panels.js';
 import { getLaplaceFrameData } from '../analysis/laplace-transform.js';
 import { ThreeManifoldsRenderer } from './3d-manifolds-renderer.js';
-import { buildNativeGridFold, findNativePreimages } from '../native/complex-engine.js';
+import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { generateCurrentInputShapePointSets, buildInputShapeGeometryConfig, isFoldableInputShape } from './shape-generators.js';
 import { drawGraphSelectionOverlay, filterGraphFullGridPointSets } from './transformation-graph.js';
 import { hideRiemannSurface, renderRiemannSurface } from './webgl-riemann-surface.js';
@@ -20,20 +20,18 @@ import { requireVisibleViewport, requireFiniteNumber, requireInteger, isFiniteCo
 import { drawAxes, drawGrid, drawZerosAndPolesMarkers, drawCriticalPointMarker, withSavedContext, drawCircleMarker } from './canvas-primitives.js';
 import {
     drawPlanarInputShape, drawPlanarTransformedShape, createPlanarTransformedShapeRenderJob,
+    resolvePlanarTransformedFrame, drawResolvedPlanarFrame,
     drawPlanarProbe, drawPlanarTransformedProbe, drawConformalIndicatrices,
     drawStreamlinesOnZPlane, updateAndDrawParticles, drawPlanarInputOverlays, drawZPlaneVectorField
 } from './draw-planar.js';
 import { requestRedrawAll, requestUiRedraw } from './redraw-scheduler.js';
-import { drawPlanarTaylorApproximation } from './taylor-series.js';
 import { drawNavigationLayer } from '../navigation-plane.js';
 import { renderPlanarDomainColoring, synchronizePlanarDomainVisibility } from './domain-coloring.js';
 import { updateWindingNumberDisplay } from '../analysis/cauchy.js';
 import { drawDynamicWPlane, drawDynamicZPlane } from './draw-dynamic-plotting.js';
-import { generateTissotIndicatrices, selectStableTissotIndicatrices } from '../analysis/tissot.js';
+import { selectStableTissotIndicatrices } from '../analysis/tissot.js';
 import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
 
-const W_FRAME_BUDGET_MS = 8;
-const W_BATCH_SIZE = 8;
 const PLANAR_KEYS = [
     'currentInputShape', 'gridDensity', 'gridParameters', 'a0', 'b0', 'circleR', 'themeId',
     'arbitraryShapeMode', 'arbitraryShapeExpression', 'arbitraryShapeTMin', 'arbitraryShapeTMax',
@@ -48,17 +46,21 @@ const FLOW_KEYS = [
     'streamlineStepSize', 'streamlineMaxLength', 'streamlineThickness', 'streamlineSeedDensityFactor'
 ];
 
-const createLayerCache = () => ({ key: null, pendingKey: null, canvas: null, ctx: null, renderJob: null, nextPointSet: 0 });
-const invalidateCache = c => { if (c) { c.key = null; c.pendingKey = null; c.renderJob = null; c.nextPointSet = 0; } };
+const createLayerCache = () => ({ key: null, pendingKey: null, viewport: null, canvas: null, ctx: null, renderJob: null, nextPointSet: 0 });
+const invalidateCache = c => { if (c) { c.key = null; c.pendingKey = null; c.viewport = null; c.renderJob = null; c.nextPointSet = 0; } };
 const isPanning = p => Boolean(p?.isPanning);
+const hasValidViewport = p => Boolean(
+    p?.origin && p?.scale &&
+    Number.isFinite(p.origin.x) && Number.isFinite(p.origin.y) &&
+    Number.isFinite(p.scale.x) && Number.isFinite(p.scale.y) &&
+    p.scale.x !== 0 && p.scale.y !== 0 && p.width > 0 && p.height > 0
+);
 
 const wStaticThreeRenderers = new WeakMap();
 const zPlanarInputCache = createLayerCache();
 const zFlowCache = createLayerCache();
 const wPlanarCache = createLayerCache();
 const indicatrixCache = { key: null, value: [] };
-let wDeadline = Infinity;
-let wWorkDone = false;
 
 function planarCacheKey(isW, params, map) {
     requireVisibleViewport(zPlaneParams, 'Planar cache viewport');
@@ -90,10 +92,21 @@ function zFlowCacheKey(map) {
     ]);
 }
 
-function compositeLayer(cache, targetCtx, params) {
+function compositeLayer(cache, targetCtx, params, exact = true) {
     withSavedContext(targetCtx, () => {
         if (targetCtx.imageSmoothingEnabled !== undefined) targetCtx.imageSmoothingEnabled = true;
         if (targetCtx.imageSmoothingQuality !== undefined) targetCtx.imageSmoothingQuality = 'high';
+        if (!exact && cache.viewport && hasValidViewport(params)) {
+            const vp = cache.viewport;
+            const rx = params.scale.x / vp.scaleX;
+            const ry = params.scale.y / vp.scaleY;
+            if (Number.isFinite(rx) && Number.isFinite(ry) && rx > 1e-4 && rx < 1e4 && ry > 1e-4 && ry < 1e4) {
+                const dx = params.origin.x - vp.originX * rx;
+                const dy = params.origin.y - vp.originY * ry;
+                targetCtx.drawImage(cache.canvas, 0, 0, cache.canvas.width, cache.canvas.height, dx, dy, vp.width * rx, vp.height * ry);
+                return;
+            }
+        }
         targetCtx.drawImage(cache.canvas, 0, 0, cache.canvas.width, cache.canvas.height, 0, 0, params.width, params.height);
     });
 }
@@ -110,7 +123,7 @@ function prepareLayer(cache, params, scale, clear) {
 function renderThroughCache(cache, targetCtx, params, key, enabled, render, renderUncached = render) {
     if (!targetCtx || !params) return true;
     const scale = isMediaInputShape(state.currentInputShape) ? 1 : PLANAR_CANVAS_SUPERSAMPLE;
-    if (enabled && cache?.canvas && cache.key === key) { compositeLayer(cache, targetCtx, params); return true; }
+    if (enabled && cache?.canvas && cache.key === key) { compositeLayer(cache, targetCtx, params, true); return true; }
     if (!cache || params.width <= 0 || params.height <= 0 || typeof document === 'undefined') return false;
     if (!cache.canvas) {
         cache.canvas = document.createElement('canvas');
@@ -121,16 +134,22 @@ function renderThroughCache(cache, targetCtx, params, key, enabled, render, rend
         invalidateCache(cache);
         prepareLayer(cache, params, scale, true);
         const complete = renderUncached(cache.ctx, key, true) !== false;
-        compositeLayer(cache, targetCtx, params);
+        compositeLayer(cache, targetCtx, params, true);
         return complete;
     }
     const resized = prepareLayer(cache, params, scale, false);
     const fresh = resized || cache.pendingKey !== key;
-    if (fresh) { prepareLayer(cache, params, scale, true); cache.pendingKey = key; }
-    const complete = render(cache.ctx, key, fresh) !== false;
-    cache.key = complete ? key : null;
-    if (complete) cache.pendingKey = null;
-    compositeLayer(cache, targetCtx, params);
+    if (fresh) cache.pendingKey = key;
+    const clear = () => prepareLayer(cache, params, scale, true);
+    const complete = render(cache.ctx, key, fresh, clear) !== false;
+    if (complete) {
+        cache.key = key;
+        cache.pendingKey = null;
+        cache.viewport = hasValidViewport(params)
+            ? { originX: params.origin.x, originY: params.origin.y, scaleX: params.scale.x, scaleY: params.scale.y, width: params.width, height: params.height }
+            : null;
+    }
+    compositeLayer(cache, targetCtx, params, complete);
     return complete;
 }
 
@@ -247,8 +266,13 @@ function getConformalIndicatrixData(map) {
     const [xRange, yRange] = [zPlaneParams.currentVisXRange, zPlaneParams.currentVisYRange];
     const key = [map.signature, state.gridDensity, ...xRange, ...yRange].join('|');
     if (indicatrixCache.key !== key) {
-        indicatrixCache.key = key;
-        indicatrixCache.value = selectStableTissotIndicatrices(generateTissotIndicatrices(nativeOptionsForActiveMap(map), xRange, yRange, state.gridDensity, 72));
+        const res = queryComputeChannel('tissot', key, 'buildNativeTissot', [{
+            map: nativeOptionsForActiveMap(map), xRange, yRange, density: state.gridDensity, segments: 72
+        }]);
+        if (res.ready && res.value) {
+            indicatrixCache.key = key;
+            indicatrixCache.value = selectStableTissotIndicatrices(res.value);
+        }
     }
     return indicatrixCache.value;
 }
@@ -290,15 +314,18 @@ export function drawZPlaneContent(timestamp) {
         drawNavigationLayer(zCtx, zPlaneParams);
     } else if (flowActive) {
         invalidateCache(zPlanarInputCache);
-        const cacheEnabled = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled) && !isPanning(runtime.interaction.panZ);
-        renderThroughCache(zFlowCache, zCtx, zPlaneParams, zFlowCacheKey(map), cacheEnabled, (ctx, key, fresh) =>
-            state.streamlineFlowEnabled ? drawStreamlinesOnZPlane(ctx, zPlaneParams, state, map, { cacheKey: key, fresh }) !== false : (drawZPlaneVectorField(ctx, zPlaneParams, map), true)
+        const cacheEnabled = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled);
+        renderThroughCache(zFlowCache, zCtx, zPlaneParams, zFlowCacheKey(map), cacheEnabled, (ctx, key, _fresh, clear) =>
+            state.streamlineFlowEnabled
+                ? drawStreamlinesOnZPlane(ctx, zPlaneParams, state, map, { cacheKey: key, onReadyClear: clear })
+                : drawZPlaneVectorField(ctx, zPlaneParams, map, { onReadyClear: clear })
         );
     } else {
+        cancelComputeChannel('z-flow');
         invalidateCache(zFlowCache);
         if (state.currentInputShape !== 'empty_grid') {
             const cacheEnabled = !state.navigationModeEnabled && !state.vectorFieldEnabled && !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled) && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panZ);
-            renderThroughCache(zPlanarInputCache, zCtx, zPlaneParams, planarCacheKey(false, zPlaneParams, map), cacheEnabled, ctx => drawPlanarInputShape(ctx, zPlaneParams));
+            renderThroughCache(zPlanarInputCache, zCtx, zPlaneParams, planarCacheKey(false, zPlaneParams, map), cacheEnabled, (ctx, _k, _f, clear) => { clear?.(); drawPlanarInputShape(ctx, zPlaneParams); return true; });
         }
         if (state.radialDiscreteStepsEnabled || baseExpressionHasBranches(state)) drawPlanarInputOverlays(zCtx, zPlaneParams);
     }
@@ -311,7 +338,7 @@ export function drawZPlaneContent(timestamp) {
     if (state.graphViewEnabled) drawGraphSelectionOverlay(zCtx, zPlaneParams);
     if (state.conformalGridEnabled) drawConformalIndicatrices(zCtx, zPlaneParams, getConformalIndicatrixData(map), 'source');
     if (state.taylorSeriesEnabled && !state.navigationModeEnabled) drawTaylorConvergenceOverlay(zCtx, zPlaneParams);
-    if (state.probeActive && !state.navigationModeEnabled && !isPanning(runtime.interaction.panZ)) drawPlanarProbe(zCtx, zPlaneParams);
+    if (state.probeActive && !state.chainingEnabled && !state.navigationModeEnabled && !isPanning(runtime.interaction.panZ)) drawPlanarProbe(zCtx, zPlaneParams);
     if (state.preimageExplorerEnabled && state.preimageRoots.length) drawPreimageMarkers(zCtx, zPlaneParams, state.preimageRoots);
     if (state.taylorSeriesCanvasClickCenterEnabled || state.canvasClickPickerTarget) drawTaylorPickerReticle(zCtx, zPlaneParams, true);
 
@@ -332,12 +359,25 @@ function prepareThreeWRenderer(container, params) {
     }
     renderer.onFoldTargetSelected = target => {
         state.preimageTarget = target;
-        state.preimageRoots = findNativePreimages({
-            density: 18, maxIterations: 28, map: nativeOptionsForActiveMap(resolveActiveMap()), target,
+        const map = resolveActiveMap();
+        const key = `${map.signature}|${target.re}|${target.im}|${zPlaneParams.currentVisXRange.join(',')}|${zPlaneParams.currentVisYRange.join(',')}`;
+        const res = queryComputeChannel('preimages', key, 'findNativePreimages', [{
+            density: 18, maxIterations: 28, map: nativeOptionsForActiveMap(map), target,
             xRange: zPlaneParams.currentVisXRange, yRange: zPlaneParams.currentVisYRange
+        }], {
+            onReady: roots => {
+                state.preimageRoots = roots;
+                state.preimageStatus = `${roots.length} preimage${roots.length === 1 ? '' : 's'}`;
+                requestUiRedraw();
+            }
         });
-        state.preimageStatus = `${state.preimageRoots.length} preimage${state.preimageRoots.length === 1 ? '' : 's'}`;
-        requestUiRedraw();
+        if (res.ready && res.value) {
+            state.preimageRoots = res.value;
+            state.preimageStatus = `${res.value.length} preimage${res.value.length === 1 ? '' : 's'}`;
+            requestUiRedraw();
+        } else {
+            state.preimageStatus = 'Computing…';
+        }
     };
     return renderer;
 }
@@ -349,19 +389,29 @@ function renderFoldSurface(threeContainer, params, map) {
         const raster = getActiveMediaRaster();
         if (!raster) throw new Error('Raster fold rendering requires a decoded raster source.');
         const key = [getImageRenderStage(map), map.signature, raster.token, raster.center.re, raster.center.im, raster.size.width, raster.size.height, state.foldSurfaceHeightScale, ...outX, ...outY].join('|');
-        const surface = three.rasterSurfaceKey === key ? three.rasterSurfaceData : (three.rasterSurfaceKey = key, buildRasterSurfaceMesh(params, map, raster));
-        three.setRasterSurface(surface, raster.source, raster.opacity, state.foldSurfaceHeightScale);
+        if (three.rasterSurfaceKey !== key) {
+            const surface = buildRasterSurfaceMesh(params, map, raster);
+            if (surface) { three.rasterSurfaceKey = key; three.setRasterSurface(surface, raster.source, raster.opacity, state.foldSurfaceHeightScale); }
+        } else {
+            three.setRasterSurface(three.rasterSurfaceData, raster.source, raster.opacity, state.foldSurfaceHeightScale);
+        }
     } else {
         const cfg = buildInputShapeGeometryConfig(zPlaneParams, { currentFunction: state.currentFunction, zetaContinuationEnabled: state.zetaContinuationEnabled, gridDensity: state.gridDensity, curvePoints: 250 });
         const key = [map.signature, JSON.stringify(cfg), state.gridColor1, state.gridColor2, state.graphViewEnabled, state.graphFullGridEnabled, state.graphGridFamily, state.graphLayerLockEnabled, state.graphSelectedShape, state.graphSelectedLineIndex, state.foldSurfaceHeightScale, ...outX, ...outY].join('|');
-        let surface = three.gridFoldSurfaceKey === key ? three.gridFoldSurfaceData : null;
-        if (!surface) {
+        if (three.gridFoldSurfaceKey !== key) {
             const gen = generateCurrentInputShapePointSets(zPlaneParams, cfg);
             const pts = state.graphViewEnabled && state.graphFullGridEnabled ? filterGraphFullGridPointSets(gen) : gen;
-            surface = buildNativeGridFold({ mapOptions: nativeOptionsForActiveMap(map), sourceXRange: cfg.xRange, outputXRange: outX, outputYRange: outY, heightScale: state.foldSurfaceHeightScale }, pts);
-            three.gridFoldSurfaceKey = key;
+            const res = queryComputeChannel('fold-3d', key, 'buildNativeGridFold', [
+                { mapOptions: nativeOptionsForActiveMap(map), sourceXRange: cfg.xRange, outputXRange: outX, outputYRange: outY, heightScale: state.foldSurfaceHeightScale },
+                pts
+            ]);
+            if (res.ready && res.value) {
+                three.gridFoldSurfaceKey = key;
+                three.setGridFoldSurface(res.value, state.foldSurfaceHeightScale);
+            }
+        } else {
+            three.setGridFoldSurface(three.gridFoldSurfaceData, state.foldSurfaceHeightScale);
         }
-        three.setGridFoldSurface(surface, state.foldSurfaceHeightScale);
     }
     three.setFoldPreimageMarkers(state.preimageRoots, state.preimageTarget, map);
     three.render();
@@ -374,11 +424,8 @@ export function drawWPlaneContent(options = {}) {
     if (!canvas || !ctx || !params) throw new Error('W-plane rendering requires initialized canvas, context, and viewport.');
 
     const stopThree = () => wStaticThreeRenderers.get(threeContainer)?.stopAnimationLoop();
-    wDeadline = performance.now() + W_FRAME_BUDGET_MS;
-    wWorkDone = false;
 
-    try {
-        if (state.laplaceModeEnabled) {
+    if (state.laplaceModeEnabled) {
             hideRiemannSurface(canvas);
             stopThree();
             drawLaplaceWindingVisualization(ctx, state.laplaceTimeDomainSignal, params, getLaplaceFrameData(state.laplaceTimeDomainSignal), { showIntegralEvaluation: !state.laplaceHideIntegralEvaluation });
@@ -387,7 +434,8 @@ export function drawWPlaneContent(options = {}) {
 
         const requested = requireInteger(state.chainCount, 'W-plane chain count');
         if (requested < 1 || requested > 3000) throw new Error('W-plane chain count must be from one through 3000.');
-        const map = resolveActiveMap(state.chainingEnabled ? requested - 1 : 0);
+        const effectiveCount = getEffectiveChainCount(state);
+        const map = resolveActiveMap(state.chainingEnabled ? effectiveCount - 1 : 0);
 
         if (state.riemannSurfaceEnabled) {
             stopThree();
@@ -401,7 +449,7 @@ export function drawWPlaneContent(options = {}) {
                 return;
             }
             if (options.renderRiemannSurface !== false) {
-                const stage = state.chainingEnabled ? state.chainCount : 1;
+                const stage = state.chainingEnabled ? effectiveCount : 1;
                 context.riemannSurfaceContourPipeline = { stage, map };
                 renderRiemannSurface(canvas, { stage, map });
                 canvas.classList?.toggle('hidden', true);
@@ -443,50 +491,38 @@ export function drawWPlaneContent(options = {}) {
             drawGrid(ctx, params, { targetCount: state.gridDensity, ...getCanvasGridColors() });
         }
 
-        const cacheEnabled = !state.manifold3dViewEnabled && !state.navigationModeEnabled && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panW);
-        if (state.taylorSeriesEnabled && map.presentation !== 'derivative' && !state.navigationModeEnabled) {
-            const drawTaylor = c => drawPlanarTaylorApproximation(c, params, state.currentFunction, state.taylorSeriesCenter, state.taylorSeriesOrder, state.gridColor2, state.gridColor1, { includeAxes: false });
-            renderThroughCache(wPlanarCache, ctx, params, planarCacheKey(true, params, map), cacheEnabled, drawTaylor, drawTaylor);
-        } else if (state.navigationModeEnabled) {
+        const cacheEnabled = !state.manifold3dViewEnabled && !state.navigationModeEnabled && !(isMediaInputShape() && runtime.media.video);
+        if (state.navigationModeEnabled) {
             invalidateCache(wPlanarCache);
-            drawNavigationLayer(ctx, params, map.evaluate);
+            drawNavigationLayer(ctx, params, map);
         } else if (state.currentInputShape !== 'empty_grid') {
             if (!Number.isInteger(map.stage)) throw new Error('W-plane transformed rendering requires a resolved native map stage.');
-            const drawChunk = (cCtx, _key, fresh) => {
-                if (fresh || !wPlanarCache.renderJob) { wPlanarCache.renderJob = createPlanarTransformedShapeRenderJob(map); wPlanarCache.nextPointSet = 0; }
-                const job = wPlanarCache.renderJob, ps = job.pointSets;
-                if (!Array.isArray(ps) || !ps.length || job.transformProfile?.isConstant) {
-                    const ok = drawPlanarTransformedShape(cCtx, params, map, { renderJob: job, index: map.stage });
-                    if (ok) { wPlanarCache.renderJob = null; wPlanarCache.nextPointSet = 0; }
-                    return ok;
+            const drawWFrame = (cCtx, _key, _fresh, clear) => {
+                const job = createPlanarTransformedShapeRenderJob(map);
+                if (isMediaInputShape(job.inputShape)) {
+                    clear?.();
+                    return drawPlanarTransformedShape(cCtx, params, map, { renderJob: job, index: map.stage });
                 }
-                while (wPlanarCache.nextPointSet < ps.length && (!wWorkDone || performance.now() < wDeadline)) {
-                    const start = wPlanarCache.nextPointSet, end = Math.min(ps.length, start + W_BATCH_SIZE);
-                    drawPlanarTransformedShape(cCtx, params, map, { renderJob: job, startIndex: start, endIndex: end, includeOverlays: end === ps.length, index: map.stage });
-                    wPlanarCache.nextPointSet = end;
-                    wWorkDone = true;
-                }
-                if (wPlanarCache.nextPointSet < ps.length) return false;
-                wPlanarCache.renderJob = null; wPlanarCache.nextPointSet = 0;
+                const resolved = resolvePlanarTransformedFrame(params, job);
+                if (!resolved.ready) return false;
+                clear?.();
+                drawResolvedPlanarFrame(cCtx, params, job, resolved);
                 return true;
             };
-            const complete = renderThroughCache(wPlanarCache, ctx, params, planarCacheKey(true, params, map), cacheEnabled, drawChunk, tCtx => drawPlanarTransformedShape(tCtx, params, map, { index: map.stage }));
-            if (!complete) requestRedrawAll();
+            renderThroughCache(wPlanarCache, ctx, params, planarCacheKey(true, params, map), cacheEnabled, drawWFrame, drawWFrame);
+        } else {
+            cancelComputeChannel('planar-w');
         }
 
-        if (state.dynamicPlotting?.enabled) drawDynamicWPlane(ctx, params, map.evaluate, 0);
+        if (state.dynamicPlotting?.enabled) drawDynamicWPlane(ctx, params, map.evaluate, map.stage);
         if (state.preimageExplorerEnabled && state.preimageTarget) {
             drawPreimageMarkers(ctx, params, [state.preimageTarget], true);
             if (state.preimageStatus) { ctx.fillStyle = '#ffffff'; ctx.font = '12px sans-serif'; ctx.fillText(state.preimageStatus, 12, 20); }
         }
         if (state.continuationValues.length > 1) drawContinuationValues(ctx, params);
         if (state.showCriticalPoints && !state.navigationModeEnabled && state.criticalValues?.length) drawCriticalMarkers(ctx, params, state.criticalValues, COLOR_CRITICAL_VALUE_W);
-        if (state.probeActive && !state.navigationModeEnabled) drawPlanarTransformedProbe(ctx, params, map);
+        if (state.probeActive && !state.chainingEnabled && !state.navigationModeEnabled) drawPlanarTransformedProbe(ctx, params, map);
         if (state.conformalGridEnabled) drawConformalIndicatrices(ctx, params, getConformalIndicatrixData(map), 'mapped');
         if (state.taylorSeriesCanvasClickCenterEnabled || state.canvasClickPickerTarget) drawTaylorPickerReticle(ctx, params, false);
         updateWindingNumberDisplay();
-    } finally {
-        wDeadline = Infinity;
-        wWorkDone = false;
-    }
 }

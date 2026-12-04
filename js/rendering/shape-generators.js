@@ -5,6 +5,7 @@ import { LINE_WIDTH_THIN, LINE_WIDTH_NORMAL, LINE_WIDTH_THICK } from '../constan
 import { generateNativeInputShape, generateNativeRadialSteps, generateNativeViewportGridPixels, nativeMapOptions } from '../native/complex-engine.js';
 import { requireVisibleViewport } from '../utils/numeric-contracts.js';
 import { CUSTOM_GRID_INPUT_SHAPE_SET } from '../constants/grid-shapes.js';
+import { calculateGridStep } from './canvas-primitives.js';
 
 const RADIAL_DISCRETE_STEP_COLOR = 'rgba(255, 255, 0, 0.7)';
 const GENERAL_DOMAIN = Object.freeze({ min: -5, max: 5 });
@@ -41,12 +42,28 @@ function requireGridColors(context) {
     return { horizontal, vertical };
 }
 
-const makeSet = (points, role, color) => ({ points, role, color, lineWidth: LINE_WIDTH_NORMAL });
+const makeSet = (points, role, color, extra = null) => ({ points, role, color, lineWidth: LINE_WIDTH_NORMAL, ...extra });
 const sampleCount = config => Math.max(16, Math.min(320, Math.floor(config.curvePoints / 4)));
 const sampleCurve = (fn, count) => Array.from({ length: count + 1 }, (_, i) => fn(i / count));
 const sampleSegment = (a, b, count) => sampleCurve(t => ({ re: a.re + (b.re - a.re) * t, im: a.im + (b.im - a.im) * t }), count);
 const linspace = (min, max, n) => Array.from({ length: n + 1 }, (_, i) => min + ((max - min) * i) / n);
-const axisIntervals = (density, spacing) => Math.max(1, Math.min(180, Math.round(density / Math.max(spacing, 0.05))));
+const niceStep = (span, count, spacing = 1) =>
+    calculateGridStep(Math.max(EPS, span), Math.max(1, count / Math.max(spacing, 0.05)));
+const maxVisibleRadius = (xRange, yRange) => Math.max(
+    0.1,
+    Math.hypot(
+        Math.max(Math.abs(xRange[0]), Math.abs(xRange[1])),
+        Math.max(Math.abs(yRange[0]), Math.abs(yRange[1]))
+    )
+);
+
+function worldLattice(min, max, targetCount, spacing = 1) {
+    const step = niceStep(max - min, targetCount, spacing);
+    const start = Math.floor(min / step);
+    const end = Math.ceil(max / step);
+    const count = Math.min(240, Math.max(1, end - start));
+    return Array.from({ length: count + 1 }, (_, i) => (start + i) * step);
+}
 
 function normalRange(normal, xRange, yRange) {
     const vals = [
@@ -73,45 +90,46 @@ function clipLine(dir, normal, offset, xRange, yRange) {
     return [hits[0].pt, hits[hits.length - 1].pt];
 }
 
-function appendClippedFamily(out, config, { direction, role, color, spacing, samples, intervals }) {
+function appendClippedFamily(out, config, { direction, role, color, spacing, samples, targetCount }) {
     const normal = { x: -direction.y, y: direction.x };
     const [oMin, oMax] = normalRange(normal, config.xRange, config.yRange);
-    const span = Math.max(config.xRange[1] - config.xRange[0], config.yRange[1] - config.yRange[0]);
-    const count = intervals ?? Math.max(1, Math.min(180, Math.round((oMax - oMin) / ((span / config.gridDensity) * spacing))));
-    linspace(oMin, oMax, count).forEach(offset => {
+    worldLattice(oMin, oMax, targetCount, spacing).forEach(offset => {
         const seg = clipLine(direction, normal, offset, config.xRange, config.yRange);
-        if (seg) out.push(makeSet(sampleSegment(seg[0], seg[1], samples), role, color));
+        if (seg) out.push(makeSet(sampleSegment(seg[0], seg[1], samples), role, color, { isLinear: true }));
     });
 }
 
-function irregularValues(min, max, intervals, variation, clustering, phase) {
-    if (variation <= 0) return linspace(min, max, intervals);
-    const weights = Array.from({ length: intervals }, (_, i) => {
-        const t = (i + 0.5) / intervals;
-        const wave = 0.5 + 0.5 * Math.sin((i + 1) * 2.17 + phase);
-        const cluster = Math.cos((t - 0.5) * Math.PI * (2.5 + Math.abs(clustering) * 2));
-        return Math.max(0.12, 1 + variation * (wave - 0.35 + clustering * 0.45 * cluster));
-    });
-    const total = weights.reduce((s, w) => s + w, 0);
-    let acc = 0;
-    return [min, ...weights.map(w => min + (max - min) * (acc += w / total))];
+function irregularWorldValues(min, max, targetCount, variation, clustering, phase) {
+    const step = niceStep(max - min, targetCount);
+    const start = Math.floor(min / step) - 1;
+    const end = Math.ceil(max / step) + 1;
+    const count = Math.min(240, Math.max(1, end - start));
+    const vals = [];
+    for (let i = 0; i <= count; i++) {
+        const k = start + i;
+        const shift = variation <= 0 ? 0 : variation * (
+            0.35 * Math.sin(k * 2.17 + phase) +
+            0.25 * clustering * Math.cos(k * 0.73 + phase * 0.5)
+        );
+        const v = (k + shift) * step;
+        if (v >= min - step && v <= max + step) vals.push(v);
+    }
+    return vals;
 }
 
 function emitAxisAlignedSets(xVals, yVals, xRange, yRange, samples, styles) {
     return [
-        ...yVals.map(im => makeSet(sampleSegment({ re: xRange[0], im }, { re: xRange[1], im }, samples), 'grid-horizontal', styles.horizontal)),
-        ...xVals.map(re => makeSet(sampleSegment({ re, im: yRange[0] }, { re, im: yRange[1] }, samples), 'grid-vertical', styles.vertical))
+        ...yVals.map(im => makeSet(sampleSegment({ re: xRange[0], im }, { re: xRange[1], im }, samples), 'grid-horizontal', styles.horizontal, { isLinear: true })),
+        ...xVals.map(re => makeSet(sampleSegment({ re, im: yRange[0] }, { re, im: yRange[1] }, samples), 'grid-vertical', styles.vertical, { isLinear: true }))
     ];
 }
 
 const CUSTOM_GRID_GENERATORS = Object.freeze({
     grid_rectilinear(config) {
         const styles = requireGridColors('Custom grid rendering');
-        const xN = axisIntervals(config.gridDensity, gridParam(config, 'rectilinear', 'xSpacing'));
-        const yN = axisIntervals(config.gridDensity, gridParam(config, 'rectilinear', 'ySpacing'));
         return emitAxisAlignedSets(
-            linspace(config.xRange[0], config.xRange[1], xN),
-            linspace(config.yRange[0], config.yRange[1], yN),
+            worldLattice(config.xRange[0], config.xRange[1], config.gridDensity, gridParam(config, 'rectilinear', 'xSpacing')),
+            worldLattice(config.yRange[0], config.yRange[1], config.gridDensity, gridParam(config, 'rectilinear', 'ySpacing')),
             config.xRange, config.yRange, sampleCount(config), styles
         );
     },
@@ -120,15 +138,12 @@ const CUSTOM_GRID_GENERATORS = Object.freeze({
         const samples = sampleCount(config);
         const spacing = gridParam(config, 'nonOrthogonal', 'spacing');
         const angle = (gridParam(config, 'nonOrthogonal', 'angle') * Math.PI) / 180;
-        const span = Math.max(config.xRange[1] - config.xRange[0], config.yRange[1] - config.yRange[0]);
         const out = [];
         appendClippedFamily(out, config, {
-            direction: { x: 1, y: 0 }, role: 'grid-horizontal', color: styles.horizontal, spacing, samples,
-            intervals: Math.max(1, Math.min(180, Math.round((config.yRange[1] - config.yRange[0]) / ((span / config.gridDensity) * spacing))))
+            direction: { x: 1, y: 0 }, role: 'grid-horizontal', color: styles.horizontal, spacing, samples, targetCount: config.gridDensity
         });
         appendClippedFamily(out, config, {
-            direction: { x: Math.cos(angle), y: Math.sin(angle) }, role: 'grid-vertical', color: styles.vertical, spacing, samples,
-            intervals: Math.max(1, Math.min(180, Math.round(config.gridDensity / spacing)))
+            direction: { x: Math.cos(angle), y: Math.sin(angle) }, role: 'grid-vertical', color: styles.vertical, spacing, samples, targetCount: config.gridDensity
         });
         return out;
     },
@@ -137,17 +152,13 @@ const CUSTOM_GRID_GENERATORS = Object.freeze({
         const samples = sampleCount(config);
         const size = gridParam(config, 'triangular', 'size');
         const rot = (gridParam(config, 'triangular', 'rotation') * Math.PI) / 180;
-        const span = Math.max(config.xRange[1] - config.xRange[0], config.yRange[1] - config.yRange[0]);
-        const baseN = Math.max(1, Math.min(180, Math.round(config.gridDensity / size)));
         const roles = ['grid-horizontal', 'grid-vertical', 'grid-diagonal'];
         const colors = [styles.horizontal, styles.vertical, styles.horizontal];
         const out = [];
         [0, Math.PI / 3, (2 * Math.PI) / 3].forEach((off, i) => {
             const a = rot + off;
-            const [nMin, nMax] = normalRange({ x: -Math.sin(a), y: Math.cos(a) }, config.xRange, config.yRange);
             appendClippedFamily(out, config, {
-                direction: { x: Math.cos(a), y: Math.sin(a) }, role: roles[i], color: colors[i], spacing: size, samples,
-                intervals: Math.max(1, Math.min(180, Math.round((baseN * Math.max(0.65, nMax - nMin)) / span)))
+                direction: { x: Math.cos(a), y: Math.sin(a) }, role: roles[i], color: colors[i], spacing: size, samples, targetCount: config.gridDensity
             });
         });
         return out;
@@ -157,15 +168,19 @@ const CUSTOM_GRID_GENERATORS = Object.freeze({
         const samples = Math.max(24, sampleCount(config));
         const bend = clamp(gridParam(config, 'curvilinear', 'bend'), 0.15, 1);
         const focus = clamp(gridParam(config, 'curvilinear', 'focus'), -1, 1);
-        const spanX = config.xRange[1] - config.xRange[0], spanY = config.yRange[1] - config.yRange[0];
-        const center = { re: (config.xRange[0] + config.xRange[1]) / 2 + focus * spanX * 0.35, im: config.yRange[0] - spanY * (0.08 + bend * 0.12) };
+        const maxR = maxVisibleRadius(config.xRange, config.yRange);
+        const center = { re: focus * maxR * 0.25, im: -maxR * (0.1 + bend * 0.1) };
         const halfA = Math.PI * (0.22 + bend * 0.3), aMin = Math.PI / 2 - halfA, aMax = Math.PI / 2 + halfA;
-        const rMin = Math.max(Math.min(spanX, spanY) * 0.045, 0.001), rMax = Math.max(spanX, spanY) * (0.95 + bend * 0.8);
+        const rMin = maxR * 0.02, rMax = maxR * (1.45 + bend * 0.45);
         const n = Math.max(1, Math.min(180, Math.round(config.gridDensity)));
         return [
             ...linspace(aMin, aMax, n).map(a => makeSet(
-                sampleCurve(t => { const r = rMin + (rMax - rMin) * t; return { re: center.re + r * Math.cos(a), im: center.im + r * Math.sin(a) }; }, samples),
-                'grid-curvilinear-vertical', styles.vertical
+                sampleSegment(
+                    { re: center.re + rMin * Math.cos(a), im: center.im + rMin * Math.sin(a) },
+                    { re: center.re + rMax * Math.cos(a), im: center.im + rMax * Math.sin(a) },
+                    samples
+                ),
+                'grid-curvilinear-vertical', styles.vertical, { isLinear: true }
             )),
             ...linspace(0, 1, n).map(t => {
                 const r = rMin + (rMax - rMin) * Math.pow(t, 1 + bend * 1.4);
@@ -182,9 +197,8 @@ const CUSTOM_GRID_GENERATORS = Object.freeze({
         const tightness = clamp(gridParam(config, 'spiral', 'tightness'), 0.2, 1.5);
         const arms = Math.round(clamp(gridParam(config, 'spiral', 'arms'), 1, 6));
         const samples = Math.max(48, Math.min(480, sampleCount(config) * 2));
-        const center = { re: (config.xRange[0] + config.xRange[1]) / 2, im: (config.yRange[0] + config.yRange[1]) / 2 };
-        const maxR = Math.hypot(config.xRange[1] - config.xRange[0], config.yRange[1] - config.yRange[0]) * 0.58;
-        const minR = Math.max(maxR * 0.018, 0.001), logRatio = Math.log(maxR / minR), power = 0.45 + tightness * 0.7;
+        const maxR = maxVisibleRadius(config.xRange, config.yRange);
+        const minR = maxR * 0.004, logRatio = Math.log(maxR / minR), power = 0.45 + tightness * 0.7;
         const out = [];
         const addFamily = (phaseOffset, role, color) => {
             for (let arm = 0; arm < arms; arm++) {
@@ -192,7 +206,7 @@ const CUSTOM_GRID_GENERATORS = Object.freeze({
                 out.push(makeSet(sampleCurve(t => {
                     const r = minR * Math.exp(logRatio * Math.pow(t, power));
                     const a = phase + turns * 2 * Math.PI * t;
-                    return { re: center.re + r * Math.cos(a), im: center.im + r * Math.sin(a) };
+                    return { re: r * Math.cos(a), im: r * Math.sin(a) };
                 }, samples), role, color));
             }
         };
@@ -204,10 +218,9 @@ const CUSTOM_GRID_GENERATORS = Object.freeze({
         const styles = requireGridColors('Custom grid rendering');
         const variation = clamp(gridParam(config, 'irregular', 'variation'), 0, 0.8);
         const clustering = clamp(gridParam(config, 'irregular', 'clustering'), -1, 1);
-        const n = Math.max(2, Math.min(180, Math.round(config.gridDensity)));
         return emitAxisAlignedSets(
-            irregularValues(config.xRange[0], config.xRange[1], n, variation, clustering, 2.4),
-            irregularValues(config.yRange[0], config.yRange[1], n, variation, clustering, 0.8),
+            irregularWorldValues(config.xRange[0], config.xRange[1], config.gridDensity, variation, clustering, 2.4),
+            irregularWorldValues(config.yRange[0], config.yRange[1], config.gridDensity, variation, clustering, 0.8),
             config.xRange, config.yRange, sampleCount(config), styles
         );
     }

@@ -3,19 +3,21 @@
 #include <math.h>
 #include <stddef.h>
 
-#define CE_MIN_VECTOR_MAG_SQ 1e-18
-
 static int ce_normalize_vector(ce_complex *vector, uint32_t inverse_field, double *magnitude) {
     if (!isfinite(vector->re) || !isfinite(vector->im)) return 0;
-    double magnitude_sq = vector->re * vector->re + vector->im * vector->im;
-    if (!isfinite(magnitude_sq) || magnitude_sq < CE_MIN_VECTOR_MAG_SQ) return 0;
+    double mag = hypot(vector->re, vector->im);
+    if (!isfinite(mag) || !(mag > 0.0)) return 0;
     if (inverse_field) {
-        vector->re /= magnitude_sq;
-        vector->im /= -magnitude_sq;
-        magnitude_sq = vector->re * vector->re + vector->im * vector->im;
+        const double ux = vector->re / mag;
+        const double uy = vector->im / mag;
+        const double inv_mag = 1.0 / mag;
+        if (!isfinite(inv_mag) || !(inv_mag > 0.0)) return 0;
+        vector->re = ux * inv_mag;
+        vector->im = -uy * inv_mag;
+        mag = inv_mag;
     }
-    *magnitude = sqrt(magnitude_sq);
-    return isfinite(*magnitude) && *magnitude >= 1e-9;
+    *magnitude = mag;
+    return isfinite(vector->re) && isfinite(vector->im) && isfinite(*magnitude) && *magnitude > 0.0;
 }
 
 static int ce_vector_at(const ce_map_config *config, double x, double y,
@@ -58,13 +60,9 @@ int32_t ce_trace_streamlines(const ce_map_config *config, const ce_complex *seed
             const double middle_y = y + k1y * step_size * 0.5;
             ce_complex k2;
             double k2_magnitude;
-            if (ce_vector_at(config, middle_x, middle_y, inverse_field, &k2, &k2_magnitude)) {
-                x += k2.re / k2_magnitude * step_size;
-                y += k2.im / k2_magnitude * step_size;
-            } else {
-                x += k1x * step_size;
-                y += k1y * step_size;
-            }
+            if (!ce_vector_at(config, middle_x, middle_y, inverse_field, &k2, &k2_magnitude)) break;
+            x += k2.re / k2_magnitude * step_size;
+            y += k2.im / k2_magnitude * step_size;
         }
         offsets[seed + 1u] = cursor;
     }

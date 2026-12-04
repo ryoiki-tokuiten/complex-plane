@@ -81,6 +81,7 @@ export function applyFractalPreset(runtimeState, key) {
         domainPalette: preset.domainPalette,
         polynomialN: preset.polynomialN,
         polynomialCoeffs: structuredClone(preset.polynomialCoeffs),
+        algebraicChainingZExpr: 'z',
         algebraicChainingTerms: structuredClone(preset.algebraicChainingTerms)
     });
 

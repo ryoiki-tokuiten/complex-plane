@@ -26,7 +26,10 @@ int32_t ce_find_preimages(const ce_map_config *config, double target_re, double 
                           double tolerance, double derivative_step, double merge_distance,
                           uint32_t inverse_output, ce_complex *roots, uint32_t root_capacity) {
     if (!config || !roots || !density || !root_capacity || !isfinite(target_re) || !isfinite(target_im)) return -1;
-    const double span = fmax(fmax(x_max - x_min, y_max - y_min), 1e-6);
+    const double span = fmax(x_max - x_min, y_max - y_min);
+    const double center_re = 0.5 * (x_min + x_max);
+    const double center_im = 0.5 * (y_min + y_max);
+    if (!(span > 0.0) || !isfinite(span)) return -1;
     uint32_t root_count = 0;
     for (uint32_t row = 0; row <= density; ++row) {
         for (uint32_t column = 0; column <= density; ++column) {
@@ -73,7 +76,8 @@ int32_t ce_find_preimages(const ce_map_config *config, double target_re, double 
                 }
                 re -= step_re;
                 im -= step_im;
-                if (!isfinite(re) || !isfinite(im) || fabs(re) > span * 100.0 || fabs(im) > span * 100.0) break;
+                if (!isfinite(re) || !isfinite(im) || fabs(re - center_re) > span * 100.0 ||
+                    fabs(im - center_im) > span * 100.0) break;
             }
         }
     }
@@ -112,9 +116,15 @@ int32_t ce_find_polynomial_roots(const ce_complex *coefficients, uint32_t coeffi
     for (uint32_t index = 0; index < normalized_count; ++index) {
         normalized[index] = ce_div(coefficients[first + index], coefficients[first]);
     }
-    const ce_complex seed = {0.4, 0.9};
-    roots[0] = (ce_complex){1.0, 0.0};
-    for (uint32_t index = 1; index < degree; ++index) roots[index] = ce_mul(roots[index - 1u], seed);
+    double max_coeff = 0.0;
+    for (uint32_t index = 1; index < normalized_count; ++index) {
+        max_coeff = fmax(max_coeff, hypot(normalized[index].re, normalized[index].im));
+    }
+    const double radius = isfinite(max_coeff) ? 1.0 + max_coeff : 1.0;
+    for (uint32_t index = 0; index < degree; ++index) {
+        const double angle = 6.283185307179586476925286766559 * ((double)index / degree) + 0.1234567;
+        roots[index] = (ce_complex){radius * cos(angle), radius * sin(angle)};
+    }
     for (uint32_t iteration = 0; iteration < max_iterations; ++iteration) {
         int converged = 1;
         for (uint32_t i = 0; i < degree; ++i) {
@@ -122,15 +132,21 @@ int32_t ce_find_polynomial_roots(const ce_complex *coefficients, uint32_t coeffi
             for (uint32_t j = 0; j < degree; ++j) {
                 if (i != j) denominator = ce_mul(denominator, ce_sub(roots[i], roots[j]));
             }
-            if (hypot(denominator.re, denominator.im) < 1e-20) {
-                next[i] = roots[i];
+            const double denom_mag = hypot(denominator.re, denominator.im);
+            if (!(denom_mag > 0.0) || !isfinite(denom_mag)) {
+                const double kick = fmax(1e-7, tolerance) * (1.0 + hypot(roots[i].re, roots[i].im));
+                const double a = 2.399963229728653 * (double)(i + iteration + 1u);
+                next[i] = (ce_complex){roots[i].re + kick * cos(a), roots[i].im + kick * sin(a)};
+                converged = 0;
                 continue;
             }
             const ce_complex correction = ce_div(
                 ce_polynomial_high_first(normalized, normalized_count, roots[i]), denominator
             );
+            const double corr_mag = hypot(correction.re, correction.im);
+            if (!isfinite(corr_mag)) { converged = 0; next[i] = roots[i]; continue; }
             next[i] = ce_sub(roots[i], correction);
-            if (hypot(correction.re, correction.im) > tolerance) converged = 0;
+            if (corr_mag > tolerance) converged = 0;
         }
         for (uint32_t index = 0; index < degree; ++index) roots[index] = next[index];
         if (converged) break;
@@ -148,12 +164,15 @@ int32_t ce_analyze_contour(const ce_map_config *config, const ce_complex *points
     *status = 0u;
     ce_complex previous_point = {NAN, NAN}, previous_value = {NAN, NAN};
     int has_previous = 0;
+    double min_mag = INFINITY, max_mag = 0.0;
     for (uint32_t index = 0; index < point_count; ++index) {
         const ce_complex point = points[index];
         if (!isfinite(point.re) || !isfinite(point.im)) { has_previous = 0; continue; }
         ce_complex value;
         if (!ce_analysis_value(config, point, &value)) { *status |= 1u; return 0; }
-        if (hypot(value.re, value.im) < 1e-9) *status |= 2u;
+        const double mag = hypot(value.re, value.im);
+        if (mag < min_mag) min_mag = mag;
+        if (mag > max_mag) max_mag = mag;
         if (has_previous) {
             const ce_complex average = {(previous_value.re + value.re) * 0.5,
                                         (previous_value.im + value.im) * 0.5};
@@ -168,6 +187,7 @@ int32_t ce_analyze_contour(const ce_map_config *config, const ce_complex *points
         previous_value = value;
         has_previous = 1;
     }
+    if (min_mag == 0.0 || (max_mag > 0.0 && min_mag < 1e-9 * max_mag)) *status |= 2u;
     *winding /= 6.28318530717958647693;
     return 0;
 }
@@ -291,9 +311,9 @@ int32_t ce_classify_contour_singularities(uint32_t contour_type, double cx, doub
                 if (ce_inside_polygon(pole, polygon_points + start, count)) {
                     inside = !inside;
                 }
-                for (uint32_t i = 1; i < count; ++i) {
-                    const ce_complex a = polygon_points[start + i - 1u];
-                    const ce_complex b = polygon_points[start + i];
+                for (uint32_t i = 0; i < count; ++i) {
+                    const ce_complex a = polygon_points[start + i];
+                    const ce_complex b = polygon_points[start + ((i + 1u) % count)];
                     const double seg_dx = b.re - a.re;
                     const double seg_dy = b.im - a.im;
                     const double len_sq = seg_dx * seg_dx + seg_dy * seg_dy;

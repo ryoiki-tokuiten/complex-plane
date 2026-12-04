@@ -54,12 +54,6 @@ ce_complex ce_div(ce_complex numerator, ce_complex denominator) {
     );
 }
 
-static double ce_exp_safe(double value) {
-    if (value > CE_EXPONENT_MAX) return exp(CE_EXPONENT_MAX);
-    if (value < CE_EXPONENT_MIN) return 0.0;
-    return exp(value);
-}
-
 static double ce_log_hypot(double re, double im) {
     const double abs_re = fabs(re);
     const double abs_im = fabs(im);
@@ -70,7 +64,7 @@ static double ce_log_hypot(double re, double im) {
 }
 
 static ce_complex ce_exp(ce_complex z) {
-    const double magnitude = ce_exp_safe(z.re);
+    const double magnitude = exp(z.re);
     return ce_make(magnitude * cos(z.im), magnitude * sin(z.im));
 }
 
@@ -101,31 +95,28 @@ static inline ce_complex ce_pow_integer(ce_complex base, int64_t exponent) {
         const double i2 = base.im * base.im;
         return ce_make(r2 * r2 - 6.0 * r2 * i2 + i2 * i2, 4.0 * base.re * base.im * (r2 - i2));
     }
-    if (exponent == -1) {
-        const double d = base.re * base.re + base.im * base.im;
-        return ce_make(base.re / d, -base.im / d);
-    }
+    if (exponent == -1) return ce_div(ce_make(1.0, 0.0), base);
     if (exponent == -2) {
-        const double z2r = base.re * base.re - base.im * base.im;
-        const double z2i = 2.0 * base.re * base.im;
-        const double d = z2r * z2r + z2i * z2i;
-        return ce_make(z2r / d, -z2i / d);
+        ce_complex inv = ce_div(ce_make(1.0, 0.0), base);
+        return ce_mul(inv, inv);
     }
     const int negative = exponent < 0;
     uint64_t n = negative ? (uint64_t)(-exponent) : (uint64_t)exponent;
+    if (negative) base = ce_div(ce_make(1.0, 0.0), base);
     ce_complex result = ce_make(1.0, 0.0);
     while (n) {
         if (n & 1u) result = ce_mul(result, base);
         n >>= 1u;
         if (n) base = ce_mul(base, base);
     }
-    return negative ? ce_div(ce_make(1.0, 0.0), result) : result;
+    return result;
 }
 
 ce_complex ce_pow(ce_complex base, ce_complex exponent) {
     if (base.re == 0.0 && base.im == 0.0) {
-        if (exponent.re > 0.0 || (exponent.re == 0.0 && exponent.im != 0.0)) return ce_make(0.0, 0.0);
+        if (exponent.re > 0.0) return ce_make(0.0, 0.0);
         if (exponent.re == 0.0 && exponent.im == 0.0) return ce_make(1.0, 0.0);
+        return ce_make(NAN, NAN);
     }
     if (exponent.im == 0.0) {
         if (isfinite(exponent.re) && floor(exponent.re) == exponent.re &&
@@ -133,8 +124,8 @@ ce_complex ce_pow(ce_complex base, ce_complex exponent) {
             return ce_pow_integer(base, (int64_t)exponent.re);
         }
         if (base.im == 0.0) {
-            if (base.re >= 0.0) return ce_make(ce_exp_safe(exponent.re * log(base.re)), 0.0);
-            const double magnitude = ce_exp_safe(exponent.re * log(-base.re));
+            if (base.re >= 0.0) return ce_make(exp(exponent.re * log(base.re)), 0.0);
+            const double magnitude = exp(exponent.re * log(-base.re));
             const double doubled = exponent.re * 2.0;
             if (floor(doubled) == doubled && fabs(doubled) <= 9007199254740991.0) {
                 int quadrant = (int)fmod(fmod(doubled, 4.0) + 4.0, 4.0);
@@ -146,10 +137,9 @@ ce_complex ce_pow(ce_complex base, ce_complex exponent) {
             const double angle = exponent.re * CE_PI;
             return ce_make(magnitude * cos(angle), magnitude * sin(angle));
         }
-        const double r_sq = base.re * base.re + base.im * base.im;
-        const double p_re = exponent.re * 0.5 * log(r_sq);
+        const double p_re = exponent.re * ce_log_hypot(base.re, base.im);
         const double p_im = exponent.re * atan2(base.im, base.re);
-        const double mag = ce_exp_safe(p_re);
+        const double mag = exp(p_re);
         return ce_make(mag * cos(p_im), mag * sin(p_im));
     }
     const double log_re = ce_log_hypot(base.re, base.im);
@@ -161,97 +151,60 @@ ce_complex ce_pow(ce_complex base, ce_complex exponent) {
 }
 
 static ce_complex ce_sqrt(ce_complex z) {
-    const double magnitude = hypot(z.re, z.im);
-    const double re = sqrt(fmax(0.0, (magnitude + z.re) * 0.5));
-    return ce_make(re, copysign(sqrt(fmax(0.0, (magnitude - z.re) * 0.5)), z.im));
+    const double r = hypot(z.re, z.im);
+    if (r == 0.0) return ce_make(0.0, 0.0);
+    if (z.re >= 0.0) {
+        const double re = sqrt(0.5 * (r + z.re));
+        return ce_make(re, z.im / (2.0 * re));
+    }
+    const double im = copysign(sqrt(0.5 * (r - z.re)), z.im);
+    return ce_make(fabs(z.im) / (2.0 * fabs(im)), im);
 }
 
 static inline ce_complex ce_sin(ce_complex z) {
-    if (fabs(z.im) > 700.0) {
-        const double ey = ce_exp_safe(fabs(z.im));
-        const double s = 0.5 * ey * copysign(1.0, z.im);
-        return ce_make(sin(z.re) * 0.5 * ey, cos(z.re) * s);
-    }
-    const double ey = ce_exp_safe(z.im);
-    const double ey_inv = 1.0 / ey;
-    const double sinh_y = 0.5 * (ey - ey_inv);
-    const double cosh_y = 0.5 * (ey + ey_inv);
-    return ce_make(sin(z.re) * cosh_y, cos(z.re) * sinh_y);
+    return ce_make(sin(z.re) * cosh(z.im), cos(z.re) * sinh(z.im));
 }
 
 static inline ce_complex ce_cos(ce_complex z) {
-    if (fabs(z.im) > 700.0) {
-        const double ey = ce_exp_safe(fabs(z.im));
-        const double s = 0.5 * ey * copysign(1.0, z.im);
-        return ce_make(cos(z.re) * 0.5 * ey, -sin(z.re) * s);
-    }
-    const double ey = ce_exp_safe(z.im);
-    const double ey_inv = 1.0 / ey;
-    const double sinh_y = 0.5 * (ey - ey_inv);
-    const double cosh_y = 0.5 * (ey + ey_inv);
-    return ce_make(cos(z.re) * cosh_y, -sin(z.re) * sinh_y);
+    return ce_make(cos(z.re) * cosh(z.im), -sin(z.re) * sinh(z.im));
 }
 
 static inline ce_complex ce_tan(ce_complex z) {
-    if (fabs(z.im) > 25.0) {
-        return ce_make(0.0, copysign(1.0, z.im));
-    }
-    const double r2 = 2.0 * z.re;
-    const double i2 = 2.0 * z.im;
-    const double ey = ce_exp_safe(i2);
-    const double ey_inv = 1.0 / ey;
-    const double sinh_2y = 0.5 * (ey - ey_inv);
-    const double cosh_2y = 0.5 * (ey + ey_inv);
-    const double denom = cos(r2) + cosh_2y;
+    if (fabs(z.im) >= 36.0) return ce_make(0.0, copysign(1.0, z.im));
+    const double r2 = 2.0 * z.re, i2 = 2.0 * z.im;
+    const double denom = cos(r2) + cosh(i2);
     if (denom == 0.0) return ce_make(NAN, NAN);
-    return ce_make(sin(r2) / denom, sinh_2y / denom);
+    return ce_make(sin(r2) / denom, sinh(i2) / denom);
 }
 
 static inline ce_complex ce_sec(ce_complex z) {
-    if (fabs(z.im) > 30.0) return ce_make(0.0, 0.0);
-    const double ey = ce_exp_safe(z.im);
-    const double ey_inv = 1.0 / ey;
-    const double sinh_y = 0.5 * (ey - ey_inv);
-    const double cosh_y = 0.5 * (ey + ey_inv);
-    const double cr = cos(z.re) * cosh_y;
-    const double ci = -sin(z.re) * sinh_y;
-    const double denom = cr * cr + ci * ci;
-    if (denom == 0.0) return ce_make(NAN, NAN);
-    return ce_make(cr / denom, -ci / denom);
+    const double ay = fabs(z.im);
+    if (ay >= 36.0) {
+        const double mag = 2.0 * exp(-ay);
+        return ce_make(mag * cos(z.re), (z.im >= 0.0 ? mag : -mag) * sin(z.re));
+    }
+    return ce_div(ce_make(1.0, 0.0), ce_cos(z));
 }
 
 static inline ce_complex ce_sinh(ce_complex z) {
-    if (fabs(z.re) > 700.0) {
-        const double ex = ce_exp_safe(fabs(z.re));
-        const double s = 0.5 * ex * copysign(1.0, z.re);
-        return ce_make(s * cos(z.im), 0.5 * ex * sin(z.im));
-    }
-    const double ex = ce_exp_safe(z.re);
-    const double ex_inv = 1.0 / ex;
-    const double sinh_x = 0.5 * (ex - ex_inv);
-    const double cosh_x = 0.5 * (ex + ex_inv);
-    return ce_make(sinh_x * cos(z.im), cosh_x * sin(z.im));
+    return ce_make(sinh(z.re) * cos(z.im), cosh(z.re) * sin(z.im));
 }
 
 static inline ce_complex ce_tanh(ce_complex z) {
-    if (fabs(z.re) > 30.0) {
-        return ce_make(copysign(1.0, z.re), 0.0);
-    }
-    const double r2 = 2.0 * z.re;
-    const double i2 = 2.0 * z.im;
-    const double ex = ce_exp_safe(r2);
-    const double ex_inv = 1.0 / ex;
-    const double sinh_2x = 0.5 * (ex - ex_inv);
-    const double cosh_2x = 0.5 * (ex + ex_inv);
-    const double denom = cosh_2x + cos(i2);
+    if (fabs(z.re) >= 36.0) return ce_make(copysign(1.0, z.re), 0.0);
+    const double r2 = 2.0 * z.re, i2 = 2.0 * z.im;
+    const double denom = cosh(r2) + cos(i2);
     if (denom == 0.0) return ce_make(NAN, NAN);
-    return ce_make(sinh_2x / denom, sin(i2) / denom);
+    return ce_make(sinh(r2) / denom, sin(i2) / denom);
 }
 
 static ce_complex ce_asin(ce_complex z) {
-    ce_complex root = ce_sqrt(ce_make(1.0 - (z.re * z.re - z.im * z.im), -2.0 * z.re * z.im));
-    ce_complex logarithm = ce_log(ce_make(-z.im + root.re, z.re + root.im), NULL);
-    return ce_make(logarithm.im, -logarithm.re);
+    const int flip = z.im > 0.0;
+    const ce_complex w = flip ? ce_make(-z.re, -z.im) : z;
+    ce_complex root = ce_sqrt(ce_make(1.0 - (w.re * w.re - w.im * w.im), -2.0 * w.re * w.im));
+    ce_complex logarithm = ce_log(ce_make(-w.im + root.re, w.re + root.im), NULL);
+    const ce_complex res = ce_make(logarithm.im, -logarithm.re);
+    return flip ? ce_make(-res.re, -res.im) : res;
 }
 
 static ce_complex ce_atan(ce_complex z) {
@@ -266,31 +219,25 @@ static const double ce_lanczos[] = {
     -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
 };
 
-static ce_complex ce_gamma(ce_complex z) {
-    if (z.re < 0.5) {
-        ce_complex reflected = ce_gamma(ce_make(1.0 - z.re, -z.im));
-        ce_complex sine = ce_make(sin(CE_PI * z.re) * cosh(CE_PI * z.im),
-                                  cos(CE_PI * z.re) * sinh(CE_PI * z.im));
-        return ce_div(ce_make(CE_PI, 0.0), ce_mul(sine, reflected));
+static ce_complex ce_log_sin_pi(ce_complex z) {
+    const double ay = fabs(z.im);
+    const double xr = z.re - 2.0 * floor(z.re * 0.5);
+    if (ay > 15.0) {
+        const double re = CE_PI * ay - 0.693147180559945309417;
+        double im = z.im > 0.0 ? (0.5 * CE_PI - CE_PI * xr) : (-0.5 * CE_PI + CE_PI * xr);
+        im = remainder(im, 2.0 * CE_PI);
+        return ce_make(re, im);
     }
-    ce_complex zm = ce_make(z.re - 1.0, z.im);
-    ce_complex sum = ce_make(ce_lanczos[0], 0.0);
-    for (uint32_t k = 1; k < sizeof(ce_lanczos) / sizeof(ce_lanczos[0]); ++k) {
-        sum = ce_add(sum, ce_div(ce_make(ce_lanczos[k], 0.0), ce_make(zm.re + k, zm.im)));
-    }
-    ce_complex t = ce_make(z.re + 6.5, z.im);
-    ce_complex powered = ce_pow(t, ce_make(z.re - 0.5, z.im));
-    ce_complex decayed = ce_exp(ce_make(-t.re, -t.im));
-    ce_complex value = ce_mul(ce_mul(powered, decayed), sum);
-    return ce_make(2.5066282746310005024 * value.re, 2.5066282746310005024 * value.im);
+    const double px = CE_PI * xr;
+    const double py = CE_PI * z.im;
+    const ce_complex sine = ce_make(sin(px) * cosh(py), cos(px) * sinh(py));
+    return ce_log(sine, NULL);
 }
 
 static ce_complex ce_log_gamma(ce_complex z) {
     if (z.re < 0.5) {
         ce_complex reflected = ce_log_gamma(ce_make(1.0 - z.re, -z.im));
-        ce_complex sine = ce_make(sin(CE_PI * z.re) * cosh(CE_PI * z.im),
-                                  cos(CE_PI * z.re) * sinh(CE_PI * z.im));
-        ce_complex sine_log = ce_log(sine, NULL);
+        ce_complex sine_log = ce_log_sin_pi(z);
         return ce_make(log(CE_PI) - sine_log.re - reflected.re, -sine_log.im - reflected.im);
     }
     ce_complex zm = ce_make(z.re - 1.0, z.im);
@@ -306,6 +253,44 @@ static ce_complex ce_log_gamma(ce_complex z) {
                    product.im - t.im + log_sum.im);
 }
 
+static ce_complex ce_gamma(ce_complex z) {
+    if (!isfinite(z.re) || !isfinite(z.im)) return ce_make(NAN, NAN);
+    if (z.im == 0.0 && z.re <= 0.0 && floor(z.re) == z.re) return ce_make(NAN, NAN);
+    const ce_complex lg = ce_log_gamma(z);
+    if (z.im == 0.0) {
+        const double mag = exp(lg.re);
+        return ce_make(cos(lg.im) < 0.0 ? -mag : mag, 0.0);
+    }
+    return ce_exp(lg);
+}
+
+/* Hankel asymptotic expansion for J_nu(z) with Re(z) >= 0 and large |z| (DLMF 10.17.3). */
+static ce_complex ce_bessel_hankel(ce_complex z, ce_complex order) {
+    const ce_complex mu = ce_mul(ce_make(4.0, 0.0), ce_mul(order, order));
+    const ce_complex inv8z = ce_div(ce_make(0.125, 0.0), z);
+    ce_complex p = ce_make(1.0, 0.0), q = ce_make(0.0, 0.0), term = ce_make(1.0, 0.0);
+    double prev_mag = 1.0;
+    for (uint32_t k = 1u; k <= 32u; ++k) {
+        const double odd = (double)(2u * k - 1u);
+        const ce_complex num = ce_make(mu.re - odd * odd, mu.im);
+        const ce_complex next = ce_div(ce_mul(ce_mul(term, num), inv8z), ce_make((double)k, 0.0));
+        const double mag = hypot(next.re, next.im);
+        if (!isfinite(mag) || (k > 2u && mag > prev_mag)) break;
+        term = next;
+        prev_mag = mag;
+        const double sgn = ((k >> 1u) & 1u) ? -1.0 : 1.0;
+        if (k & 1u) { q.re += sgn * term.re; q.im += sgn * term.im; }
+        else { p.re += sgn * term.re; p.im += sgn * term.im; }
+        if (mag <= 1e-15) break;
+    }
+    const ce_complex omega = ce_make(
+        z.re - 0.5 * CE_PI * order.re - 0.25 * CE_PI,
+        z.im - 0.5 * CE_PI * order.im
+    );
+    const ce_complex scale = ce_sqrt(ce_div(ce_make(2.0 / CE_PI, 0.0), z));
+    return ce_mul(scale, ce_sub(ce_mul(p, ce_cos(omega)), ce_mul(q, ce_sin(omega))));
+}
+
 static ce_complex ce_bessel(ce_complex z, ce_complex order, const ce_function_config *config) {
     if (fabs(order.im) < 1e-14 && floor(order.re) == order.re && order.re < 0.0) {
         const double sign = fmod(fabs(order.re), 2.0) ? -1.0 : 1.0;
@@ -316,25 +301,38 @@ static ce_complex ce_bessel(ce_complex z, ce_complex order, const ce_function_co
         if (order.re == 0.0 && order.im == 0.0) return ce_make(1.0, 0.0);
         return order.re > 0.0 ? ce_make(0.0, 0.0) : ce_make(NAN, NAN);
     }
+    const double z_abs = hypot(z.re, z.im);
+    const double nu_sq = order.re * order.re + order.im * order.im;
+    if (z_abs >= 18.0 + 0.35 * nu_sq) {
+        if (z.re < 0.0) {
+            const ce_complex zp = ce_make(-z.re, -z.im);
+            const ce_complex phase = ce_exp(ce_mul(order, ce_sub(ce_log(z, config), ce_log(zp, NULL))));
+            return ce_mul(phase, ce_bessel_hankel(zp, order));
+        }
+        return ce_bessel_hankel(z, order);
+    }
     ce_complex half_log = ce_log(ce_make(z.re * 0.5, z.im * 0.5), config);
     ce_complex log_gamma = ce_log_gamma(ce_make(order.re + 1.0, order.im));
     ce_complex term = ce_exp(ce_sub(ce_mul(order, half_log), log_gamma));
     ce_complex sum = term;
+    double max_term = hypot(term.re, term.im);
     ce_complex step = ce_make(-(z.re * z.re - z.im * z.im) * 0.25, -z.re * z.im * 0.5);
+    int converged = 0;
     for (uint32_t k = 0; k < 160; ++k) {
         ce_complex denominator = ce_make((k + 1.0) * (k + 1.0 + order.re), (k + 1.0) * order.im);
         term = ce_div(ce_mul(term, step), denominator);
         sum = ce_add(sum, term);
         if (!isfinite(sum.re) || !isfinite(sum.im)) return ce_make(NAN, NAN);
-        if (hypot(term.re, term.im) <= 1e-14 * fmax(1.0, hypot(sum.re, sum.im))) break;
+        const double tm = hypot(term.re, term.im);
+        if (tm > max_term) max_term = tm;
+        if (tm <= 1e-14 * fmax(1.0, hypot(sum.re, sum.im))) { converged = 1; break; }
     }
+    if (!converged || max_term > 1e12 * fmax(1.0, hypot(sum.re, sum.im))) return ce_make(NAN, NAN);
     return sum;
 }
 
 static double ce_zeta_log_table[513] = {0};
 static int ce_zeta_log_table_initialized = 0;
-static double ce_zeta_hasse_weights[128] = {0};
-static uint32_t ce_zeta_hasse_weight_levels = 0;
 
 static void ce_ensure_zeta_log_table(void) {
     if (ce_zeta_log_table_initialized) return;
@@ -344,52 +342,85 @@ static void ce_ensure_zeta_log_table(void) {
     ce_zeta_log_table_initialized = 1;
 }
 
-static const double *ce_zeta_collapsed_weights(uint32_t levels) {
-    levels = levels > 128u ? 128u : levels;
-    if (ce_zeta_hasse_weight_levels == levels) return ce_zeta_hasse_weights;
-    memset(ce_zeta_hasse_weights, 0, sizeof(ce_zeta_hasse_weights));
-    for (uint32_t n = 0; n < levels; ++n) {
-        double binomial = 1.0;
-        const double row_scale = ldexp(1.0, -(int)n - 1);
-        for (uint32_t k = 0; k <= n; ++k) {
-            ce_zeta_hasse_weights[k] += row_scale * (k & 1u ? -binomial : binomial);
-            binomial = binomial * (n - k) / (k + 1.0);
+/* Euler-Maclaurin summation for Re(s) >= 0.5: 15-digit accuracy with zero alternating-weight cancellation. */
+static const double ce_zeta_em_coeffs[8] = {
+     1.0 / 12.0,
+    -1.0 / 720.0,
+     1.0 / 30240.0,
+    -1.0 / 1209600.0,
+     1.0 / 47900160.0,
+    -691.0 / 1307674368000.0,
+     1.0 / 74724249600.0,
+    -3617.0 / 10670622842880000.0
+};
+
+static ce_complex ce_zeta_euler_maclaurin(ce_complex s) {
+    const double dr = s.re - 1.0;
+    if (dr * dr + s.im * s.im < 1e-28) return ce_make(INFINITY, NAN);
+    ce_ensure_zeta_log_table();
+
+    uint32_t M = (uint32_t)ceil(1.25 * fabs(s.im) + 12.0);
+    if (M < 14u) M = 14u;
+    if (M > 512u) M = 512u;
+
+    ce_complex sum = ce_make(0.0, 0.0);
+    for (uint32_t n = 1u; n < M; ++n) {
+        const double ln = ce_zeta_log_table[n];
+        const double mag = exp(-s.re * ln);
+        const double ang = -s.im * ln;
+        sum.re += mag * cos(ang);
+        sum.im += mag * sin(ang);
+    }
+
+    const double lnM = ce_zeta_log_table[M];
+    const double magM = exp(-s.re * lnM);
+    const double angM = -s.im * lnM;
+    const ce_complex m_neg_s = ce_make(magM * cos(angM), magM * sin(angM));
+    const ce_complex m_one_minus_s = ce_make(m_neg_s.re * M, m_neg_s.im * M);
+
+    /* + M^(1-s) / (s-1) + 0.5 * M^(-s) */
+    sum = ce_add(sum, ce_div(m_one_minus_s, ce_make(s.re - 1.0, s.im)));
+    sum.re += 0.5 * m_neg_s.re;
+    sum.im += 0.5 * m_neg_s.im;
+
+    /* Bernoulli asymptotic tail: sum_{k=1..8} (B_{2k}/(2k)!) * s(s+1)..(s+2k-2) * M^(1-s-2k) */
+    const double invM = 1.0 / (double)M;
+    const double invM2 = invM * invM;
+    ce_complex term = ce_mul(s, ce_make(m_neg_s.re * invM, m_neg_s.im * invM));
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const double c = ce_zeta_em_coeffs[k];
+        sum.re += c * term.re;
+        sum.im += c * term.im;
+        if (k < 7u) {
+            const double j1 = (double)(2u * k + 1u);
+            const double j2 = (double)(2u * k + 2u);
+            term = ce_mul(term, ce_mul(ce_make(s.re + j1, s.im), ce_make(s.re + j2, s.im)));
+            term.re *= invM2;
+            term.im *= invM2;
         }
     }
-    ce_zeta_hasse_weight_levels = levels;
-    return ce_zeta_hasse_weights;
-}
-
-static ce_complex ce_zeta_eta(double re, double im, uint32_t levels) {
-    if (re == 1.0 && im == 0.0) return ce_make(INFINITY, NAN);
-    ce_ensure_zeta_log_table();
-    ce_complex denominator = ce_make(1.0 - ce_exp_safe((1.0 - re) * 0.693147180559945309417) * cos(-im * 0.693147180559945309417),
-                                     -ce_exp_safe((1.0 - re) * 0.693147180559945309417) * sin(-im * 0.693147180559945309417));
-    ce_complex sum = ce_make(0.0, 0.0);
-    levels = levels > 128u ? 128u : levels;
-    const double *weights = ce_zeta_collapsed_weights(levels);
-    for (uint32_t k = 0; k < levels; ++k) {
-        const double ln = (k + 1 <= 512) ? ce_zeta_log_table[k + 1] : log((double)k + 1.0);
-        const double magnitude = ce_exp_safe(-re * ln);
-        const double angle = -im * ln;
-        sum.re += weights[k] * magnitude * cos(angle);
-        sum.im += weights[k] * magnitude * sin(angle);
-    }
-    return ce_div(sum, denominator);
-}
-
-static ce_complex ce_zeta_direct(double re, double im, uint32_t terms) {
-    if (re <= 1.0) return ce_make(NAN, NAN);
-    ce_ensure_zeta_log_table();
-    ce_complex sum = ce_make(0.0, 0.0);
-    for (uint32_t n = 1; n <= terms; ++n) {
-        const double ln = (n <= 512) ? ce_zeta_log_table[n] : log((double)n);
-        const double magnitude = ce_exp_safe(-re * ln);
-        const double angle = -im * ln;
-        sum.re += magnitude * cos(angle);
-        sum.im += magnitude * sin(angle);
-    }
     return sum;
+}
+
+static ce_complex ce_zeta_ac(ce_complex s) {
+    if (!isfinite(s.re) || !isfinite(s.im)) return ce_make(NAN, NAN);
+    if (s.re >= 0.5) return ce_zeta_euler_maclaurin(s);
+    if (s.re == 0.0 && s.im == 0.0) return ce_make(-0.5, 0.0);
+    if (s.im == 0.0 && s.re < 0.0 && s.re == 2.0 * round(s.re * 0.5)) return ce_make(0.0, 0.0);
+    /* Exact log-space Riemann functional equation: zeta(s) = 2^s * pi^(s-1) * sin(pi*s/2) * Gamma(1-s) * zeta(1-s) */
+    const ce_complex one_minus_s = ce_make(1.0 - s.re, -s.im);
+    const ce_complex zeta_ref = ce_zeta_euler_maclaurin(one_minus_s);
+    const ce_complex lg = ce_log_gamma(one_minus_s);
+    const ce_complex lsin = ce_log_sin_pi(ce_make(0.5 * s.re, 0.5 * s.im));
+    const double ln2 = 0.693147180559945309417;
+    const double lnpi = 1.14472988584940017414;
+    const ce_complex log_pref = ce_make(
+        s.re * ln2 + (s.re - 1.0) * lnpi + lg.re + lsin.re,
+        s.im * ln2 + s.im * lnpi + lg.im + lsin.im
+    );
+    const ce_complex pref = ce_exp(log_pref);
+    if (!isfinite(pref.re) || !isfinite(pref.im)) return ce_make(NAN, NAN);
+    return ce_mul(pref, zeta_ref);
 }
 
 static ce_complex ce_polynomial(ce_complex z, const ce_function_config *config) {
@@ -678,9 +709,11 @@ ce_complex ce_eval_function(uint32_t function_id, ce_complex z, ce_complex c,
         case CE_FN_SEC: return ce_sec(z);
         case CE_FN_EXP: return ce_exp_at_base(z, config->exp_base);
         case CE_FN_LN: {
+            if (config->log_base.re == 0.0 && config->log_base.im == 0.0) return ce_make(NAN, NAN);
             ce_complex numerator = ce_log(z, config);
             ce_complex denominator = ce_log(config->log_base, NULL);
-            if (denominator.re == 0.0 && denominator.im == 0.0) return ce_make(NAN, NAN);
+            if (!isfinite(denominator.re) || !isfinite(denominator.im) ||
+                (denominator.re == 0.0 && denominator.im == 0.0)) return ce_make(NAN, NAN);
             return ce_div(numerator, denominator);
         }
         case CE_FN_SINH: return ce_sinh(z);
@@ -690,17 +723,22 @@ ce_complex ce_eval_function(uint32_t function_id, ce_complex z, ce_complex c,
         case CE_FN_GAMMA: return ce_gamma(z);
         case CE_FN_LOG_GAMMA: return ce_log_gamma(z);
         case CE_FN_BESSEL: return ce_bessel(z, config->bessel_order, config);
-        case CE_FN_POWER: return ce_pow(z, ce_make(config->fractional_power, 0.0));
+        case CE_FN_POWER: {
+            const double p = config->fractional_power;
+            if (isfinite(p) && floor(p) == p && fabs(p) <= 9007199254740991.0) {
+                return ce_pow_integer(z, (int64_t)p);
+            }
+            if (z.re == 0.0 && z.im == 0.0) return p > 0.0 ? ce_make(0.0, 0.0) : ce_make(NAN, NAN);
+            return ce_exp(ce_mul(ce_make(p, 0.0), ce_log(z, config)));
+        }
         case CE_FN_MOBIUS: return ce_div(ce_add(ce_mul(config->mobius_a, z), config->mobius_b),
                                         ce_add(ce_mul(config->mobius_c, z), config->mobius_d));
         case CE_FN_ZETA:
             if (!config->zeta_continuation) {
                 if (z.re <= 1.0) return ce_make(NAN, NAN);
-                return ce_zeta_direct(z.re, z.im, 100);
+                return ce_zeta_ac(z);
             }
-            if (z.re == 0.0 && z.im == 0.0) return ce_make(-0.5, 0.0);
-            if (z.im == 0.0 && z.re < 0.0 && fmod(z.re, 2.0) == 0.0) return ce_make(0.0, 0.0);
-            return ce_zeta_eta(z.re, z.im, 32);
+            return ce_zeta_ac(z);
         case CE_FN_POLYNOMIAL: return ce_polynomial(z, config);
         case CE_FN_ALGEBRAIC: return ce_eval_algebraic(z, c, config);
         case CE_FN_IDENTITY: return z;
@@ -754,8 +792,7 @@ ce_complex ce_eval_map_step(const ce_map_config *config, ce_complex current, ce_
 }
 
 static int ce_valid(ce_complex value) {
-    return isfinite(value.re) && isfinite(value.im) &&
-        fabs(value.re) < CE_DOMAIN_MAGNITUDE_MAX && fabs(value.im) < CE_DOMAIN_MAGNITUDE_MAX;
+    return isfinite(value.re) && isfinite(value.im);
 }
 
 static ce_complex ce_eval_taylor(const ce_map_config *config, ce_complex point) {
@@ -910,49 +947,119 @@ static ce_complex ce_eval_dynamic(const ce_map_config *config, ce_complex parame
     return final;
 }
 
+#define CE_ORBIT_BITS 16u
+#define CE_ORBIT_SLOTS (1u << CE_ORBIT_BITS)
+
+typedef struct {
+    uint64_t re_bits, im_bits;
+    uint32_t gen, depth;
+    ce_complex w;
+    uint8_t valid, fixed;
+} ce_orbit_entry;
+
+static ce_orbit_entry ce_orbit_cache[CE_ORBIT_SLOTS];
+static uint64_t ce_orbit_hash = 0u;
+static uint32_t ce_orbit_gen = 0u;
+
+static inline uint64_t ce_dbl_bits(double v) {
+    if (v == 0.0) v = 0.0;
+    uint64_t b;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static uint64_t ce_fnv(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+    return h;
+}
+
+static uint64_t ce_map_base_hash(const ce_map_config *c) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = ce_fnv(h, &c->function_id, sizeof(c->function_id));
+    h = ce_fnv(h, &c->zero_seed, sizeof(c->zero_seed));
+    h = ce_fnv(h, &c->kernel_kind, sizeof(c->kernel_kind));
+    h = ce_fnv(h, &c->chain_seed, sizeof(c->chain_seed));
+    h = ce_fnv(h, &c->kernel_polynomial_scale, sizeof(c->kernel_polynomial_scale));
+    h = ce_fnv(h, &c->kernel_parameter_scale, sizeof(c->kernel_parameter_scale));
+    h = ce_fnv(h, &c->kernel_constant, sizeof(c->kernel_constant));
+    h = ce_fnv(h, &c->function.exp_base, offsetof(ce_function_config, polynomial));
+    h = ce_fnv(h, &c->function.fractional_power, offsetof(ce_function_config, algebraic_terms) - offsetof(ce_function_config, fractional_power));
+    h = ce_fnv(h, &c->function.polynomial_count, sizeof(c->function.polynomial_count));
+    if (c->function.polynomial) h = ce_fnv(h, c->function.polynomial, c->function.polynomial_count * sizeof(ce_complex));
+    h = ce_fnv(h, &c->function.algebraic_term_count, sizeof(c->function.algebraic_term_count));
+    if (c->function.algebraic_terms) h = ce_fnv(h, c->function.algebraic_terms, c->function.algebraic_term_count * sizeof(ce_algebraic_term));
+    h = ce_fnv(h, &c->function.algebraic_factor_count, sizeof(c->function.algebraic_factor_count));
+    if (c->function.algebraic_factors) h = ce_fnv(h, c->function.algebraic_factors, c->function.algebraic_factor_count * sizeof(ce_algebraic_factor));
+    h = ce_fnv(h, &c->function.expression_count, sizeof(c->function.expression_count));
+    if (c->function.expression) h = ce_fnv(h, c->function.expression, c->function.expression_count * sizeof(ce_expression_instruction));
+    if (c->use_taylor) {
+        h = ce_fnv(h, &c->use_taylor, sizeof(c->use_taylor));
+        h = ce_fnv(h, &c->taylor_center, sizeof(c->taylor_center));
+        h = ce_fnv(h, &c->taylor_radius_sq, sizeof(c->taylor_radius_sq));
+        h = ce_fnv(h, &c->taylor_count, sizeof(c->taylor_count));
+        if (c->taylor_coefficients) h = ce_fnv(h, c->taylor_coefficients, c->taylor_count * sizeof(ce_complex));
+    }
+    return h;
+}
+
+static void ce_orbit_prepare(const ce_map_config *config) {
+    if (config->dynamic_source_count) return;
+    const uint64_t h = ce_map_base_hash(config);
+    if (h != ce_orbit_hash || !ce_orbit_gen) {
+        ce_orbit_hash = h;
+        if (++ce_orbit_gen == 0u) { memset(ce_orbit_cache, 0, sizeof(ce_orbit_cache)); ce_orbit_gen = 1u; }
+    }
+}
+
 static ce_complex ce_eval_map_point(const ce_map_config *config, ce_complex point, int *valid) {
-    if (config->dynamic_source_count) {
-        const uint32_t count = config->chain_count;
-        ce_complex current = config->zero_seed ? config->chain_seed : point;
-        ce_complex last = ce_make(NAN, NAN);
-        int has_last = 0;
-        for (uint32_t iteration = 0; iteration < count; ++iteration) {
-            current = ce_eval_dynamic(config, current, 0, &has_last, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-            if (!has_last) break;
-            last = current;
-            if (fabs(current.re) >= CE_CHAIN_BAILOUT || fabs(current.im) >= CE_CHAIN_BAILOUT) break;
-        }
-        *valid = has_last;
-        return last;
-    }
-    if (config->use_taylor) {
-        const double delta_re = point.re - config->taylor_center.re;
-        const double delta_im = point.im - config->taylor_center.im;
-        if (isfinite(config->taylor_radius_sq) &&
-            delta_re * delta_re + delta_im * delta_im > config->taylor_radius_sq * 1.000001) {
-            *valid = 0;
-            return ce_make(NAN, NAN);
-        }
-        ce_complex value = ce_eval_taylor(config, point);
-        *valid = ce_valid(value);
-        return value;
-    }
     const uint32_t count = config->chain_count;
-    ce_complex current = config->zero_seed ? config->chain_seed : point;
-    ce_complex last = ce_make(NAN, NAN);
-    int has_last = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const ce_complex previous = current;
-        current = ce_eval_map_step(config, current, point);
-        if (!ce_valid(current)) break;
-        last = current;
-        has_last = 1;
-        if (fabs(current.re) >= CE_CHAIN_BAILOUT || fabs(current.im) >= CE_CHAIN_BAILOUT) break;
-        if (count >= 64u && current.re == previous.re && current.im == previous.im) break;
-        if (!config->zero_seed && count == 1) break;
+    ce_orbit_entry *slot = NULL;
+    uint64_t rb = 0u, ib = 0u;
+    uint32_t start = 0u;
+    ce_complex cur = config->zero_seed ? config->chain_seed : point;
+    const uint32_t gen = !config->dynamic_source_count ? ce_orbit_gen : 0u;
+
+    if (gen && isfinite(point.re) && isfinite(point.im)) {
+        rb = ce_dbl_bits(point.re); ib = ce_dbl_bits(point.im);
+        uint64_t k = (rb ^ ((ib << 29) | (ib >> 35))) * 0x9e3779b97f4a7c15ULL;
+        slot = &ce_orbit_cache[(uint32_t)((k ^ (k >> 32)) & (CE_ORBIT_SLOTS - 1u))];
+        if (slot->gen == gen && slot->re_bits == rb && slot->im_bits == ib) {
+            if (slot->depth == count) { *valid = slot->valid; return slot->valid ? slot->w : ce_make(NAN, NAN); }
+            if (slot->depth < count) {
+                if (!slot->valid) { *valid = 0; return ce_make(NAN, NAN); }
+                if (slot->fixed) { *valid = 1; return slot->w; }
+                start = slot->depth;
+                cur = slot->w;
+            }
+        }
     }
-    *valid = has_last;
-    return last;
+
+    int ok = 1, fixed = 0;
+    for (uint32_t i = start; i < count; ++i) {
+        const ce_complex prev = cur;
+        if (config->use_taylor) {
+            const double dr = cur.re - config->taylor_center.re, di = cur.im - config->taylor_center.im;
+            if (isfinite(config->taylor_radius_sq) && dr * dr + di * di > config->taylor_radius_sq * 1.000001) {
+                ok = 0; break;
+            }
+            cur = ce_eval_taylor(config, cur);
+            if (!ce_valid(cur)) { ok = 0; break; }
+        } else if (config->dynamic_source_count) {
+            int step_ok = 0;
+            cur = ce_eval_dynamic(config, cur, 0, &step_ok, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            if (!step_ok) { ok = 0; break; }
+        } else {
+            cur = ce_eval_map_step(config, cur, point);
+            if (!ce_valid(cur)) { ok = 0; break; }
+        }
+        if (cur.re == prev.re && cur.im == prev.im) { fixed = 1; break; }
+    }
+    if (slot && gen == ce_orbit_gen) {
+        *slot = (ce_orbit_entry){ rb, ib, gen, count, ok ? cur : ce_make(NAN, NAN), (uint8_t)ok, (uint8_t)fixed };
+    }
+    *valid = ok;
+    return ok ? cur : ce_make(NAN, NAN);
 }
 
 int32_t ce_evaluate_dynamic(const ce_map_config *config, double parameter_re, double parameter_im,
@@ -976,14 +1083,20 @@ static ce_complex ce_eval_map_derivative(const ce_map_config *config, ce_complex
                                          uint32_t order, int *valid) {
     if (!order) return ce_eval_map_point(config, point, valid);
     const double multiplier = order > 1u ? 100.0 : 1.0;
-    const double h = 1e-6 * multiplier * fmax(1.0, fmax(fabs(point.re), fabs(point.im)));
+    const double point_scale = fmax(fabs(point.re), fabs(point.im));
+    double h = 1e-6 * multiplier * fmax(1.0, point_scale);
     int left_valid = 0, right_valid = 0;
-    const ce_complex left = ce_eval_map_derivative(
+    ce_complex left = ce_eval_map_derivative(
         config, ce_make(point.re - h, point.im), order - 1u, &left_valid
     );
-    const ce_complex right = ce_eval_map_derivative(
+    ce_complex right = ce_eval_map_derivative(
         config, ce_make(point.re + h, point.im), order - 1u, &right_valid
     );
+    if ((!left_valid || !right_valid) && point_scale > 0.0 && point_scale < 1.0) {
+        h = 1e-4 * multiplier * point_scale;
+        left = ce_eval_map_derivative(config, ce_make(point.re - h, point.im), order - 1u, &left_valid);
+        right = ce_eval_map_derivative(config, ce_make(point.re + h, point.im), order - 1u, &right_valid);
+    }
     const ce_complex result = ce_make((right.re - left.re) * 0.5 / h,
                                       (right.im - left.im) * 0.5 / h);
     *valid = left_valid && right_valid && ce_valid(result);
@@ -994,6 +1107,7 @@ int32_t ce_evaluate_points(const ce_map_config *config, const ce_complex *input,
                            uint32_t count, ce_complex *output, uint8_t *valid) {
     if (!config || !input || !output || !config->chain_count || config->chain_count > 3000u ||
         config->derivative > 2u) return -1;
+    ce_orbit_prepare(config);
     for (uint32_t i = 0; i < count; ++i) {
         int ok = 0;
         output[i] = ce_eval_map_derivative(config, input[i], config->derivative, &ok);
@@ -1010,19 +1124,15 @@ int32_t ce_evaluate_algebraic_points(const ce_map_config *config, const ce_compl
     const uint32_t chain_count = config->chain_count;
     for (uint32_t point = 0; point < count; ++point) {
         ce_complex current = config->zero_seed ? config->chain_seed : input[point];
-        ce_complex last = ce_make(NAN, NAN);
-        int has_last = 0;
+        int ok = 1;
         for (uint32_t iteration = 0; iteration < chain_count; ++iteration) {
             const ce_complex previous = current;
             current = ce_eval_map_step(config, current, parameters[point]);
-            if (!ce_valid(current)) break;
-            last = current;
-            has_last = 1;
-            if (fabs(current.re) >= CE_CHAIN_BAILOUT || fabs(current.im) >= CE_CHAIN_BAILOUT) break;
-            if (chain_count >= 64u && current.re == previous.re && current.im == previous.im) break;
+            if (!ce_valid(current)) { ok = 0; break; }
+            if (current.re == previous.re && current.im == previous.im) break;
         }
-        output[point] = last;
-        if (valid) valid[point] = (uint8_t)has_last;
+        output[point] = ok ? current : ce_make(NAN, NAN);
+        if (valid) valid[point] = (uint8_t)ok;
     }
     return 0;
 }
@@ -1185,28 +1295,29 @@ int32_t ce_evaluate_sheets(const ce_map_config *config, const ce_complex *input,
     if (config->dynamic_source_count) {
         for (uint32_t point = 0; point < count; ++point) {
             ce_complex current = config->zero_seed ? config->chain_seed : input[point];
-            ce_complex last = ce_make(NAN, NAN);
-            int ok = 0;
+            int ok = 1;
             for (uint32_t iteration = 0; iteration < chain_count; ++iteration) {
+                const ce_complex previous = current;
                 current = ce_eval_dynamic(config, current, sheets[point], &ok, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
                 if (!ok) break;
-                last = current;
-                if (fabs(current.re) >= CE_CHAIN_BAILOUT || fabs(current.im) >= CE_CHAIN_BAILOUT) break;
+                if (current.re == previous.re && current.im == previous.im) break;
             }
-            output[point] = ok ? last : ce_make(NAN, NAN);
+            output[point] = ok ? current : ce_make(NAN, NAN);
             valid[point] = (uint8_t)ok;
         }
         return 0;
     }
     for (uint32_t point = 0; point < count; ++point) {
         ce_complex current = config->zero_seed ? config->chain_seed : input[point];
-        int ok = 0;
+        int ok = 1;
         for (uint32_t iteration = 0; iteration < chain_count; ++iteration) {
+            const ce_complex previous = current;
             current = ce_eval_function_sheet(
                 config->function_id, current, input[point], &config->function, sheets[point]
             );
             ok = ce_valid(current);
-            if (!ok || fabs(current.re) >= CE_CHAIN_BAILOUT || fabs(current.im) >= CE_CHAIN_BAILOUT) break;
+            if (!ok) break;
+            if (current.re == previous.re && current.im == previous.im) break;
         }
         output[point] = ok ? current : ce_make(NAN, NAN);
         valid[point] = (uint8_t)ok;
@@ -1215,15 +1326,17 @@ int32_t ce_evaluate_sheets(const ce_map_config *config, const ce_complex *input,
 }
 
 static int ce_ray_crossing(ce_complex a, ce_complex b, double angle) {
+    if (!ce_valid(a) || !ce_valid(b) || !isfinite(angle)) return 0;
     const double cosine = cos(angle), sine = sin(angle);
     const double ar = a.re * cosine + a.im * sine;
     const double ai = -a.re * sine + a.im * cosine;
     const double br = b.re * cosine + b.im * sine;
     const double bi = -b.re * sine + b.im * cosine;
     const double delta = bi - ai;
-    if (fabs(delta) <= 1e-9) return 0;
+    const double scale = fmax(fmax(fabs(ar), fabs(ai)), fmax(fabs(br), fabs(bi)));
+    if (delta == 0.0 || fabs(delta) <= scale * 1e-12) return 0;
     const double t = -ai / delta;
-    if (t <= 1e-9 || t > 1.0 + 1e-9 || ar + (br - ar) * t <= 1e-9) return 0;
+    if (t <= 0.0 || t > 1.0 || ar + (br - ar) * t <= 0.0) return 0;
     return delta > 0.0 ? 1 : -1;
 }
 

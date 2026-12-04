@@ -48,7 +48,7 @@ class PlaneController {
         }
 
         const pointSets = generateCurrentInputShapePointSets(
-            { ...zPlaneParams, minX: -14, maxX: 14, minY: -14, maxY: 14 },
+            zPlaneParams,
             { currentFunction: state.currentFunction, zetaContinuationEnabled: state.zetaContinuationEnabled, curvePoints: 350, gridDensity: Math.max(state.gridDensity, 20) }
         );
         this.renderer.buildGridFromPointSets(pointSets, progress);

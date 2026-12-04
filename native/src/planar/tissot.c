@@ -7,21 +7,28 @@ static int ce_tissot_value(const ce_map_config *config, ce_complex point, ce_com
     return ce_evaluate_points(config, &point, 1u, value, &valid) == 0 && valid;
 }
 
-static int ce_tissot_derivative(const ce_map_config *config, ce_complex point, ce_complex *derivative) {
-    const double h = 1e-6 * fmax(1.0, fmax(fabs(point.re), fabs(point.im)));
-    ce_complex left, right;
-    if (!ce_tissot_value(config, (ce_complex){point.re - h, point.im}, &left) ||
-        !ce_tissot_value(config, (ce_complex){point.re + h, point.im}, &right)) return 0;
-    derivative->re = (right.re - left.re) * 0.5 / h;
-    derivative->im = (right.im - left.im) * 0.5 / h;
-    return isfinite(derivative->re) && isfinite(derivative->im);
+static int ce_tissot_jacobian(const ce_map_config *config, ce_complex point, double radius,
+                              ce_complex *df_dx, ce_complex *df_dy) {
+    const double scale = fmax(fabs(point.re), fabs(point.im));
+    const double h = fmin(radius * 1e-2, 1e-6 * fmax(radius, scale));
+    if (!(h > 0.0) || !isfinite(h)) return 0;
+    ce_complex xl, xr, yl, yr;
+    if (!ce_tissot_value(config, (ce_complex){point.re - h, point.im}, &xl) ||
+        !ce_tissot_value(config, (ce_complex){point.re + h, point.im}, &xr) ||
+        !ce_tissot_value(config, (ce_complex){point.re, point.im - h}, &yl) ||
+        !ce_tissot_value(config, (ce_complex){point.re, point.im + h}, &yr)) return 0;
+    df_dx->re = (xr.re - xl.re) * 0.5 / h;
+    df_dx->im = (xr.im - xl.im) * 0.5 / h;
+    df_dy->re = (yr.re - yl.re) * 0.5 / h;
+    df_dy->im = (yr.im - yl.im) * 0.5 / h;
+    return isfinite(df_dx->re) && isfinite(df_dx->im) && isfinite(df_dy->re) && isfinite(df_dy->im);
 }
 
 static void ce_tissot_arrow(ce_complex start, ce_complex end, double radius, ce_complex *output) {
     const double dx = end.re - start.re;
     const double dy = end.im - start.im;
     const double length = hypot(dx, dy);
-    if (length <= 2.220446049250313e-16) {
+    if (!(length > 0.0) || !isfinite(length)) {
         for (uint32_t index = 0; index < 3u; ++index) output[index] = (ce_complex){NAN, NAN};
         return;
     }
@@ -47,7 +54,9 @@ int32_t ce_build_tissot(const ce_map_config *config,
                         uint32_t output_capacity) {
     if (!config || !source_centers || !mapped_centers || !input_radii || !output_radii ||
         !critical || !source_circles || !mapped_circles || !source_spokes || !mapped_spokes ||
-        !source_arrows || !mapped_arrows || segments < 3u) return -1;
+        !source_arrows || !mapped_arrows || segments < 3u ||
+        !isfinite(x_min) || !isfinite(x_max) || !isfinite(y_min) || !isfinite(y_max) ||
+        !(x_max > x_min) || !(y_max > y_min)) return -1;
     uint32_t columns = (uint32_t)llround(density * 0.48);
     if (columns < 4u) columns = 4u;
     if (columns > 10u) columns = 10u;
@@ -61,13 +70,14 @@ int32_t ce_build_tissot(const ce_map_config *config,
             if (count >= output_capacity) return -2;
             const double real = x_min + (double)column / columns * span_x;
             const ce_complex source = {real, imaginary};
-            ce_complex mapped, derivative;
-            if (!ce_tissot_value(config, source, &mapped) || !ce_tissot_derivative(config, source, &derivative)) continue;
+            ce_complex mapped, df_dx, df_dy;
+            if (!ce_tissot_value(config, source, &mapped) || !ce_tissot_jacobian(config, source, radius, &df_dx, &df_dy)) continue;
             source_centers[count] = source;
             mapped_centers[count] = mapped;
             input_radii[count] = radius;
-            output_radii[count] = hypot(derivative.re, derivative.im) * radius;
-            critical[count] = output_radii[count] <= 1e-8;
+            const double deriv_mag = fmax(hypot(df_dx.re, df_dx.im), hypot(df_dy.re, df_dy.im));
+            output_radii[count] = deriv_mag * radius;
+            critical[count] = deriv_mag <= 1e-8;
             ce_complex *source_circle = source_circles + (size_t)count * (segments + 1u);
             ce_complex *mapped_circle = mapped_circles + (size_t)count * (segments + 1u);
             for (uint32_t index = 0; index <= segments; ++index) {
@@ -76,8 +86,8 @@ int32_t ce_build_tissot(const ce_map_config *config,
                 const double offset_im = radius * sin(angle);
                 source_circle[index] = (ce_complex){source.re + offset_re, source.im + offset_im};
                 mapped_circle[index] = (ce_complex){
-                    mapped.re + derivative.re * offset_re - derivative.im * offset_im,
-                    mapped.im + derivative.re * offset_im + derivative.im * offset_re
+                    mapped.re + df_dx.re * offset_re + df_dy.re * offset_im,
+                    mapped.im + df_dx.im * offset_re + df_dy.im * offset_im
                 };
             }
             ce_complex *source_spoke = source_spokes + (size_t)count * 2u;
@@ -85,11 +95,11 @@ int32_t ce_build_tissot(const ce_map_config *config,
             source_spoke[0] = source;
             source_spoke[1] = (ce_complex){source.re + radius, source.im};
             mapped_spoke[0] = mapped;
-            mapped_spoke[1] = (ce_complex){mapped.re + derivative.re * radius,
-                                           mapped.im + derivative.im * radius};
+            mapped_spoke[1] = (ce_complex){mapped.re + df_dx.re * radius,
+                                           mapped.im + df_dx.im * radius};
             ce_tissot_arrow(source_spoke[0], source_spoke[1], radius,
                             source_arrows + (size_t)count * 3u);
-            ce_tissot_arrow(mapped_spoke[0], mapped_spoke[1], radius,
+            ce_tissot_arrow(mapped_spoke[0], mapped_spoke[1], output_radii[count],
                             mapped_arrows + (size_t)count * 3u);
             count += 1u;
         }

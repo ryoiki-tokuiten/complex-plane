@@ -2,7 +2,8 @@ import { state } from '../store/state.js';
 import { runtime } from '../store/runtime.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
 import { resolveActiveMap } from '../math/active-map.js';
-import { analyzeNativeContour, classifyNativeContourSingularities, generateNativeContourPoints } from '../native/complex-engine.js';
+import { classifyNativeContourSingularities, generateNativeContourPoints } from '../native/complex-engine.js';
+import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { NUM_INTEGRAL_STEPS, RESIDUE_CALC_EPSILON_RADIUS, RESIDUE_BOUNDARY_CHECK_FACTOR } from '../constants/numerical.js';
 import { buildInputShapeGeometryConfig, generateInputShapePointSets } from '../rendering/shape-generators.js';
 
@@ -11,7 +12,10 @@ let windingDisplay = '';
 let cauchyCache = null;
 
 const fmt = (value, digits) => (Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value).toFixed(digits);
-const fmtC = (z, digits) => `${fmt(z.re, digits)} + ${fmt(z.im, digits)}i`;
+const fmtC = (z, digits) => {
+    const im = Math.abs(z.im) < 0.5 * 10 ** -digits ? 0 : z.im;
+    return `${fmt(z.re, digits)} ${im < 0 ? '-' : '+'} ${fmt(Math.abs(im), digits)}i`;
+};
 const listKey = vals => Array.isArray(vals)
     ? vals.map(v => [v?.re, v?.im, v?.type, v?.order, v?.residue?.re, v?.residue?.im].join(':')).join(';')
     : '';
@@ -29,20 +33,6 @@ export function isPointInsideContour(point, contourType, params) {
     const results = classifyNativeContourSingularities(contourType, params, polygons, 0, [point]);
     if (!results[0]) throw new Error('Native contour classification returned no result.');
     return results[0].inside;
-}
-
-function convergedIntegral(map, initialPoints) {
-    let points = initialPoints, prev = null;
-    while (points.length <= NUM_INTEGRAL_STEPS * 128 + 1) {
-        const analysis = analyzeNativeContour(map, points);
-        if (analysis.status & 1) return null;
-        if (prev && Math.abs(analysis.integral.re - prev.re) <= 5e-4 && Math.abs(analysis.integral.im - prev.im) <= 5e-4) {
-            return analysis.integral;
-        }
-        prev = analysis.integral;
-        points = points.flatMap((p, i) => i === points.length - 1 ? [p] : [p, { re: (p.re + points[i + 1].re) / 2, im: (p.im + points[i + 1].im) / 2 }]);
-    }
-    return null;
 }
 
 export function resolveCauchyContour(st, { planeParams = null, curvePoints = NUM_INTEGRAL_STEPS } = {}) {
@@ -92,7 +82,7 @@ export function performCauchyAnalysis() {
     if (cauchyCache?.inputKey === inputKey) { publishDisplay(cauchyCache.outputKey, cauchyCache.result); return; }
     const publish = (outputKey, result) => { cauchyCache = { inputKey, outputKey, result }; publishDisplay(outputKey, result); };
 
-    if (!active) { publish(`${analysisKey}|hidden`, { hidden: true }); return; }
+    if (!active) { cancelComputeChannel('cauchy'); publish(`${analysisKey}|hidden`, { hidden: true }); return; }
     const resolved = resolveCauchyContour(state, { curvePoints: NUM_INTEGRAL_STEPS });
     if (!resolved.valid) { publish(`${analysisKey}|${resolved.error}`, { text: resolved.message }); return; }
 
@@ -100,17 +90,22 @@ export function performCauchyAnalysis() {
     const pointSets = resolved.pointSets;
     if (!pointSets?.[0]?.length) { publish(`${analysisKey}|empty-contour`, { text: 'Error generating contour points for C.' }); return; }
 
-    let integral = { re: 0, im: 0 };
-    for (const pts of pointSets) {
-        const val = convergedIntegral(map, pts);
-        if (!val) { integral = null; break; }
-        integral = { re: integral.re + val.re, im: integral.im + val.im };
-    }
+    const intRes = queryComputeChannel('cauchy', analysisKey, 'computeCauchyIntegralTask', [{
+        map, pointSets, maxSteps: NUM_INTEGRAL_STEPS * 128 + 1
+    }]);
+    if (!intRes.ready || !intRes.value) return;
+    const integral = intRes.value.integral;
     let html = `∮<sub>C</sub> f(z)dz ≈ ${integral ? fmtC(integral, 3) : 'N/A (integral did not converge on C)'}`;
 
     if (state.showZerosPoles && Array.isArray(state.poles) && state.poles.length > 0) {
         const params = contourDescriptor(resolved);
-        const eps = RESIDUE_CALC_EPSILON_RADIUS * RESIDUE_BOUNDARY_CHECK_FACTOR;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const set of pointSets) for (const p of set) {
+            if (p.re < minX) minX = p.re; if (p.re > maxX) maxX = p.re;
+            if (p.im < minY) minY = p.im; if (p.im > maxY) maxY = p.im;
+        }
+        const contourSpan = Math.max(1e-12, maxX - minX, maxY - minY);
+        const eps = Math.min(RESIDUE_CALC_EPSILON_RADIUS * RESIDUE_BOUNDARY_CHECK_FACTOR, contourSpan * 1e-3);
         const classes = classifyNativeContourSingularities(params.type, params, pointSets, eps, state.poles);
         const inside = [];
         let tooClose = false;
@@ -129,10 +124,12 @@ export function performCauchyAnalysis() {
                     const ord = pole.order !== 'unknown' && pole.order !== null ? `(order: ${pole.order})` : '';
                     html += `<br/>&nbsp;&nbsp;Pole at z = ${fmtC(pole, 2)} ${ord}`;
                     if (!pole.residue || !Number.isFinite(pole.residue.re) || !Number.isFinite(pole.residue.im)) {
-                        throw new Error('Cauchy analysis requires precomputed native residues for every pole.');
+                        hasEssential = true;
+                        html += ` &nbsp;&nbsp;Res ≈ N/A`;
+                    } else {
+                        sumRes = { re: sumRes.re + pole.residue.re, im: sumRes.im + pole.residue.im };
+                        html += ` &nbsp;&nbsp;Res ≈ ${fmtC(pole.residue, 2)}`;
                     }
-                    sumRes = { re: sumRes.re + pole.residue.re, im: sumRes.im + pole.residue.im };
-                    html += ` &nbsp;&nbsp;Res ≈ ${fmtC(pole.residue, 2)}`;
                 } else if (pole.type === 'branch_point') {
                     hasEssential = true;
                     html += `<br/>&nbsp;&nbsp;Branch point at z = ${fmtC(pole, 2)} (Residue theorem may not directly apply or needs careful branch cut handling).`;
@@ -171,7 +168,16 @@ export function updateWindingNumberDisplay() {
 
     if (!pts || pts.length <= 1) { runtime.rendering.previousWindingNumber = null; return; }
 
-    const analysis = analyzeNativeContour(nativeOptionsForActiveMap(resolveActiveMap()), pts);
+    const activeMap = resolveActiveMap();
+    const wKey = [
+        activeMap.signature, state.currentInputShape, state.a0, state.b0, state.circleR,
+        state.arbitraryShapeMode, state.arbitraryShapeExpression,
+        state.arbitraryShapeTMin, state.arbitraryShapeTMax,
+        listKey(state.arbitraryShapePoints), pts.length
+    ].join('|');
+    const wRes = queryComputeChannel('winding', wKey, 'analyzeNativeContour', [nativeOptionsForActiveMap(activeMap), pts]);
+    if (!wRes.ready || !wRes.value) return;
+    const analysis = wRes.value;
     const hasNaN = !!(analysis.status & 1), crossesOrigin = !!(analysis.status & 2);
     const w = crossesOrigin ? 'N/A (f(C) intersects w=0)' : hasNaN ? 'N/A (f(z) undefined on C)' : Math.round(analysis.winding);
 

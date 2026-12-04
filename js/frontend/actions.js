@@ -1,6 +1,7 @@
 import {
     state, context, mutateState, zPlaneParams, wPlaneParams,
-    laplaceComPlaneParams, laplaceSpectrumPlaneParams, sliderParamKeys, initializePolynomialCoeffs
+    laplaceComPlaneParams, laplaceSpectrumPlaneParams, sliderParamKeys, initializePolynomialCoeffs,
+    getEffectiveChainCount
 } from '../store/state.js';
 import { runtime } from '../store/runtime.js';
 import { setupVisualParameters } from '../utils/dom-utils.js';
@@ -20,10 +21,11 @@ import { syncGridDensityControls } from './grid-density.js';
 import { stopLaplaceAnimation, toggleLaplaceAnimation, resetLaplaceAnimation, showFullLaplaceSpiral } from '../rendering/laplace-animation.js';
 import { setNavigationModeEnabled, setNavigationKey, stopNavigationLoop } from '../navigation-plane.js';
 import { toggleAnimation } from './animation-controller.js';
-import { disposeRealPlotsRenderer, disposeScalarSurface, resizeScalarSurface, validateRealPlotExpression } from '../rendering/real-plots-renderer.js';
+import { disposeRealPlotsRenderer, disposeScalarSurface, resizeScalarSurface } from '../rendering/real-plots-renderer.js';
 import { applyTheme, loadThemePreferences } from './theme.js';
 import { applyFractalPreset, isFractalPresetKey } from '../analysis/fractal-presets.js';
 import { initPanelLayoutManager, refreshPanelLayout, resetAllPanelLayouts } from '../ui/panel-layout-manager.js';
+import { initScrubbableOutputs } from './scrubbable-outputs.js';
 import { resolveActiveMap } from '../math/active-map.js';
 import { validateExpression } from '../math/expression/index.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
@@ -31,9 +33,14 @@ import {
     disposeTransformationGraphRenderer, isFullGridPerspectiveSupported, isGraphViewSupported,
     resizeTransformationGraphRenderer, selectGraphInputFromCanvasPoint
 } from '../rendering/transformation-graph.js';
-import { appendAlgebraicTerm } from './components/algebraic-term-editor.jsx';
+import { appendAlgebraicTerm, setBuilderChangeListener } from './components/algebraic-term-editor.jsx';
+import {
+    BUILDER_FUNCTION_SET, defaultExprForFunction, defaultTermsForFunction,
+    expressionToTerms, isCleanFunctionState, termsToExpression
+} from '../math/expression/custom-sync.js';
 import { isFoldableInputShape } from '../rendering/shape-generators.js';
-import { evaluateNativeSheets, findNativePreimages, nativeMapOptions } from '../native/complex-engine.js';
+import { nativeMapOptions, validateNativeAlgebraicExpression } from '../native/complex-engine.js';
+import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { getDefaultInputShapeForManifold } from '../rendering/manifold-registry.js';
 import { resetRiemannSurfaceViews } from '../rendering/webgl-riemann-surface.js';
 import { findNearestDynamicSample, formatDynamicSampleTooltip } from '../rendering/draw-dynamic-plotting.js';
@@ -46,14 +53,146 @@ const canvasContextByElement = new WeakMap();
 const PASSIVE = Object.freeze({ passive: true });
 
 let transformViewportSnapshot = null;
-let algebraicSourceFunction = null;
 let nonFractalSavedState = null;
 const fractalSavedStates = {};
 let lastActiveFractalKey = 'mandelbrot';
 let wheelSettleTimer = null;
+const modeFunctionCustomStates = {
+    complex_functions: new Map(),
+    real_plots: new Map()
+};
+const modeActiveBaseFunction = {
+    complex_functions: 'cos',
+    real_plots: 'cos'
+};
+
+const isStandardBaseFunction = key => BUILDER_FUNCTION_SET.has(key) && key !== 'c' && key !== 'identity';
+const activeModeScope = () => (state.realPlotsEnabled ? 'real_plots' : 'complex_functions');
+
+function saveCurrentFunctionCustomState(scope = activeModeScope()) {
+    if (state.laplaceModeEnabled || isInFractal()) return;
+    const slot = state.selectedBaseFunction || state.currentFunction;
+    if (!isStandardBaseFunction(slot)) return;
+    modeActiveBaseFunction[scope] = slot;
+    const map = modeFunctionCustomStates[scope];
+    if (state.algebraicChainingEnabled || state.chainingEnabled) {
+        map.set(slot, {
+            algebraicChainingEnabled: Boolean(state.algebraicChainingEnabled),
+            customFunctionExpr: state.customFunctionExpr,
+            algebraicChainingTerms: structuredClone(state.algebraicChainingTerms),
+            algebraicChainingZExpr: state.algebraicChainingZExpr || 'z',
+            chainingEnabled: Boolean(state.chainingEnabled),
+            chainingMode: state.chainingMode === 'zero_seed' ? 'zero_seed' : 'recursion',
+            chainCount: state.chainCount,
+            chainSeed: structuredClone(state.chainSeed)
+        });
+    } else {
+        map.delete(slot);
+    }
+}
+
+function loadFunctionSlot(key, scope = activeModeScope()) {
+    if (!isStandardBaseFunction(key)) return;
+    state.selectedBaseFunction = key;
+    modeActiveBaseFunction[scope] = key;
+    const saved = modeFunctionCustomStates[scope].get(key);
+    if (saved) {
+        state.algebraicChainingEnabled = saved.algebraicChainingEnabled;
+        state.currentFunction = saved.algebraicChainingEnabled ? 'algebraic_chaining' : key;
+        state.customFunctionExpr = saved.customFunctionExpr;
+        state.customFunctionError = '';
+        state.algebraicChainingTerms = structuredClone(saved.algebraicChainingTerms);
+        state.algebraicChainingZExpr = saved.algebraicChainingZExpr || 'z';
+        state.chainingEnabled = saved.chainingEnabled;
+        state.chainingMode = saved.chainingMode;
+        state.chainCount = saved.chainCount;
+        state.chainSeed = structuredClone(saved.chainSeed);
+        return;
+    }
+    state.algebraicChainingEnabled = false;
+    state.currentFunction = key;
+    state.customFunctionExpr = defaultExprForFunction(key);
+    state.customFunctionError = '';
+    state.algebraicChainingTerms = defaultTermsForFunction(key);
+    state.algebraicChainingZExpr = 'z';
+    state.chainingEnabled = false;
+    state.chainingMode = 'recursion';
+    state.chainCount = 1;
+    state.chainSeed = { re: 0, im: 0 };
+}
+
+function syncFromBuilderMutation() {
+    const expr = termsToExpression(state.algebraicChainingTerms, state.algebraicChainingZExpr);
+    state.customFunctionExpr = expr;
+    state.customFunctionError = '';
+    const base = state.selectedBaseFunction;
+    if (!isInFractal() && isStandardBaseFunction(base) && isCleanFunctionState(base, state.algebraicChainingTerms, state.algebraicChainingZExpr)) {
+        state.algebraicChainingEnabled = false;
+        state.currentFunction = base;
+    } else {
+        state.algebraicChainingEnabled = true;
+        state.currentFunction = 'algebraic_chaining';
+        if (!isInFractal()) state.currentFunctionPreset = null;
+    }
+    if (isInFractal()) saveFractalState();
+    else saveCurrentFunctionCustomState();
+    redrawDomain(true);
+}
+
+export function setCustomFunctionMode(mode) {
+    state.customFunctionMode = mode === 'builder' ? 'builder' : 'expression';
+    requestUiRedraw();
+}
+
+export function updateCustomFunctionExpression(raw) {
+    state.customFunctionExpr = raw;
+    const trimmed = String(raw ?? '').trim();
+    const err = validateNativeAlgebraicExpression(trimmed);
+    state.customFunctionError = err;
+    if (err) {
+        requestUiRedraw();
+        return;
+    }
+    const parsed = expressionToTerms(trimmed);
+    state.algebraicChainingTerms = parsed.terms;
+    state.algebraicChainingZExpr = parsed.zExpr;
+    const base = state.selectedBaseFunction;
+    if (!isInFractal() && isStandardBaseFunction(base) && isCleanFunctionState(base, parsed.terms, parsed.zExpr)) {
+        state.algebraicChainingEnabled = false;
+        state.currentFunction = base;
+    } else {
+        state.algebraicChainingEnabled = true;
+        state.currentFunction = 'algebraic_chaining';
+        if (!isInFractal()) state.currentFunctionPreset = null;
+    }
+    if (isInFractal()) saveFractalState();
+    else saveCurrentFunctionCustomState();
+    redrawDomain(true);
+}
+
+export function resetCurrentCustomFunction() {
+    const scope = activeModeScope();
+    const slot = isStandardBaseFunction(state.selectedBaseFunction) ? state.selectedBaseFunction : 'cos';
+    modeFunctionCustomStates[scope].delete(slot);
+    loadFunctionSlot(slot, scope);
+    state.currentFunctionPreset = null;
+    redrawDomain(true);
+}
+
+export function selectBaseFunction(key, { keepRealPlots = false } = {}) {
+    if (keepRealPlots && isStandardBaseFunction(key)) {
+        saveCurrentFunctionCustomState('real_plots');
+        loadFunctionSlot(key, 'real_plots');
+        state.currentFunctionPreset = null;
+        redrawDomain(true);
+        return;
+    }
+    activateFunctionMode(key);
+}
 
 const FRACTAL_RESTORE_KEYS = [
-    'currentFunction', 'currentFunctionPreset', 'algebraicChainingEnabled', 'chainingEnabled',
+    'currentFunction', 'selectedBaseFunction', 'currentFunctionPreset', 'algebraicChainingEnabled', 'customFunctionMode',
+    'customFunctionExpr', 'customFunctionError', 'chainingEnabled',
     'chainingMode', 'chainSeed', 'chainCount', 'orbitColoringMode', 'domainColoringEnabled',
     'domainColoringKeyVisible', 'currentInputShape', 'domainPalette', 'polynomialN', 'polynomialCoeffs',
     'algebraicChainingTerms', 'algebraicChainingZExpr', 'realPlotsEnabled', 'realPlotsInputExpr',
@@ -150,7 +289,6 @@ function setActiveCategory(key) {
     state.controlCategory = key === 'laplace' ? 'laplace'
         : isFractalPresetKey(key) ? 'fractals'
         : state.realPlotsEnabled ? 'real_plots'
-        : (key === 'custom_complex' || state.algebraicChainingEnabled) ? 'custom_complex'
         : 'complex_functions';
 }
 
@@ -251,11 +389,17 @@ function fitTransformViewports() {
 }
 
 function activateFunctionMode(key) {
-    disableRealPlots();
+    const leavingRealPlots = state.realPlotsEnabled;
+    if (leavingRealPlots) {
+        saveCurrentFunctionCustomState('real_plots');
+        disableRealPlots();
+        loadFunctionSlot(modeActiveBaseFunction.complex_functions, 'complex_functions');
+    }
     if (isFractalPresetKey(key)) {
         const leavingTransform = state.laplaceModeEnabled;
         if (leavingTransform) stopLaplaceAnimation();
         if (!isFractalPresetKey(state.currentFunctionPreset) && !isFractalPresetKey(state.currentFunction)) {
+            if (!leavingTransform) saveCurrentFunctionCustomState('complex_functions');
             if (!nonFractalSavedState) nonFractalSavedState = captureSnapshot();
         } else saveFractalState();
         lastActiveFractalKey = key;
@@ -266,33 +410,34 @@ function activateFunctionMode(key) {
         if (leavingTransform) restoreNormalViewports();
         if (state.chainingMode !== 'zero_seed') state.chainingMode = 'recursion';
         state.algebraicChainingZExpr ||= 'z';
+        state.customFunctionExpr = termsToExpression(state.algebraicChainingTerms, state.algebraicChainingZExpr);
+        state.customFunctionError = '';
         setActiveCategory(key);
         redrawDomain(true);
         return;
     }
 
     const restoring = isInFractal();
-    if (restoring) restoreNonFractal(key);
+    if (restoring) restoreNonFractal();
 
     const enteringLaplace = key === 'laplace';
     const leavingLaplace = state.laplaceModeEnabled && !enteringLaplace;
     if (leavingLaplace) { stopLaplaceAnimation(); disposeScalarSurface(controls.laplace3DContainer); }
     if (enteringLaplace) {
+        if (!leavingRealPlots) saveCurrentFunctionCustomState('complex_functions');
         if (isMediaInputShape() && runtime.media.video) pauseUploadedVideoPlayback();
         snapshotNormalViewports();
         disableGraphView();
         disableRealPlots();
         state.riemannSurfaceEnabled = false;
         state.show2DContourPlot = false;
-    }
-    if (!restoring) {
-        state.algebraicChainingEnabled = false;
-        algebraicSourceFunction = null;
-        state.chainingEnabled = false;
+        state.currentFunction = 'laplace';
+    } else {
+        if (!restoring && !leavingLaplace && !leavingRealPlots) saveCurrentFunctionCustomState('complex_functions');
         state.orbitColoringMode = normalizeOrbitColoringMode(ORBIT_COLORING_MODES.value);
+        loadFunctionSlot(key, 'complex_functions');
     }
 
-    state.currentFunction = key;
     state.currentFunctionPreset = null;
     state.laplaceModeEnabled = enteringLaplace;
     if (enteringLaplace && state.navigationModeEnabled) setNavigationModeEnabled(false);
@@ -330,10 +475,14 @@ function getBaseBranchArg(pt, cutAngle) {
     return arg;
 }
 
-function evalSheet(fnKey, pt, sheet) {
-    const map = nativeMapOptions(state, { functionKey: fnKey, chainingEnabled: state.chainingEnabled, chainCount: state.chainingEnabled ? state.chainCount : 1 });
-    const res = evaluateNativeSheets(map, [pt], [sheet]);
-    return res.valid[0] ? res.values[0] : { re: NaN, im: NaN };
+function evalSheetAsync(fnKey, pt, sheet, onDone) {
+    const count = getEffectiveChainCount(state);
+    const map = nativeMapOptions(state, { functionKey: fnKey, chainingEnabled: state.chainingEnabled, chainCount: count });
+    const key = `${fnKey}|${state.chainingEnabled}|${count}|${pt.re}|${pt.im}|${sheet}`;
+    const res = queryComputeChannel('continuation-sheet', key, 'evaluateNativeSheets', [map, [pt], [sheet]], {
+        onReady: val => onDone(val?.valid?.[0] ? val.values[0] : { re: NaN, im: NaN })
+    });
+    if (res.ready && res.value) onDone(res.value.valid?.[0] ? res.value.values[0] : { re: NaN, im: NaN });
 }
 
 function applyCanvasPicker(ctx, pos) {
@@ -351,7 +500,10 @@ function applyCanvasPicker(ctx, pos) {
 
 function updateProbe(ctx, pos, active = true) {
     if (!ctx.isZ) return;
-    if (!active) { state.probeActive = false; return; }
+    if (!active || state.chainingEnabled) {
+        if (state.probeActive) state.probeActive = false;
+        return;
+    }
     const world = mapCanvasToWorldCoords(pos.x, pos.y, ctx.params);
     state.probeZ = { re: world.x, im: world.y };
     state.probeActive = true;
@@ -559,83 +711,95 @@ export function createFrontendActions() {
         }
     }
 
+    setBuilderChangeListener(syncFromBuilderMutation);
+
     on('toggleComplexFunctionsBtn', 'click', () => {
-        if (state.realPlotsEnabled) disableRealPlots();
+        const wasRealPlots = state.realPlotsEnabled;
+        if (wasRealPlots) {
+            saveCurrentFunctionCustomState('real_plots');
+            disableRealPlots();
+        }
         disableLaplaceMode();
-        if (isInFractal()) restoreNonFractal();
-        if (state.algebraicChainingEnabled) { state.algebraicChainingEnabled = false; algebraicSourceFunction = null; }
-        const fn = !isFractalPresetKey(state.currentFunction) && !['laplace', 'algebraic_chaining', ''].includes(state.currentFunction) ? state.currentFunction : 'cos';
+        if (isInFractal()) {
+            restoreNonFractal();
+            state.controlCategory = 'complex_functions';
+            redrawDomain(true);
+            return;
+        }
+        const fn = modeActiveBaseFunction.complex_functions || 'cos';
+        if (wasRealPlots) {
+            loadFunctionSlot(fn, 'complex_functions');
+            state.currentFunctionPreset = null;
+            state.controlCategory = 'complex_functions';
+            redrawDomain(true);
+            return;
+        }
+        if (state.currentFunction === 'algebraic_chaining' && state.algebraicChainingEnabled) {
+            state.controlCategory = 'complex_functions';
+            redrawDomain(true);
+            return;
+        }
         activateFunctionMode(fn);
         state.controlCategory = 'complex_functions';
     });
-    on('selectCustomComplexBtn', 'click', () => {
-        if (state.realPlotsEnabled) disableRealPlots();
-        disableLaplaceMode();
-        if (isInFractal()) restoreNonFractal();
-        const cur = state.currentFunction === 'algebraic_chaining'
-            ? (algebraicSourceFunction || state.algebraicChainingTerms?.[0]?.factors?.[0]?.func || 'cos') : state.currentFunction;
-        if (cur !== 'algebraic_chaining' && !state.algebraicChainingTerms?.length) {
-            algebraicSourceFunction = cur;
-            mutateState('algebraicChainingTerms', terms => {
-                const f = terms?.[0]?.factors?.[0];
-                if (f) { f.func = cur; f.chainedFunc = 'none'; }
-            }, 'algebraicChainingTerms.factor.func');
-        }
-        Object.assign(state, { algebraicChainingEnabled: true, currentFunction: 'algebraic_chaining', currentFunctionPreset: null });
-        setActiveCategory('custom_complex');
-        redrawDomain(true);
-    });
     on('toggleFractalsBtn', 'click', () => {
-        if (state.realPlotsEnabled) disableRealPlots();
+        if (state.realPlotsEnabled) {
+            saveCurrentFunctionCustomState('real_plots');
+            disableRealPlots();
+            loadFunctionSlot(modeActiveBaseFunction.complex_functions, 'complex_functions');
+        } else if (!state.laplaceModeEnabled && !isInFractal()) {
+            saveCurrentFunctionCustomState('complex_functions');
+        }
         disableLaplaceMode();
-        if (state.algebraicChainingEnabled && !isFractalPresetKey(state.currentFunctionPreset)) { state.algebraicChainingEnabled = false; algebraicSourceFunction = null; }
         const fKey = isFractalPresetKey(state.currentFunctionPreset) ? state.currentFunctionPreset
             : isFractalPresetKey(state.currentFunction) ? state.currentFunction : (lastActiveFractalKey || 'mandelbrot');
         activateFunctionMode(fKey);
         state.controlCategory = 'fractals';
     });
     on('selectRealPlotsBtn', 'click', () => {
+        if (state.realPlotsEnabled) return;
+        if (!state.laplaceModeEnabled && !isInFractal()) saveCurrentFunctionCustomState('complex_functions');
         disableLaplaceMode(); disableGraphView();
         state.riemannSurfaceEnabled = false; state.show2DContourPlot = false;
         if (isInFractal()) restoreNonFractal();
         state.realPlotsEnabled = true;
-        if (state.currentFunction === 'laplace' || isFractalPresetKey(state.currentFunction) || !state.currentFunction) state.currentFunction = 'cos';
+        loadFunctionSlot(modeActiveBaseFunction.real_plots || 'cos', 'real_plots');
+        state.currentFunctionPreset = null;
         state.controlCategory = 'real_plots';
         refreshPlanesAfterLayout();
-        requestUiRedraw();
+        redrawDomain(true);
     });
     FUNCTION_KEYS.forEach(k => on(controlKeyFromId(`select_${k}_btn`), 'click', () => activateFunctionMode(k)));
 
-    on('enableAlgebraicChainingCb', 'change', e => {
-        const enabled = e.target.checked;
-        const cur = state.currentFunction === 'algebraic_chaining'
-            ? (algebraicSourceFunction || state.algebraicChainingTerms?.[0]?.factors?.[0]?.func || 'cos') : state.currentFunction;
-        if (enabled && cur !== 'algebraic_chaining') {
-            algebraicSourceFunction = cur;
-            mutateState('algebraicChainingTerms', terms => {
-                const f = terms?.[0]?.factors?.[0];
-                if (f) { f.func = cur; f.chainedFunc = 'none'; }
-            }, 'algebraicChainingTerms.factor.func');
-        }
-        state.algebraicChainingEnabled = enabled;
-        state.currentFunctionPreset = null;
-        state.currentFunction = enabled ? 'algebraic_chaining' : (algebraicSourceFunction || 'cos');
-        if (state.realPlotsEnabled) state.controlCategory = 'real_plots';
-        else setActiveCategory(enabled ? 'custom_complex' : state.currentFunction);
-        if (!enabled) algebraicSourceFunction = null;
-        redrawDomain(true);
-    });
     on('addAlgebraicTermBtn', 'click', appendAlgebraicTerm);
     const syncAlgZ = (_e, el) => {
         const val = String(el?.value ?? '').trim() || 'z';
-        try { validateExpression(val, { allowedVariables: ['z'] }); } catch { return; }
-        if (state.algebraicChainingZExpr !== val) { state.algebraicChainingZExpr = val; redrawDomain(true); }
+        if (validateNativeAlgebraicExpression(val)) return;
+        if (state.algebraicChainingZExpr !== val) {
+            state.algebraicChainingZExpr = val;
+            syncFromBuilderMutation();
+        }
     };
     on('algebraicChainingZInput', 'input', syncAlgZ);
     on('algebraicChainingZInput', 'change', syncAlgZ);
-    bindSlider('chainCountSlider', 'chainCount', parseInt10, requestUiRedraw);
-    on('enableChainingCb', 'change', e => { state.chainingEnabled = e.target.checked; state.currentFunctionPreset = null; requestUiRedraw(); });
-    on('chainModeSelector', 'change', e => { state.chainingMode = e.target.value === 'zero_seed' ? 'zero_seed' : 'recursion'; state.currentFunctionPreset = null; requestUiRedraw(); });
+    bindSlider('chainCountSlider', 'chainCount', parseInt10, () => { saveCurrentFunctionCustomState(); redrawDomain(true); });
+    on('enableChainingCb', 'change', e => {
+        state.chainingEnabled = e.target.checked;
+        if (e.target.checked) {
+            state.probeActive = false;
+            cancelComputeChannel('probe');
+            cancelComputeChannel('probe-info');
+        }
+        if (!isInFractal()) state.currentFunctionPreset = null;
+        saveCurrentFunctionCustomState();
+        redrawDomain(true);
+    });
+    on('chainModeSelector', 'change', e => {
+        state.chainingMode = e.target.value === 'zero_seed' ? 'zero_seed' : 'recursion';
+        if (!isInFractal()) state.currentFunctionPreset = null;
+        saveCurrentFunctionCustomState();
+        requestUiRedraw();
+    });
 
     on('mediaUploadInput', 'change', e => { const f = e.target.files?.[0]; if (f) loadUploadedMediaFile(f); });
     bindSlider('mediaSizeSlider', 'mediaSize', parseFloat, () => redrawDomain(true));
@@ -741,21 +905,6 @@ export function createFrontendActions() {
     bindCheckbox('enableGraphTraceCb', 'graphTraceEnabled', requestUiRedraw);
     bindFullscreen('toggleFullscreenGraphBtn', 'isGraphFullScreen', () => { resizeTransformationGraphRenderer(); requestUiRedraw(); });
 
-    for (const [preset, input, exprKey, customKey] of [
-        ['realPlotsInputPreset', 'realPlotsCustomInput', 'realPlotsInputExpr', 'realPlotsInputIsCustom'],
-        ['realPlotsImagPreset', 'realPlotsCustomImag', 'realPlotsImagExpr', 'realPlotsImagIsCustom']
-    ]) {
-        const errKey = `${exprKey.slice(0, -4)}Error`;
-        const commit = (src, custom) => {
-            const val = String(src ?? '').trim();
-            const err = validateRealPlotExpression(val);
-            state[errKey] = err || '';
-            if (err) return;
-            state[exprKey] = val; state[customKey] = custom; requestUiRedraw();
-        };
-        on(preset, 'change', (_e, el) => commit(el.value === 'custom' ? state[exprKey] : el.value, el.value === 'custom'));
-        on(input, 'input', (_e, el) => commit(el.value, true));
-    }
     bindSelect('realPlotsOutputComponent', 'realPlotsOutputComponent', requestUiRedraw);
     bindSelect('realPlotsColorMode', 'realPlotsColorMode', requestUiRedraw);
     ['Brightness', 'Contrast', 'Saturation', 'HeightScale'].forEach(n => bindSlider(`realPlots${n}Slider`, `realPlots${n}`));
@@ -824,8 +973,11 @@ export function createFrontendActions() {
                     const nextAng = (state.continuationAngle ?? getBaseBranchArg(last, state.branchCutAngle)) + dTheta;
                     state.continuationAngle = nextAng;
                     const sheet = Math.round((nextAng - getBaseBranchArg(curr, state.branchCutAngle)) / (2 * Math.PI));
-                    const val = evalSheet(state.currentFunction, curr, sheet);
-                    Object.assign(state, { continuationSheet: sheet, continuationValue: val, continuationValues: [...state.continuationValues, val], riemannSurfaceBranchCenter: sheet });
+                    Object.assign(state, { continuationSheet: sheet, riemannSurfaceBranchCenter: sheet });
+                    evalSheetAsync(state.currentFunction, curr, sheet, val => {
+                        Object.assign(state, { continuationValue: val, continuationValues: [...state.continuationValues, val] });
+                        requestUiRedraw();
+                    });
                     requestUiRedraw();
                 }
             } else if (c.isZ && c.drawingArbitraryShape) {
@@ -856,9 +1008,13 @@ export function createFrontendActions() {
             if (applyCanvasPicker(c, pos)) return;
             if (c.isZ && state.branchDrawMode === 'path') {
                 const world = mapCanvasToWorldCoords(pos.x, pos.y, c.params);
-                const p0 = { re: world.x, im: world.y }, val = evalSheet(state.currentFunction, p0, 0);
+                const p0 = { re: world.x, im: world.y };
                 c.hasDragged = false; c.drawingBranch = 'path';
-                Object.assign(state, { continuationPath: [p0], continuationSheet: 0, continuationAngle: getBaseBranchArg(p0, state.branchCutAngle), continuationValue: val, continuationValues: [val] });
+                Object.assign(state, { continuationPath: [p0], continuationSheet: 0, continuationAngle: getBaseBranchArg(p0, state.branchCutAngle), continuationValue: null, continuationValues: [] });
+                evalSheetAsync(state.currentFunction, p0, 0, val => {
+                    Object.assign(state, { continuationValue: val, continuationValues: [val] });
+                    requestUiRedraw();
+                });
                 requestUiRedraw();
                 return;
             }
@@ -910,11 +1066,24 @@ export function createFrontendActions() {
             if (!c.isZ && state.preimageExplorerEnabled) {
                 const world = mapCanvasToWorldCoords(pos.x, pos.y, c.params);
                 state.preimageTarget = { re: world.x, im: world.y };
-                state.preimageRoots = findNativePreimages({
-                    density: 18, maxIterations: 28, map: nativeOptionsForActiveMap(resolveActiveMap()),
+                const active = resolveActiveMap();
+                const key = `${active.signature}|${world.x}|${world.y}|${zPlaneParams.currentVisXRange.join(',')}|${zPlaneParams.currentVisYRange.join(',')}`;
+                const res = queryComputeChannel('preimages', key, 'findNativePreimages', [{
+                    density: 18, maxIterations: 28, map: nativeOptionsForActiveMap(active),
                     target: state.preimageTarget, xRange: zPlaneParams.currentVisXRange, yRange: zPlaneParams.currentVisYRange
+                }], {
+                    onReady: roots => {
+                        state.preimageRoots = roots;
+                        state.preimageStatus = `${roots.length} preimage${roots.length === 1 ? '' : 's'}`;
+                        requestUiRedraw();
+                    }
                 });
-                state.preimageStatus = `${state.preimageRoots.length} preimage${state.preimageRoots.length === 1 ? '' : 's'}`;
+                if (res.ready && res.value) {
+                    state.preimageRoots = res.value;
+                    state.preimageStatus = `${res.value.length} preimage${res.value.length === 1 ? '' : 's'}`;
+                } else {
+                    state.preimageStatus = 'Computing…';
+                }
                 requestUiRedraw();
                 return;
             }
@@ -956,5 +1125,6 @@ export function createFrontendActions() {
 
     window.addEventListener('resize', refreshCanvasLayout, PASSIVE);
     initPanelLayoutManager();
+    initScrubbableOutputs();
     return uiActions;
 }

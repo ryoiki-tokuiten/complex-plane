@@ -1,9 +1,10 @@
-import { context, state, mutateState } from '../store/state.js';
-import { setActiveTransformProvider, transformFunctions } from '../native/map-runtime.js';
+import { context, state, mutateState, getEffectiveChainCount } from '../store/state.js';
+import { buildMappedTransformProfileKey, setActiveTransformProvider, transformFunctions } from '../native/map-runtime.js';
 import { asComplex } from '../math/expression/index.js';
 import {
-    compileNativeDynamicAggregate, evaluateNativeDynamic, evaluateNativePoints, nativeMapOptions
+    compileNativeDynamicAggregate, evaluateNativePoints, nativeMapOptions
 } from '../native/complex-engine.js';
+import { queryComputeChannel } from '../native/compute-scheduler.js';
 import { generateDiscreteSource } from './discrete-sources.js';
 import { freeParameterSymbols, generateSequenceBindingSeries, synchronizeSequenceBindings } from './sequence-bindings.js';
 import { isFiniteComplex, requireFiniteComplex, requireInteger } from '../utils/numeric-contracts.js';
@@ -122,23 +123,24 @@ function nativeAggregateDef(source, bindings, bindingResult, count) {
 
 function transformEnvSig() {
     return {
-        currentFunction: state.currentFunction,
-        mobius: [state.mobiusA, state.mobiusB, state.mobiusC, state.mobiusD],
-        polynomialN: state.polynomialN, polynomialCoefficients: state.polynomialCoeffs,
-        fractionalPower: state.fractionalPowerN, zetaContinuation: state.zetaContinuationEnabled,
+        profile: buildMappedTransformProfileKey(state.currentFunction),
+        presentation: state.mapPresentation,
         taylor: { enabled: state.taylorSeriesEnabled, order: state.taylorSeriesOrder, center: state.taylorSeriesCenter, radius: state.taylorSeriesConvergenceRadius },
-        chaining: { enabled: state.chainingEnabled, mode: state.chainingMode, seed: state.chainSeed, count: state.chainCount },
-        algebraicTerms: state.algebraicChainingTerms
+        chaining: { enabled: state.chainingEnabled, mode: state.chainingMode, seed: state.chainSeed, count: getEffectiveChainCount(state) }
     };
 }
 
-function evaluateSamples(selectedFn, aggregateParameter) {
+function evaluateSamples(selectedFn, aggregateParameter, sig) {
     const source = getSource();
     const count = source.records.length;
     const bindings = termBindings();
     const bindingResult = generateSequenceBindingSeries(bindings, count, { aggregateParameter });
     const aggregate = nativeAggregateDef(source, bindings, bindingResult, count);
-    const evaluated = evaluateNativeDynamic(selectedNativeMap(selectedFn), aggregate, aggregateParameter);
+    const res = queryComputeChannel('dynamic-plot', sig, 'evaluateNativeDynamic', [
+        selectedNativeMap(selectedFn), aggregate, aggregateParameter
+    ]);
+    if (!res.ready || !res.value) return null;
+    const evaluated = res.value;
     const kind = dynamicConfig().reduction.kind;
     const samples = Array.from({ length: count }, (_, i) => {
         const rec = source.records[i];
@@ -194,7 +196,8 @@ export function getDynamicPlotResult(options = {}) {
     const rt = cache();
     let result = rt.results.get(sig);
     if (!result) {
-        const evaluated = evaluateSamples(selectedFn, aggParam);
+        const evaluated = evaluateSamples(selectedFn, aggParam, sig);
+        if (!evaluated) return null;
         result = { ...evaluated, aggregateParameter: aggParam, sourceDiagnostics: evaluated.source.diagnostics };
         rt.results.set(sig, result);
         while (rt.results.size > RESULT_CACHE_LIMIT) rt.results.delete(rt.results.keys().next().value);
@@ -245,6 +248,8 @@ export function initializeDynamicPlottingEngine() {
         const c = dynamicConfig();
         const sig = stableStringify({
             baseTransform: getTransformId(baseFunc),
+            profile: buildMappedTransformProfileKey(state.currentFunction),
+            taylor: { enabled: state.taylorSeriesEnabled, order: state.taylorSeriesOrder, center: state.taylorSeriesCenter, radius: state.taylorSeriesConvergenceRadius },
             config: { source: c.source, pointExpression: c.pointExpression, term: c.term, reduction: c.reduction, visibleCount: c.playback?.visibleCount }
         });
         if (rt.activeTransformSignature !== sig) {
