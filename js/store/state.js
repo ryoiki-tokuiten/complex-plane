@@ -354,15 +354,6 @@ export const mutateState = store.mutate;
 export const subscribeState = store.subscribe;
 export const getStateSignal = store.getSignal;
 
-export function isProbeAllowed(runtimeState = state) {
-    return Boolean(
-        !runtimeState.chainingEnabled &&
-        !runtimeState.navigationModeEnabled &&
-        !runtimeState.laplaceModeEnabled &&
-        !(runtimeState.manifold3dViewEnabled && runtimeState.manifoldTransformationEnabled)
-    );
-}
-
 export function getEffectiveChainCount(runtimeState = state) {
     if (!runtimeState?.chainingEnabled) return 1;
     const total = Math.max(1, Math.floor(Number(runtimeState.chainCount) || 1));

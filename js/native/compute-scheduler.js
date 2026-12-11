@@ -147,16 +147,9 @@ class ComputeChannel {
         this.pending = null;
         this.#terminateWorker();
     }
-
-    invalidate() {
-        this.generation++;
-        this.cache.clear();
-        this.lastKey = null;
-        this.lastValue = null;
-    }
 }
 
-export function getComputeChannel(name) {
+function getComputeChannel(name) {
     let channel = channels.get(name);
     if (!channel) {
         channel = new ComputeChannel(name);
@@ -172,10 +165,6 @@ export function queryComputeChannel(name, key, method, args, options = {}) {
 
 export function cancelComputeChannel(name) {
     channels.get(name)?.cancel();
-}
-
-export function invalidateComputeChannel(name) {
-    channels.get(name)?.invalidate();
 }
 
 export function hasPendingCompute() {

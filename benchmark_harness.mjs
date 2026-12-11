@@ -2942,11 +2942,12 @@ const ssaChecks = [
   { name: 'Law 2: 3-FBO atomic display swap (never displays partial chain depth)', ok: /fbos\.display\s*=\s*fbos\.stateB/.test(appSrc) && /fbos\.display\s*=\s*fbos\.stateA/.test(appSrc) && /const\s+stateFbo\s*=\s*fbos\.hasDisplay\s*\?\s*fbos\.display\s*:\s*latestComputeFbo/.test(appSrc) && !/remainingSteps\s*>\s*0\s*&&\s*completedSteps\s*>\s*0/.test(appSrc) },
   { name: 'Law 2: WebGL2 preserveDrawingBuffer: true & Bend-verified zero-blackout display guard', ok: /preserveDrawingBuffer:\s*true/.test(appSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(appSrc) },
   { name: 'Law 2 & 4: UI interaction pixel & 8192px SSAA cap invariance (single MAX_TEXTURE_SIZE query)', ok: /const\s+activeSsaa\s*=\s*state\.resScale\s*;/.test(appSrc) && /Math\.min\(gl\.getParameter\(gl\.MAX_TEXTURE_SIZE\)\s*\|\|\s*8192,\s*8192\)/.test(appSrc) && !/state\.isInteracting\s*\?/.test(appSrc) && (appSrc.match(/gl\.getParameter\s*\(\s*gl\.MAX_TEXTURE_SIZE\s*\)/g) || []).length === 1 },
-  { name: 'Law 2: live Bend UI state machine transitions (live_ui_switch_stage_fn, live_ui_set_depth, live_ui_toggle_chain, live_ui_set_mode, live_ui_step_batch)', ok: /bendEngine\.live_ui_switch_stage_fn\(liveUI,\s*nextFnId\)/.test(appSrc) && /bendEngine\.live_ui_set_depth\(liveUI,\s*nextCount\)/.test(appSrc) && /bendEngine\.live_ui_toggle_chain\(liveUI\)/.test(appSrc) && /bendEngine\.live_ui_set_mode\(liveUI,\s*nextMode\)/.test(appSrc) && /bendEngine\.live_ui_step_batch\(liveUI,\s*batchCap\)/.test(appSrc) },
+  { name: 'Law 2: live Bend UI state machine transitions (live_ui_preempt, live_ui_step_batch, live_ui_must_present, live_ui_is_recurrence)', ok: /bendEngine\.live_ui_preempt\(w\.liveUI\)/.test(appSrc) && /bendEngine\.live_ui_step_batch\(liveUI,\s*batchCap\)/.test(appSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(appSrc) && /bendEngine\.live_ui_is_recurrence/.test(appSrc) },
   { name: 'Law 1: ZERO zoom fallbacks, ZERO dual float64/BigInt camera threshold switches (floatSaturated, isDeepZoom, scaleExp10 <= -7/-10), or modular fold hacks', ok: !appSrc.includes('getEffectiveQsScale') && !appSrc.includes('FOLD_PRIME') && !appSrc.includes('SUB_73_MOD') && !appSrc.includes('SUB_82_MOD') && !appSrc.includes('qsCenterBigX') && !appSrc.includes('qsCenterBigY') && !appSrc.includes('u_usePerturb') && !appSrc.includes('updateRefOrbitIfNeeded') && !appSrc.includes('refOrbitTex') && !appSrc.includes('isDeepZoom') && !appSrc.includes('floatSaturated') && !actionsSrc.includes('isDeepZoomViewport') && !/scaleExp10\s*<=\s*-(7|10)/.test(appSrc) && !/scaleExp10\s*<=\s*-(7|10)/.test(actionsSrc) && !/scaleExp10\s*<=\s*-(7|10)/.test(contextMenuSrc) },
-  { name: 'Law 1: Unified Pipeline Escape/Attractor Iteration-Potential Encoding (u_recurrenceMode, u_completedSteps, zero dual shaders)', ok: !appSrc.includes('shade_mandelbrot') && !appSrc.includes('shade_newton') && !appSrc.includes('shade_mandelbrot_sine') && !appSrc.includes('eval_fractal_sample') && /uniform\s+int\s+u_recurrenceMode;/.test(appSrc) && /u_recurrenceMode\s*==\s*1\s*\|\|\s*u_recurrenceMode\s*==\s*3/.test(appSrc) && /u_recurrenceMode\s*==\s*2/.test(appSrc) },
-  { name: 'Law 2 & 4: non-blocking WebGL2 GPU fence pacing (fenceSync + getSyncParameter SYNC_STATUS, zero blocking clientWaitSync), 120 FPS adaptive controller, fused SOS/mul', ok: !appSrc.includes('clientWaitSync') && appSrc.includes('fenceSync') && appSrc.includes('getSyncParameter') && appSrc.includes('SYNC_STATUS') && appSrc.includes('UNSIGNALED') && maxGpuInflight <= 1 && appSrc.includes('qs_sum_sq_presplit') && appSrc.includes('qs_renorm_fast') && appSrc.includes('qs_exp_scalar') && appSrc.includes('qs_sub_mul_presplit') && appSrc.includes('qs_add_mul_pair_presplit') && appSrc.includes('live_ui_120fps_batch_cap') && appSrc.includes('adaptiveBatchScale') },
+  { name: 'Law 1: Unified Pipeline Escape/Attractor Iteration-Potential Encoding (u_recurrenceMode, u_completedSteps, zero dual shaders)', ok: !appSrc.includes('shade_mandelbrot') && !appSrc.includes('shade_newton') && !appSrc.includes('shade_mandelbrot_sine') && !appSrc.includes('eval_fractal_sample') && /uniform\s+int\s+u_recurrenceMode;/.test(appSrc) && /u_recurrenceMode\s*==\s*1/.test(appSrc) && /u_recurrenceMode\s*==\s*2/.test(appSrc) },
+  { name: 'Law 2 & 4: non-blocking WebGL2 GPU fence pacing (fenceSync + getSyncParameter SYNC_STATUS, zero blocking clientWaitSync), dynamic adaptive controller, fused SOS/mul/sq', ok: !appSrc.includes('clientWaitSync') && appSrc.includes('fenceSync') && appSrc.includes('getSyncParameter') && appSrc.includes('SYNC_STATUS') && appSrc.includes('UNSIGNALED') && maxGpuInflight <= 1 && appSrc.includes('qs_sum_sq_presplit') && appSrc.includes('qs_renorm_fast') && appSrc.includes('qs_exp_scalar') && appSrc.includes('qs_sub_mul_presplit') && appSrc.includes('qs_add_mul_pair_presplit') && appSrc.includes('qs_sq_presplit') && appSrc.includes('live_ui_certified_batch_cap') && appSrc.includes('adaptiveBatchScale') },
   { name: 'Law 3 & 4: FS_DISPLAY 96-bit pre-split constants, Cauchy-Riemann SSAA display shader, and zero cqs struct ternaries', ok: /const\s+vec3\s+QS_INV_TAU_H\s*=/.test(appSrc) && /const\s+vec3\s+QS_LOG2E_H\s*=/.test(appSrc) && appSrc.includes('shade_domain_tap_cr') && appSrc.includes('GLSL_DISPLAY_CORE') && !/cqs\s+\w+\s*=\s*[^;]*\?/.test(appSrc) && !/\?\s*cqs\s*\(/.test(appSrc) && !/\?\s*cds_conj\(z\)\s*:\s*z/.test(appSrc) },
+  { name: 'Law 1 & 3: Bend-certified adaptive-width arithmetic (u_precisionTier, certified_precision_tier, 0 recompiles) & Hardware Early-Stencil culling (FS_STENCIL_MARK, stencilFbo)', ok: Number(bendEngine.certified_precision_tier(24)) === 0 && Number(bendEngine.certified_precision_tier(48)) === 1 && Number(bendEngine.certified_precision_tier(96)) === 2 && Number(bendEngine.adaptive_precision_recompiles(0)) === 0 && Number(bendEngine.early_stencil_settled_cost()) === 0 && /uniform\s+int\s+u_precisionTier;/.test(appSrc) && appSrc.includes('bendEngine.certified_precision_tier') && appSrc.includes('live_ui_certified_batch_cap') && appSrc.includes('FS_STENCIL_MARK') && appSrc.includes('markSettledStencilPass') && appSrc.includes('u_canMirrorTag') },
 ];
 for (const c of ssaChecks) {
   if (!c.ok) {
@@ -3479,15 +3480,184 @@ if (uniqueShaderKeys.size !== 1 || maxCompileMs >= 5.0 || bendEndToEndUs > Numbe
   process.exit(1);
 }
 
-console.log(`[9/9] REAL NON-GAMEABLE LAW 1 & 2 SOFTWARE USABILITY, SINGULARITY & ANTI-CRASH AUDIT (${realConfigs.length} Configs):`);
-console.log(`      - GLSL Inlined Stmts (main) : ${glslAudit.totalMainStmts} <= ${maxSafeStmts} cap (down ${(legacyZetaStmts / glslAudit.totalMainStmts).toFixed(1)}x from legacy zeta's ${legacyZetaStmts} crash)`);
-console.log(`      - Single-Site Dispatch Check: trig_hyp=${singleSiteAudit.trigHypInStage}, ln=${singleSiteAudit.lnInStage}, sqrt=${singleSiteAudit.sqrtInStage}, lanczos=${singleSiteAudit.lanczosInStage}, rcp=${singleSiteAudit.rcpInStage}, mul=${singleSiteAudit.mulInStage}, add=${singleSiteAudit.addInStage}`);
-console.log(`      - All Functions/Params/AC/OC: ${realConfigs.length}/${realConfigs.length} mapped to 1 shader (VM_UNIVERSAL) -> 0 switch recompiles`);
-console.log(`      - CPU Compile Latency       : mean=${meanCompileMs.toFixed(3)} ms | worst=${maxCompileMs.toFixed(3)} ms (${slowestLabel}) < 5.0 ms cap`);
+console.log(`[9/10] REAL NON-GAMEABLE LAW 1 & 2 SOFTWARE USABILITY, SINGULARITY & ANTI-CRASH AUDIT (${realConfigs.length} Configs):`);
+console.log(`       - GLSL Inlined Stmts (main) : ${glslAudit.totalMainStmts} <= ${maxSafeStmts} cap (down ${(legacyZetaStmts / glslAudit.totalMainStmts).toFixed(1)}x from legacy zeta's ${legacyZetaStmts} crash)`);
+console.log(`       - Single-Site Dispatch Check: trig_hyp=${singleSiteAudit.trigHypInStage}, ln=${singleSiteAudit.lnInStage}, sqrt=${singleSiteAudit.sqrtInStage}, lanczos=${singleSiteAudit.lanczosInStage}, rcp=${singleSiteAudit.rcpInStage}, mul=${singleSiteAudit.mulInStage}, add=${singleSiteAudit.addInStage}`);
+console.log(`       - All Functions/Params/AC/OC: ${realConfigs.length}/${realConfigs.length} mapped to 1 shader (VM_UNIVERSAL) -> 0 switch recompiles`);
+console.log(`       - CPU Compile Latency       : mean=${meanCompileMs.toFixed(3)} ms | worst=${maxCompileMs.toFixed(3)} ms (${slowestLabel}) < 5.0 ms cap`);
+
+// Step 10: LAW 4 — EMPIRICAL MONOTONIC NON-REGRESSION GATE (Compiled Bend 2 Preorder Enforcement)
+// Includes real panel-size precision parity, SSAA anti-beating sharpness, and worst-case single-draw GPU work audit.
+function evaluatePanelQualityAndDrawCost() {
+  const mkPlane = (scaleMant, scaleExp10, centerRe = 0) => ({
+    width: 800,
+    height: 600,
+    scale: { x: 125, y: 125 },
+    origin: { x: 400, y: 300 },
+    _lastSyncedOriginX: 400,
+    _lastSyncedOriginY: 300,
+    _lastSyncedScaleX: 125,
+    _lastSyncedWidth: 800,
+    _lastSyncedHeight: 600,
+    centerBigX: dcMod.numberToBigFixed(centerRe),
+    centerBigY: dcMod.numberToBigFixed(0),
+    scaleMant,
+    scaleExp10,
+  });
+
+  const cosSt = mkCfg({ currentFunction: 'cos' });
+  const cosCompiled = dcMod.compileStateToUnifiedExpression(cosSt);
+  const zetaSt = mkCfg({ currentFunction: 'zeta' });
+  const zetaCompiled = dcMod.compileStateToUnifiedExpression(zetaSt);
+  const escSt = mkCfg({ currentFunction: 'cos', chainingEnabled: true, chainCount: 200, orbitColoringMode: 'escape' });
+
+  // 1. Panel-size precision parity: NO interactive panel (>256px) may silently drop to 24-bit FP32 Tier 0
+  let smallPanelParityOk = true;
+  for (const dim of [360, 480, 640, 800, 1024, 1200, 1920, 2880, 3840]) {
+    if (dcMod.computeCertifiedPrecisionTier(mkPlane(2.4, 0), cosCompiled, cosSt, dim) < 1) smallPanelParityOk = false;
+    if (dcMod.computeCertifiedPrecisionTier(mkPlane(2.4, 0), zetaCompiled, zetaSt, dim) < 1) smallPanelParityOk = false;
+    if (dcMod.computeCertifiedPrecisionTier(mkPlane(2.4, 0), cosCompiled, escSt, dim) < 1) smallPanelParityOk = false;
+    if (dcMod.computeCertifiedPrecisionTier(mkPlane(1.0, -12, -1.479725), cosCompiled, cosSt, dim) !== 2) smallPanelParityOk = false;
+  }
+
+  // 2. Integer SSAA preservation on small/medium panels + true 3x Extreme on 1080p + >= 3x CSS on Retina 4K
+  const smallRetina2x = dcMod.computeWorkstationDispatchPlan(480, 400, 2, 2.0, 8192, 0, 1, 1, 1.0);
+  const smallRetina3x = dcMod.computeWorkstationDispatchPlan(480, 400, 2, 3.0, 8192, 0, 1, 1, 1.0);
+  const full1080_3x = dcMod.computeWorkstationDispatchPlan(1920, 1080, 1, 3.0, 8192, 0, 1, 1, 1.0);
+  const fullRetina3x = dcMod.computeWorkstationDispatchPlan(1920, 1080, 2, 3.0, 8192, 0, 1, 1, 1.0);
+  const retinaSizingOk =
+    Math.abs(smallRetina2x.fboScaleCap - 2.0) < 1e-3 &&
+    Math.abs(smallRetina3x.fboScaleCap - 3.0) < 1e-3 &&
+    full1080_3x.fboScaleCap >= 2.99 &&
+    fullRetina3x.fboScaleCap >= 1.50 &&
+    fullRetina3x.fboTexels <= 18800000;
+
+  // 3. FS_DISPLAY exact 2D area-integrated full-footprint SSAA resolve, symmetric Jacobian, and guarded CR tap audit
+  const fsDisp = dcMod.FS_DISPLAY;
+  let antiBeatingOk =
+    /vec2\s+fboMin\s*=\s*\(fragxy\s*-\s*vec2\(0\.5\)\)\s*\*\s*ratio/.test(fsDisp) &&
+    /vec2\s+fboMax\s*=\s*\(fragxy\s*\+\s*vec2\(0\.5\)\)\s*\*\s*ratio/.test(fsDisp) &&
+    /float\s+w\s*=\s*wx\s*\*\s*wy/.test(fsDisp) &&
+    !/\*\s*0\.40/.test(fsDisp) &&
+    /0\.70710678\s*\*\s*length\(vec2\(dWx,\s*dWy\)\)/.test(fsDisp) &&
+    /max\(1\.0,\s*max\(ratio\.x,\s*ratio\.y\)\)/.test(fsDisp) &&
+    /a\s*\*\s*a\s*\+\s*b\s*\*\s*b\s*>\s*0\.04/.test(fsDisp);
+  for (const ratio of [1.25, 1.5, 1.864, 2.0, 2.144, 2.5, 3.0]) {
+    for (let px = 0; px < 64; px++) {
+      const fboMin = px * ratio;
+      const fboMax = (px + 1) * ratio;
+      const pMin = Math.floor(fboMin);
+      const pMax = Math.min(pMin + 3, Math.max(pMin, Math.ceil(fboMax) - 1));
+      let sumW = 0;
+      let maxW = 0;
+      for (let ix = pMin; ix <= pMax; ix++) {
+        const wx = Math.max(0, Math.min(1, Math.min(ix + 1, fboMax) - Math.max(ix, fboMin)));
+        sumW += wx;
+        if (wx > maxW) maxW = wx;
+      }
+      if (Math.abs(sumW - ratio) > 1e-4) antiBeatingOk = false;
+      if (Number.isInteger(ratio) && Math.abs(maxW / sumW - 1 / ratio) > 1e-4) antiBeatingOk = false;
+    }
+  }
+
+  // 4. Worst-case single-draw-call GPU work sweep across all panel sizes x DPR x SSAA x precision tiers
+  let maxDrawWork = 0;
+  let worstDrawDesc = '';
+  const panels = [[360, 300], [520, 440], [800, 600], [1440, 900], [1920, 1080]];
+  for (const [cw, ch] of panels) {
+    for (const dpr of [1, 2]) {
+      for (const resScale of [1.0, 1.5, 2.0, 3.0]) {
+        for (const tier of [1, 2]) {
+          const plan = dcMod.computeWorkstationDispatchPlan(cw, ch, dpr, resScale, 8192, 0, 1, tier, 1.0);
+          const tierCost = Number(bendEngine.tier_word_cost(tier));
+          const work = plan.fboTexels * plan.batchCap * tierCost;
+          if (work > maxDrawWork) {
+            maxDrawWork = work;
+            worstDrawDesc = `${cw}x${ch}@${dpr}x(ssaa=${resScale},T${tier},fbo=${plan.fboW}x${plan.fboH},batch=${plan.batchCap})`;
+          }
+        }
+      }
+    }
+  }
+
+  const maxPanelDrawCost = Math.ceil(maxDrawWork / 1000000);
+  const panelQualityScore = (smallPanelParityOk && retinaSizingOk && antiBeatingOk) ? 100 : 0;
+  return { smallPanelParityOk, retinaSizingOk, antiBeatingOk, panelQualityScore, maxPanelDrawCost, worstDrawDesc };
+}
+
+const panelAudit = evaluatePanelQualityAndDrawCost();
+const baselineFile = JSON.parse(fs.readFileSync(new URL('./formal-verification/baseline-metrics.json', import.meta.url), 'utf8'));
+const b = baselineFile.baseline;
+const currentMetrics = {
+  min_precision_bits: Math.floor(minBitsV2 * 100),
+  avg_precision_bits: Math.floor((sumBitsV2 / countTests) * 100),
+  core_op_speedup: Math.round(avgCoreOpSpeedup * 10),
+  hd_4k_speedup: Math.round(avgHdSpeedup * 10),
+  shader_inlined_stmts: glslAudit.totalMainStmts,
+  compile_worst_us: Math.ceil(maxCompileMs * 1000),
+  smoothness_score: Math.floor(pzEval.smoothnessScore),
+  shader_recompiles: Math.max(0, uniqueShaderKeys.size - 1),
+  panel_quality_score: panelAudit.panelQualityScore,
+  max_panel_draw_cost: panelAudit.maxPanelDrawCost,
+};
+
+const baselineProfile = bendEngine.make_release_profile(
+  b.min_precision_bits,
+  b.avg_precision_bits,
+  b.core_op_speedup,
+  b.hd_4k_speedup,
+  b.shader_inlined_stmts,
+  b.compile_worst_us,
+  b.smoothness_score,
+  b.shader_recompiles,
+  b.panel_quality_score,
+  b.max_panel_draw_cost
+);
+const currentProfile = bendEngine.make_release_profile(
+  currentMetrics.min_precision_bits,
+  currentMetrics.avg_precision_bits,
+  currentMetrics.core_op_speedup,
+  currentMetrics.hd_4k_speedup,
+  currentMetrics.shader_inlined_stmts,
+  currentMetrics.compile_worst_us,
+  currentMetrics.smoothness_score,
+  currentMetrics.shader_recompiles,
+  currentMetrics.panel_quality_score,
+  currentMetrics.max_panel_draw_cost
+);
+
+const nonRegressing = Boolean(bendEngine.is_non_regressing(baselineProfile, currentProfile));
+const accepted = bendEngine.accept_release(baselineProfile, currentProfile);
+const gateStillSafe = Boolean(bendEngine.is_non_regressing(baselineProfile, accepted));
+
+const regressedMetrics = [];
+if (currentMetrics.min_precision_bits < b.min_precision_bits) regressedMetrics.push(`min_precision_bits: ${currentMetrics.min_precision_bits} < ${b.min_precision_bits}`);
+if (currentMetrics.avg_precision_bits < b.avg_precision_bits) regressedMetrics.push(`avg_precision_bits: ${currentMetrics.avg_precision_bits} < ${b.avg_precision_bits}`);
+if (currentMetrics.core_op_speedup < b.core_op_speedup) regressedMetrics.push(`core_op_speedup: ${currentMetrics.core_op_speedup} < ${b.core_op_speedup}`);
+if (currentMetrics.hd_4k_speedup < b.hd_4k_speedup) regressedMetrics.push(`hd_4k_speedup: ${currentMetrics.hd_4k_speedup} < ${b.hd_4k_speedup}`);
+if (currentMetrics.shader_inlined_stmts > b.shader_inlined_stmts) regressedMetrics.push(`shader_inlined_stmts: ${currentMetrics.shader_inlined_stmts} > ${b.shader_inlined_stmts}`);
+if (currentMetrics.compile_worst_us > b.compile_worst_us) regressedMetrics.push(`compile_worst_us: ${currentMetrics.compile_worst_us} > ${b.compile_worst_us}`);
+if (currentMetrics.smoothness_score < b.smoothness_score) regressedMetrics.push(`smoothness_score: ${currentMetrics.smoothness_score} < ${b.smoothness_score}`);
+if (currentMetrics.shader_recompiles > b.shader_recompiles) regressedMetrics.push(`shader_recompiles: ${currentMetrics.shader_recompiles} > ${b.shader_recompiles}`);
+if (currentMetrics.panel_quality_score < b.panel_quality_score) regressedMetrics.push(`panel_quality_score: ${currentMetrics.panel_quality_score} < ${b.panel_quality_score} (parity=${panelAudit.smallPanelParityOk}, retina=${panelAudit.retinaSizingOk}, antiBeating=${panelAudit.antiBeatingOk})`);
+if (currentMetrics.max_panel_draw_cost > b.max_panel_draw_cost) regressedMetrics.push(`max_panel_draw_cost: ${currentMetrics.max_panel_draw_cost} > ${b.max_panel_draw_cost} (${panelAudit.worstDrawDesc})`);
+
+console.log(`[10/10] LAW 4 — MONOTONIC NON-REGRESSION GATE (Bend 2 Formal Preorder + Empirical Baseline):`);
+console.log(`        - Precision (Min / Avg)     : ${(currentMetrics.min_precision_bits / 100).toFixed(2)}b >= ${(b.min_precision_bits / 100).toFixed(2)}b | ${(currentMetrics.avg_precision_bits / 100).toFixed(2)}b >= ${(b.avg_precision_bits / 100).toFixed(2)}b`);
+console.log(`        - Speedup (Core / 1080p-4K) : ${(currentMetrics.core_op_speedup / 10).toFixed(1)}x >= ${(b.core_op_speedup / 10).toFixed(1)}x | ${(currentMetrics.hd_4k_speedup / 10).toFixed(1)}x >= ${(b.hd_4k_speedup / 10).toFixed(1)}x`);
+console.log(`        - Shader / Compile / Smooth : stmts=${currentMetrics.shader_inlined_stmts}<=${b.shader_inlined_stmts} | compile=${currentMetrics.compile_worst_us}us<=${b.compile_worst_us}us | smooth=${currentMetrics.smoothness_score}>=${b.smoothness_score} | recompiles=${currentMetrics.shader_recompiles}<=${b.shader_recompiles}`);
+console.log(`        - Panel Quality & GPU Cost  : quality=${currentMetrics.panel_quality_score}>=${b.panel_quality_score} (parity=${panelAudit.smallPanelParityOk}, retina=${panelAudit.retinaSizingOk}, antiBeating=${panelAudit.antiBeatingOk}) | maxDrawCost=${currentMetrics.max_panel_draw_cost}M<=${b.max_panel_draw_cost}M [${panelAudit.worstDrawDesc}]`);
+console.log(`        - Bend Gate Verdict         : is_non_regressing=${nonRegressing} | accept_release_safe=${gateStillSafe}`);
+
+if (!nonRegressing || !gateStillSafe || regressedMetrics.length > 0) {
+  console.error(`FATAL LAW 4 NON-REGRESSION VIOLATION: ${regressedMetrics.join(', ') || 'Bend preorder rejected candidate release'}`);
+  process.exit(1);
+}
 
 console.log('================================================================================');
-console.log(` SUMMARY: ALL ${constLawCount} BEND CONSTITUTIONAL LAWS PROVED & SOFTWARE-AUDITED | 1 SHADER (${glslAudit.totalMainStmts} INLINED STMTS, 0 SWITCH RECOMPILES) | 1 UNIFIED CAMERA (0 THRESHOLD SWITCHES) | SMOOTHNESS ${pzEval.smoothnessScore.toFixed(0)}/100 | CORE SPEEDUP ${avgCoreOpSpeedup.toFixed(1)}x OPS / ${avgCoreWallSpeedup.toFixed(1)}x WALL | 1080p/4K SPEEDUP ${avgHdSpeedup.toFixed(1)}x`);
+console.log(` SUMMARY: ALL ${constLawCount} BEND CONSTITUTIONAL LAWS PROVED & NON-REGRESSION VERIFIED | 1 SHADER (${glslAudit.totalMainStmts} INLINED STMTS, 0 SWITCH RECOMPILES) | 1 UNIFIED CAMERA (0 THRESHOLD SWITCHES) | SMOOTHNESS ${pzEval.smoothnessScore.toFixed(0)}/100 | PANEL QUALITY ${currentMetrics.panel_quality_score}/100 (MAX DRAW ${currentMetrics.max_panel_draw_cost}M) | CORE SPEEDUP ${avgCoreOpSpeedup.toFixed(1)}x OPS / ${avgCoreWallSpeedup.toFixed(1)}x WALL | 1080p/4K SPEEDUP ${avgHdSpeedup.toFixed(1)}x`);
 console.log('================================================================================');
+
 
 
 

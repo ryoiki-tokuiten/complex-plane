@@ -115,62 +115,72 @@ const Step = ({ number, title, subtitle, action, children }) => (
     </div>
 );
 
-function getBindingRuleLabel(b) {
-    switch (b.kind) {
-        case 'parameter': return 'free complex parameter, fixed while j advances';
-        case 'parameter_real': return 'free real parameter, fixed while j advances';
-        case 'constant': return `constant ${formatComplex(b.value)}`;
-        case 'naturals': return 'natural numbers 0, 1, 2, ...';
-        case 'integers': return 'integers 0, 1, -1, 2, -2, ...';
-        case 'primes': return `prime numbers from ${b.min}`;
-        case 'gaussian_integers': return 'Gaussian integers in increasing norm order';
-        case 'gaussian_primes': return 'Gaussian primes in increasing norm order';
-        case 'arithmetic': return `${b.start} + j(${b.step})`;
-        case 'geometric': return `${b.start}(${b.ratio})^j`;
-        case 'harmonic': return `1 / (${b.start} + j(${b.step}))`;
-        case 'custom_points': return 'explicit value list';
-        case 'expression':
-            if (!String(b.generatorExpression || '').trim()) throw new Error(`Sequence binding ${b.symbol} requires a generator expression.`);
-            return b.generatorExpression;
-        default: throw new Error(`Unsupported sequence-binding kind: ${b.kind}`);
+const BINDING_RULE_LABELS = Object.freeze({
+    parameter: () => 'free complex parameter, fixed while j advances',
+    parameter_real: () => 'free real parameter, fixed while j advances',
+    constant: b => `constant ${formatComplex(b.value)}`,
+    naturals: () => 'natural numbers 0, 1, 2, ...',
+    integers: () => 'integers 0, 1, -1, 2, -2, ...',
+    primes: b => `prime numbers from ${b.min}`,
+    gaussian_integers: () => 'Gaussian integers in increasing norm order',
+    gaussian_primes: () => 'Gaussian primes in increasing norm order',
+    arithmetic: b => `${b.start} + j(${b.step})`,
+    geometric: b => `${b.start}(${b.ratio})^j`,
+    harmonic: b => `1 / (${b.start} + j(${b.step}))`,
+    custom_points: () => 'explicit value list',
+    expression: b => {
+        if (!String(b.generatorExpression || '').trim()) throw new Error(`Sequence binding ${b.symbol} requires a generator expression.`);
+        return b.generatorExpression;
     }
+});
+
+function getBindingRuleLabel(b) {
+    const format = BINDING_RULE_LABELS[b.kind];
+    if (!format) throw new Error(`Unsupported sequence-binding kind: ${b.kind}`);
+    return format(b);
 }
+
+const SOURCE_DESCRIPTIONS = Object.freeze({
+    naturals: (s, c, start) => `${c} natural numbers from ${start}`,
+    arithmetic: (s, c, start, step) => `${c} terms with d_j = ${start} + j(${step})`,
+    geometric: (s, c, start) => `${c} terms with d_j = ${start}(${requireFiniteNumber(s.ratio, 'Dynamic source ratio')})^j`,
+    harmonic: (s, c, start, step) => `${c} terms with d_j = 1 / (${start} + j(${step}))`,
+    integers: (s, c, start, step) => s.ordering === 'symmetric'
+        ? `${c} symmetrically ordered integers`
+        : start === 1 && step === 1 ? `${c} integers: 1, 2, 3, ...` : `${c} values starting at ${start}, stepping by ${step}`,
+    primes: (s, c) => `${c} rational primes: 2, 3, 5, 7, ...`,
+    gaussian_integers: (s, c) => `${c} Gaussian integers`,
+    gaussian_primes: (s, c) => `${c} Gaussian primes`,
+    custom_points: (s, c) => `${c} custom complex points`,
+    expression: (s, c) => `${c} generated values d_j = ${s.generatorExpression}`
+});
 
 function sourceDescription(source) {
     const count = Math.max(0, requireInteger(source.count, 'Dynamic source count'));
     const start = requireFiniteNumber(source.start, 'Dynamic source start');
     const step = requireFiniteNumber(source.step, 'Dynamic source step');
-    switch (source.kind) {
-        case 'naturals': return `${count} natural numbers from ${start}`;
-        case 'arithmetic': return `${count} terms with d_j = ${start} + j(${step})`;
-        case 'geometric': return `${count} terms with d_j = ${start}(${requireFiniteNumber(source.ratio, 'Dynamic source ratio')})^j`;
-        case 'harmonic': return `${count} terms with d_j = 1 / (${start} + j(${step}))`;
-        case 'integers': return source.ordering === 'symmetric'
-            ? `${count} symmetrically ordered integers`
-            : start === 1 && step === 1 ? `${count} integers: 1, 2, 3, ...` : `${count} values starting at ${start}, stepping by ${step}`;
-        case 'primes': return `${count} rational primes: 2, 3, 5, 7, ...`;
-        case 'gaussian_integers': return `${count} Gaussian integers`;
-        case 'gaussian_primes': return `${count} Gaussian primes`;
-        case 'custom_points': return `${count} custom complex points`;
-        case 'expression': return `${count} generated values d_j = ${source.generatorExpression}`;
-        default: throw new Error(`Unsupported dynamic source kind: ${source.kind}`);
-    }
+    const format = SOURCE_DESCRIPTIONS[source.kind];
+    if (!format) throw new Error(`Unsupported dynamic source kind: ${source.kind}`);
+    return format(source, count, start, step);
 }
 
+const SOURCE_RULES = Object.freeze({
+    naturals: () => ({ expression: 'j', note: 'j = 0, 1, 2, ...' }),
+    integers: s => s.ordering === 'symmetric' ? { text: 'dⱼ = 0, 1, −1, 2, −2, ...' } : { expression: `${s.start} + j*(${s.step})` },
+    arithmetic: s => ({ expression: `${s.start} + j*(${s.step})`, note: 'dⱼ = a + jΔ' }),
+    geometric: s => ({ expression: `(${s.start})*(${s.ratio})^j`, note: 'dⱼ = arʲ' }),
+    harmonic: s => ({ expression: `1/((${s.start}) + j*(${s.step}))`, note: 'dⱼ = 1/(a + jΔ)' }),
+    primes: () => ({ text: 'dⱼ = the j-th rational prime' }),
+    gaussian_integers: () => ({ text: 'dⱼ = the j-th Gaussian integer in norm order' }),
+    gaussian_primes: () => ({ text: 'dⱼ = the j-th Gaussian prime in norm order' }),
+    custom_points: () => ({ text: 'dⱼ = the j-th value in your point list' }),
+    expression: s => ({ expression: s.generatorExpression })
+});
+
 function sourceRule(source) {
-    switch (source.kind) {
-        case 'naturals': return { expression: 'j', note: 'j = 0, 1, 2, ...' };
-        case 'integers': return source.ordering === 'symmetric' ? { text: 'dⱼ = 0, 1, −1, 2, −2, ...' } : { expression: `${source.start} + j*(${source.step})` };
-        case 'arithmetic': return { expression: `${source.start} + j*(${source.step})`, note: 'dⱼ = a + jΔ' };
-        case 'geometric': return { expression: `(${source.start})*(${source.ratio})^j`, note: 'dⱼ = arʲ' };
-        case 'harmonic': return { expression: `1/((${source.start}) + j*(${source.step}))`, note: 'dⱼ = 1/(a + jΔ)' };
-        case 'primes': return { text: 'dⱼ = the j-th rational prime' };
-        case 'gaussian_integers': return { text: 'dⱼ = the j-th Gaussian integer in norm order' };
-        case 'gaussian_primes': return { text: 'dⱼ = the j-th Gaussian prime in norm order' };
-        case 'custom_points': return { text: 'dⱼ = the j-th value in your point list' };
-        case 'expression': return { expression: source.generatorExpression };
-        default: throw new Error(`Unsupported dynamic source kind: ${source.kind}`);
-    }
+    const format = SOURCE_RULES[source.kind];
+    if (!format) throw new Error(`Unsupported dynamic source kind: ${source.kind}`);
+    return format(source);
 }
 
 const commitFactors = factors => updateDynamicPlotting(d => { d.term.kind = 'expression'; d.term.expression = composeProductExpression(factors); });

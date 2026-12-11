@@ -370,7 +370,7 @@ export function drawComplexLineSetOnPlane(ctx, planeParams, points) {
     if (Array.isArray(points)) strokeComplexArrayOnPlane(ctx, planeParams, points);
 }
 
-export function drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, options = {}) {
+function drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, options = {}) {
     if (!Array.isArray(pointSets) || !pointSets.length) return;
     const colorOf = options.colorResolver || (ps => ps.color);
     const widthOf = options.lineWidthResolver || (ps => ps.lineWidth || LINE_WIDTH_NORMAL);

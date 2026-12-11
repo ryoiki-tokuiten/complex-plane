@@ -1,16 +1,16 @@
-import { state, subscribeState, getEffectiveChainCount } from '../store/state.js';
+import { state, subscribeState } from '../store/state.js';
 import { DEFAULT_TAYLOR_SERIES_CENTER, MAX_POLY_DEGREE } from '../constants/numerical.js';
 import { normalizeDomainDynamicsChainCount } from '../constants/domain-dynamics.js';
 import {
     computeNativeTaylorCoefficients, evaluateNativeAlgebraic, evaluateNativePoints, nativeMapOptions
 } from './complex-engine.js';
 import { requireFiniteComplex, isFiniteComplex } from '../utils/numeric-contracts.js';
+import { CPU_COMPLEX_OPS, isComplexBaseE } from '../math/expression/gpu-bytecode.js';
 
 const INVALID = Object.freeze({ re: NaN, im: NaN });
 const ENTIRE_FUNCTIONS = new Set(['identity', 'exp', 'sin', 'cos', 'sinh', 'polynomial']);
 
 const profileCache = new Map();
-const chainedCache = new Map();
 const taylorCache = { key: null, coefficients: null };
 let cacheDirty = true;
 let activeTransformProvider = null;
@@ -24,7 +24,7 @@ export const MAP_RUNTIME_STATE_KEYS = Object.freeze([
     'taylorSeriesEnabled', 'taylorSeriesOrder', 'taylorSeriesCenter', 'taylorSeriesConvergenceRadius', 'dynamicPlotting'
 ]);
 
-subscribeState(() => { cacheDirty = true; profileCache.clear(); chainedCache.clear(); }, MAP_RUNTIME_STATE_KEYS);
+subscribeState(() => { cacheDirty = true; profileCache.clear(); }, MAP_RUNTIME_STATE_KEYS);
 
 const asPoint = (re, im) => re && typeof re === 'object' ? { re: Number(re.re), im: Number(re.im) } : { re: Number(re), im: Number(im) };
 
@@ -101,7 +101,7 @@ export function buildMappedTransformProfileKey(functionKey = state.currentFuncti
 }
 
 export function getMappedTransformProfile(functionKey = state.currentFunction, transform = null) {
-    if (cacheDirty) { profileCache.clear(); chainedCache.clear(); cacheDirty = false; }
+    if (cacheDirty) { profileCache.clear(); cacheDirty = false; }
     const resolved = transform === null ? transformFunctions[functionKey] : transform;
     if (typeof resolved !== 'function') throw new Error(`Unknown native transform profile: ${functionKey}.`);
     if (!resolved.nativeMapOptions) throw new Error(`Transform ${functionKey} is not owned by the native engine.`);
@@ -117,10 +117,9 @@ export function getMappedTransformProfile(functionKey = state.currentFunction, t
 export function setActiveTransformProvider(provider) {
     if (typeof provider !== 'function') throw new Error('Active transform provider must be a function.');
     activeTransformProvider = provider;
-    chainedCache.clear();
 }
 
-export function getTaylorContourRadius(center) {
+function getTaylorContourRadius(center) {
     const cfg = Number.isFinite(state.taylorSeriesConvergenceRadius) ? state.taylorSeriesConvergenceRadius : null;
     if (cfg !== null) return cfg <= 1e-12 ? 0 : Math.min(1.25, cfg * 0.45);
     const pt = asPoint(center);
@@ -142,6 +141,93 @@ function buildTaylorSeriesCoefficientCacheKey(functionKey, center, order) {
     return parts.join('|');
 }
 
+function buildTwoTermTaylor(c0, c1, order, sign) {
+    const out = [c0];
+    if (order >= 1) out.push(c1);
+    for (let k = 2; k <= order; k++) {
+        const prev = out[k - 2];
+        const scale = sign / (k * (k - 1));
+        out.push({ re: prev.re * scale, im: prev.im * scale });
+    }
+    return out;
+}
+
+function branchLog(z, cutAngle) {
+    if (z.re === 0 && z.im === 0) return { re: NaN, im: NaN };
+    let arg = Math.atan2(z.im, z.re);
+    const twoPi = 2 * Math.PI;
+    while (arg > cutAngle) arg -= twoPi;
+    while (arg <= cutAngle - twoPi) arg += twoPi;
+    return { re: Math.log(Math.hypot(z.re, z.im)), im: arg };
+}
+
+const ANALYTICAL_TAYLOR_COEFFS = Object.freeze({
+    identity: (z0, n) => Array.from({ length: n + 1 }, (_, k) => (k === 0 ? { re: z0.re, im: z0.im } : k === 1 ? { re: 1, im: 0 } : { re: 0, im: 0 })),
+    sin: (z0, n) => buildTwoTermTaylor(CPU_COMPLEX_OPS.sin(z0), CPU_COMPLEX_OPS.cos(z0), n, -1),
+    cos: (z0, n) => {
+        const s = CPU_COMPLEX_OPS.sin(z0);
+        return buildTwoTermTaylor(CPU_COMPLEX_OPS.cos(z0), { re: -s.re, im: -s.im }, n, -1);
+    },
+    sinh: (z0, n) => buildTwoTermTaylor(CPU_COMPLEX_OPS.sinh(z0), CPU_COMPLEX_OPS.cosh(z0), n, 1),
+    exp: (z0, n) => {
+        const base = state.expBase;
+        if (!isFiniteComplex(base)) return null;
+        const useE = isComplexBaseE(base);
+        const lam = useE ? { re: 1, im: 0 } : CPU_COMPLEX_OPS.ln(base);
+        if (!isFiniteComplex(lam)) return null;
+        const c0 = CPU_COMPLEX_OPS.exp(useE ? z0 : CPU_COMPLEX_OPS.mul(z0, lam));
+        const out = [c0];
+        for (let k = 1; k <= n; k++) {
+            const p = CPU_COMPLEX_OPS.mul(out[k - 1], lam);
+            out.push({ re: p.re / k, im: p.im / k });
+        }
+        return out;
+    },
+    ln: (z0, n) => {
+        if ((z0.re === 0 && z0.im === 0) || !isFiniteComplex(state.logBase)) return null;
+        const logZ0 = branchLog(z0, state.branchCutAngle);
+        const useE = isComplexBaseE(state.logBase);
+        const invLogBase = useE ? { re: 1, im: 0 } : CPU_COMPLEX_OPS.div({ re: 1, im: 0 }, CPU_COMPLEX_OPS.ln(state.logBase));
+        if (!isFiniteComplex(invLogBase)) return null;
+        const out = [useE ? logZ0 : CPU_COMPLEX_OPS.mul(logZ0, invLogBase)];
+        const q = CPU_COMPLEX_OPS.div({ re: -1, im: 0 }, z0);
+        let p = CPU_COMPLEX_OPS.div(invLogBase, z0);
+        for (let k = 1; k <= n; k++) {
+            out.push({ re: p.re / k, im: p.im / k });
+            if (k < n) p = CPU_COMPLEX_OPS.mul(p, q);
+        }
+        return out;
+    },
+    power: (z0, n) => {
+        if (z0.re === 0 && z0.im === 0) return null;
+        const alpha = state.fractionalPowerN;
+        const logZ0 = branchLog(z0, state.branchCutAngle);
+        const out = [CPU_COMPLEX_OPS.exp({ re: alpha * logZ0.re, im: alpha * logZ0.im })];
+        const invZ0 = CPU_COMPLEX_OPS.div({ re: 1, im: 0 }, z0);
+        for (let k = 1; k <= n; k++) {
+            const scale = (alpha - (k - 1)) / k;
+            const prev = out[k - 1];
+            out.push(CPU_COMPLEX_OPS.mul({ re: prev.re * scale, im: prev.im * scale }, invZ0));
+        }
+        return out;
+    },
+    mobius: (z0, n) => {
+        const { mobiusA: a, mobiusB: b, mobiusC: c, mobiusD: d } = state;
+        const denom = CPU_COMPLEX_OPS.add(CPU_COMPLEX_OPS.mul(c, z0), d);
+        if (denom.re === 0 && denom.im === 0) return null;
+        const num = CPU_COMPLEX_OPS.add(CPU_COMPLEX_OPS.mul(a, z0), b);
+        const out = [CPU_COMPLEX_OPS.div(num, denom)];
+        const det = CPU_COMPLEX_OPS.sub(CPU_COMPLEX_OPS.mul(a, d), CPU_COMPLEX_OPS.mul(b, c));
+        let term = CPU_COMPLEX_OPS.div(det, CPU_COMPLEX_OPS.mul(denom, denom));
+        const ratio = CPU_COMPLEX_OPS.div({ re: -c.re, im: -c.im }, denom);
+        for (let k = 1; k <= n; k++) {
+            out.push(term);
+            if (k < n) term = CPU_COMPLEX_OPS.mul(term, ratio);
+        }
+        return out;
+    }
+});
+
 export function computeTaylorSeriesCoefficients(functionKey, center, order) {
     if (!transformFunctions[functionKey]) throw new Error(`Unknown native Taylor transform: ${functionKey}.`);
     const pt = asPoint(center);
@@ -149,16 +235,25 @@ export function computeTaylorSeriesCoefficients(functionKey, center, order) {
     if (taylorCache.key === key) return taylorCache.coefficients;
     const radius = getTaylorContourRadius(pt);
     if (!(radius > 0)) throw new Error('Taylor approximation requires a positive contour radius.');
-    const coefficients = computeNativeTaylorCoefficients(
-        nativeMapOptions(state, { functionKey, chainingEnabled: false, chainCount: 1, derivativeOrder: 0 }),
-        pt, radius, order
-    );
+    const n = Number(order);
+    let coefficients = null;
+    const analytic = ANALYTICAL_TAYLOR_COEFFS[functionKey];
+    if (analytic && isFiniteComplex(pt) && Number.isInteger(n) && n >= 0 && n <= 128) {
+        const exact = analytic(pt, n);
+        if (exact && exact.every(isFiniteComplex)) coefficients = exact;
+    }
+    if (!coefficients) {
+        coefficients = computeNativeTaylorCoefficients(
+            nativeMapOptions(state, { functionKey, chainingEnabled: false, chainCount: 1, derivativeOrder: 0 }),
+            pt, radius, order
+        );
+    }
     taylorCache.key = key;
     taylorCache.coefficients = coefficients;
     return coefficients;
 }
 
-export function createTaylorApproximationTransform(functionKey, center, order) {
+function createTaylorApproximationTransform(functionKey, center, order) {
     const pt = asPoint(center);
     if (!(getTaylorContourRadius(pt) > 0)) {
         const meta = {
@@ -217,53 +312,27 @@ export function nativeOptionsForActiveMap(map) {
     return nativeMapOptions(state, { ...meta, stage: map.stage, derivativeOrder: map.presentation === 'derivative' ? 1 : 0 });
 }
 
-export function getChainedTransformFunction(functionKey = state.currentFunction) {
-    const chainCount = normalizeDomainDynamicsChainCount(getEffectiveChainCount(state));
-    const key = `${functionKey}|${buildMappedTransformProfileKey(functionKey)}|${state.chainingEnabled ? 1 : 0}|${state.chainingMode}|${state.chainSeed?.re}|${state.chainSeed?.im}|${chainCount}|${state.taylorSeriesEnabled ? 1 : 0}|${state.taylorSeriesConvergenceRadius}`;
-    if (chainedCache.has(key)) return chainedCache.get(key);
-    const fn = state.chainingEnabled ? stageTransform(functionKey, chainCount - 1) : getEffectiveBaseTransformFunction(functionKey);
-    chainedCache.set(key, fn);
-    return fn;
-}
+const SINGULARITY_DISTANCE = Object.freeze({
+    tan: (c, d) => d((Math.round(c.re / Math.PI - 0.5) + 0.5) * Math.PI, 0),
+    sec: (c, d) => d((Math.round(c.re / Math.PI - 0.5) + 0.5) * Math.PI, 0),
+    tanh: (c, d) => d(0, (Math.round(c.im / Math.PI - 0.5) + 0.5) * Math.PI),
+    ln: (_, d) => d(0, 0),
+    asin: (_, d) => Math.min(d(1, 0), d(-1, 0)),
+    atan: (_, d) => Math.min(d(0, 1), d(0, -1)),
+    gamma: (c, d) => d(-Math.max(0, Math.round(-c.re)), 0),
+    loggamma: (c, d) => d(-Math.max(0, Math.round(-c.re)), 0),
+    zeta: (_, d) => d(1, 0),
+    power: (_, d) => (Number.isInteger(state.fractionalPowerN) && state.fractionalPowerN >= 0 ? Infinity : d(0, 0)),
+    mobius: (_, d) => {
+        const { mobiusC: c, mobiusD: dm } = state;
+        const c2 = c.re * c.re + c.im * c.im;
+        return c2 === 0 ? Infinity : d(-(dm.re * c.re + dm.im * c.im) / c2, -(dm.im * c.re - dm.re * c.im) / c2);
+    }
+});
 
 function nearestKnownSingularityDistance(functionKey, center) {
-    const dist = (re, im) => Math.hypot(center.re - re, center.im - im);
-    switch (functionKey) {
-        case 'tan':
-        case 'sec': {
-            const k = Math.round(center.re / Math.PI - 0.5);
-            return dist((k + 0.5) * Math.PI, 0);
-        }
-        case 'tanh': {
-            const k = Math.round(center.im / Math.PI - 0.5);
-            return dist(0, (k + 0.5) * Math.PI);
-        }
-        case 'ln':
-            return dist(0, 0);
-        case 'asin':
-            return Math.min(dist(1, 0), dist(-1, 0));
-        case 'atan':
-            return Math.min(dist(0, 1), dist(0, -1));
-        case 'gamma':
-        case 'loggamma': {
-            const n = Math.max(0, Math.round(-center.re));
-            return dist(-n, 0);
-        }
-        case 'zeta':
-            return dist(1, 0);
-        case 'power': {
-            const p = state.fractionalPowerN;
-            return Number.isInteger(p) && p >= 0 ? Infinity : dist(0, 0);
-        }
-        case 'mobius': {
-            const c = state.mobiusC, d = state.mobiusD;
-            const c2 = c.re * c.re + c.im * c.im;
-            if (c2 === 0) return Infinity;
-            return dist(-(d.re * c.re + d.im * c.im) / c2, -(d.im * c.re - d.re * c.im) / c2);
-        }
-        default:
-            return null;
-    }
+    const fn = SINGULARITY_DISTANCE[functionKey];
+    return fn ? fn(center, (re, im) => Math.hypot(center.re - re, center.im - im)) : null;
 }
 
 export function updateTaylorSeriesCenterAndRadius() {

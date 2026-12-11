@@ -16,7 +16,8 @@ export const runtime = {
     interaction: {
         panZ: createPanState(),
         panW: createPanState(),
-        wheelUntil: 0
+        wheelUntil: 0,
+        wheelPlane: null
     },
     navigation: {
         keys: {},

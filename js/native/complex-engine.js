@@ -926,7 +926,7 @@ export function computeNativeTaylorCoefficients(map, center, radius, order) {
     requireFiniteComplex(center, 'Native Taylor center');
     const r = requirePosNum(radius, 'Native Taylor sampling radius');
     const n = requireIntIn(order, 0, 128, 'Native Taylor order');
-    const steps = Math.max(192, 48 * (n + 1));
+    const steps = Math.max(128, 24 * (n + 1));
     return withArena(a => {
         const cfg = a.mapConfig({ ...map, taylor: null });
         const outPtr = a.alloc((n + 1) * 16);

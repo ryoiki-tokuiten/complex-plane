@@ -1,15 +1,11 @@
 import { state } from '../store/state.js';
-import {
-  DOMAIN_DYNAMICS_MAX_FINITE_MAGNITUDE
-} from '../constants/domain-dynamics.js';
-import {
-    isDynamicAggregateGLSLActive
-} from '../math/expression/glsl.js';
+import { DOMAIN_DYNAMICS_MAX_FINITE_MAGNITUDE } from '../constants/domain-dynamics.js';
+import { isDynamicAggregateGLSLActive } from '../math/expression/glsl.js';
+
 /**
- * Shared WebGL utility functions and common GLSL shaders for complex arithmetic.
+ * Shared WebGL utility functions and common GLSL ES 3.00 complex math library.
  */
-export function buildComplexMathLibraryGLSL({ usedFids, useZeta, useGamma, useBessel, usePoly }) {
-  return `
+export const COMPLEX_MATH_LIBRARY_GLSL = `
 uniform vec2 u_expBase;
 uniform vec2 u_logBase;
 uniform vec2 u_besselOrder;
@@ -81,7 +77,7 @@ vec2 complexLogWithBase(vec2 z) {
 vec2 complexArcsin(vec2 z) { vec2 s = complexSqrt(vec2(1.0, 0.0) - complexMul(z, z)); vec2 lv = complexLn(vec2(-z.y, z.x) + s); return vec2(lv.y, -lv.x); }
 vec2 complexArctan(vec2 z) { vec2 upper = complexLn(vec2(1.0 - z.y, z.x)); vec2 lower = complexLn(vec2(1.0 + z.y, -z.x)); vec2 d = upper - lower; return vec2(0.5 * d.y, -0.5 * d.x); }
 
-${useGamma ? `vec2 complexLogGammaPositive(vec2 z) {
+vec2 complexLogGammaPositive(vec2 z) {
   vec2 zm = z - vec2(1.0, 0.0);
   vec2 x = vec2(0.99999999999980993, 0.0);
   x += complexDiv(vec2(676.5203681218851, 0.0), zm + vec2(1.0, 0.0));
@@ -102,12 +98,9 @@ vec2 complexLogGamma(vec2 z) {
 vec2 complexGamma(vec2 z) {
   if (z.y == 0.0 && z.x <= 0.0 && floor(z.x) == z.x) return vec2(1.0e38);
   return complexExp(complexLogGamma(z));
-}` : `
-vec2 complexLogGamma(vec2 z) { return vec2(0.0); }
-vec2 complexGamma(vec2 z) { return vec2(0.0); }
-`}
+}
 
-${useBessel ? `vec2 complexBesselHankel(vec2 z, vec2 orderValue) {
+vec2 complexBesselHankel(vec2 z, vec2 orderValue) {
   vec2 mu = 4.0 * complexMul(orderValue, orderValue);
   vec2 inv8z = complexDiv(vec2(0.125, 0.0), z);
   vec2 p = vec2(1.0, 0.0), q = vec2(0.0), term = vec2(1.0, 0.0);
@@ -150,13 +143,21 @@ vec2 complexBesselJ(vec2 z, vec2 orderValue) {
     if (length(term) <= 1.0e-6 * max(1.0, length(sum))) break;
   }
   return signValue * sum;
-}` : `vec2 complexBesselJ(vec2 z, vec2 orderValue) { return vec2(0.0); }`}
+}
 
-${usePoly ? `vec2 evalPolynomial(vec2 z, int degree, vec2 coeffs[11]) { vec2 acc = vec2(0.0, 0.0); vec2 zPow = vec2(1.0, 0.0); for (int i = 0; i <= 10; i++) { if (i <= degree) { acc = complexAdd(acc, complexMul(coeffs[i], zPow)); } zPow = complexMul(zPow, z); } return acc; }` : `vec2 evalPolynomial(vec2 z, int degree, vec2 coeffs[11]) { return vec2(0.0); }`}
+vec2 evalPolynomial(vec2 z, int degree, vec2 coeffs[11]) {
+  vec2 acc = vec2(0.0);
+  vec2 zPow = vec2(1.0, 0.0);
+  for (int i = 0; i <= 10; i++) {
+    if (i <= degree) acc += complexMul(coeffs[i], zPow);
+    zPow = complexMul(zPow, z);
+  }
+  return acc;
+}
 
 vec2 complexPowPositiveRealBase(float positiveBase, vec2 exponent) { float lnBase = log(max(positiveBase, 1.0e-30)); float magnitude = safeExp(exponent.x * lnBase); float angle = exponent.y * lnBase; return vec2(magnitude * cos(angle), magnitude * sin(angle)); }
 
-${useZeta ? `bool evaluateZetaEm(vec2 s, out vec2 value) {
+bool evaluateZetaEm(vec2 s, out vec2 value) {
   vec2 sm1 = vec2(s.x - 1.0, s.y);
   if (dot(sm1, sm1) < 1.0e-12) return false;
   const int M = 16;
@@ -196,7 +197,7 @@ bool evaluateZeta(vec2 s, float contEnabled, float reflBoundary, out vec2 value)
   vec2 logPref = s * LOG_TWO + (s - vec2(1.0, 0.0)) * LOG_PI + complexLogSinPi(0.5 * s) + complexLogGamma(oneMinusS);
   value = complexMul(complexExp(logPref), zetaRef);
   return isFiniteVec2Compat(value);
-}` : `bool evaluateZeta(vec2 s, float contEnabled, float reflBoundary, out vec2 value) { value = vec2(0.0); return false; }`}
+}
 
 vec2 complexSinh(vec2 z) { return vec2(sinhCompat(z.x) * cos(z.y), coshCompat(z.x) * sin(z.y)); }
 vec2 complexCosh(vec2 z) { return vec2(coshCompat(z.x) * cos(z.y), sinhCompat(z.x) * sin(z.y)); }
@@ -208,31 +209,46 @@ vec2 complexTanh(vec2 z) {
 }
 
 bool evaluateBasicFuncShared(float fId, vec2 z, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped) {
-  ${(!usedFids || usedFids.has(1)) ? `if (abs(fId - 1.0) < 0.5) { mapped = complexCos(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(2)) ? `if (abs(fId - 2.0) < 0.5) { mapped = complexSin(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(3)) ? `if (abs(fId - 3.0) < 0.5) { mapped = complexTan(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(4)) ? `if (abs(fId - 4.0) < 0.5) { mapped = complexSec(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(5)) ? `if (abs(fId - 5.0) < 0.5) { mapped = complexExpWithBase(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(6)) ? `if (abs(fId - 6.0) < 0.5) { if (dot(z, z) == 0.0) return false; mapped = complexLogWithBase(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(8)) ? `if (abs(fId - 8.0) < 0.5) { vec2 num = complexAdd(complexMul(mA, z), mB); vec2 den = complexAdd(complexMul(mC, z), mD); if (dot(den, den) == 0.0) return false; mapped = complexDiv(num, den); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(9)) ? `if (abs(fId - 9.0) < 0.5) { mapped = evalPolynomial(z, polyDeg, polyCoeffs); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(11)) ? `if (abs(fId - 11.0) < 0.5) { return evaluateZeta(z, zetaCont, zetaRefl, mapped); }` : ''}
-  ${(!usedFids || usedFids.has(12)) ? `if (abs(fId - 12.0) < 0.5) { mapped = complexSinh(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(14)) ? `if (abs(fId - 14.0) < 0.5) { mapped = complexTanh(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(15)) ? `if (abs(fId - 15.0) < 0.5) { if (dot(z, z) == 0.0) { if (fracPower > 0.0) { mapped = vec2(0.0); return true; } if (fracPower == 0.0) { mapped = vec2(1.0, 0.0); return true; } return false; } vec2 lnZ = complexLnActive(z); mapped = complexExp(vec2(fracPower * lnZ.x, fracPower * lnZ.y)); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(18)) ? `if (abs(fId - 18.0) < 0.5) { mapped = complexArcsin(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(19)) ? `if (abs(fId - 19.0) < 0.5) { mapped = complexArctan(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(20)) ? `if (abs(fId - 20.0) < 0.5) { mapped = complexGamma(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(21)) ? `if (abs(fId - 21.0) < 0.5) { mapped = complexLogGamma(z); return isFiniteVec2Compat(mapped); }` : ''}
-  ${(!usedFids || usedFids.has(22)) ? `if (abs(fId - 22.0) < 0.5) { mapped = complexBesselJ(z, u_besselOrder); return isFiniteVec2Compat(mapped); }` : ''}
-  return false;
+  int id = int(floor(fId + 0.5));
+  switch (id) {
+    case 1: mapped = complexCos(z); return isFiniteVec2Compat(mapped);
+    case 2: mapped = complexSin(z); return isFiniteVec2Compat(mapped);
+    case 3: mapped = complexTan(z); return isFiniteVec2Compat(mapped);
+    case 4: mapped = complexSec(z); return isFiniteVec2Compat(mapped);
+    case 5: mapped = complexExpWithBase(z); return isFiniteVec2Compat(mapped);
+    case 6: if (dot(z, z) == 0.0) return false; mapped = complexLogWithBase(z); return isFiniteVec2Compat(mapped);
+    case 8: {
+      vec2 den = complexMul(mC, z) + mD;
+      if (dot(den, den) == 0.0) return false;
+      mapped = complexDiv(complexMul(mA, z) + mB, den);
+      return isFiniteVec2Compat(mapped);
+    }
+    case 9: mapped = evalPolynomial(z, polyDeg, polyCoeffs); return isFiniteVec2Compat(mapped);
+    case 11: return evaluateZeta(z, zetaCont, zetaRefl, mapped);
+    case 12: mapped = complexSinh(z); return isFiniteVec2Compat(mapped);
+    case 14: mapped = complexTanh(z); return isFiniteVec2Compat(mapped);
+    case 15: {
+      if (dot(z, z) == 0.0) {
+        if (fracPower > 0.0) { mapped = vec2(0.0); return true; }
+        if (fracPower == 0.0) { mapped = vec2(1.0, 0.0); return true; }
+        return false;
+      }
+      vec2 lnZ = complexLnActive(z);
+      mapped = complexExp(vec2(fracPower * lnZ.x, fracPower * lnZ.y));
+      return isFiniteVec2Compat(mapped);
+    }
+    case 18: mapped = complexArcsin(z); return isFiniteVec2Compat(mapped);
+    case 19: mapped = complexArctan(z); return isFiniteVec2Compat(mapped);
+    case 20: mapped = complexGamma(z); return isFiniteVec2Compat(mapped);
+    case 21: mapped = complexLogGamma(z); return isFiniteVec2Compat(mapped);
+    case 22: mapped = complexBesselJ(z, u_besselOrder); return isFiniteVec2Compat(mapped);
+    default: return false;
+  }
 }
 `;
-};
 
-export function createWebGLProgramShared(gl, vertexSource, fragmentSource) {
-    if (gl.isContextLost()) throw new Error('Cannot link a program after WebGL context loss.');
-
+function beginProgramLink(gl, vertexSource, fragmentSource) {
+    if (gl.isContextLost()) throw new Error('Cannot compile WebGL program after context loss.');
     const vertexShader = gl.createShader(gl.VERTEX_SHADER);
     const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
     if (!vertexShader || !fragmentShader) {
@@ -240,11 +256,8 @@ export function createWebGLProgramShared(gl, vertexSource, fragmentSource) {
         if (fragmentShader) gl.deleteShader(fragmentShader);
         throw new Error('WebGL failed to allocate shaders.');
     }
-
     gl.shaderSource(vertexShader, vertexSource);
     gl.shaderSource(fragmentShader, fragmentSource);
-
-    // Launch both shader compilations simultaneously so driver compiles them in parallel
     gl.compileShader(vertexShader);
     gl.compileShader(fragmentShader);
 
@@ -254,26 +267,32 @@ export function createWebGLProgramShared(gl, vertexSource, fragmentSource) {
         gl.deleteShader(fragmentShader);
         throw new Error('WebGL failed to allocate a program.');
     }
-
     gl.attachShader(program, vertexShader);
     gl.attachShader(program, fragmentShader);
     gl.linkProgram(program);
+    return { program, vertexShader, fragmentShader };
+}
 
+function finishProgramLink(gl, entry, label = '') {
+    const { program, vertexShader, fragmentShader } = entry;
+    const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+    if (!linked) {
+        const vsLog = !gl.getShaderParameter(vertexShader, gl.COMPILE_STATUS) ? (gl.getShaderInfoLog(vertexShader) || '') : '';
+        const fsLog = !gl.getShaderParameter(fragmentShader, gl.COMPILE_STATUS) ? (gl.getShaderInfoLog(fragmentShader) || '') : '';
+        const progLog = gl.getProgramInfoLog(program) || 'No linker diagnostic was provided.';
+        gl.deleteShader(vertexShader);
+        gl.deleteShader(fragmentShader);
+        gl.deleteProgram(program);
+        const tag = label ? ` [${label}]` : '';
+        throw new Error(`WebGL shader/program error${tag}: ${vsLog || fsLog || progLog}`);
+    }
     gl.deleteShader(vertexShader);
     gl.deleteShader(fragmentShader);
-
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-        const vsOk = gl.getShaderParameter(vertexShader, gl.COMPILE_STATUS);
-        const fsOk = gl.getShaderParameter(fragmentShader, gl.COMPILE_STATUS);
-        const vsLog = !vsOk ? (gl.getShaderInfoLog(vertexShader) || '') : '';
-        const fsLog = !fsOk ? (gl.getShaderInfoLog(fragmentShader) || '') : '';
-        const progLog = gl.getProgramInfoLog(program) || 'No linker diagnostic was provided.';
-        gl.deleteProgram(program);
-        const errorDetail = vsLog || fsLog || progLog;
-        throw new Error(`WebGL shader/program error: ${errorDetail}`);
-    }
-
     return program;
+}
+
+export function createWebGLProgramShared(gl, vertexSource, fragmentSource) {
+    return finishProgramLink(gl, beginProgramLink(gl, vertexSource, fragmentSource));
 }
 
 /**
@@ -292,70 +311,21 @@ export class WebGLProgramPipeline {
         this.stats = { compilesStarted: 0, compilesCompleted: 0, syncFinalizations: 0 };
     }
 
-    has(key) {
-        return this.ready.has(key);
-    }
-
-    isPending(key) {
-        return this.pending.has(key);
-    }
-
-    get(key) {
-        return this.ready.get(key) || null;
-    }
+    has(key) { return this.ready.has(key); }
+    isPending(key) { return this.pending.has(key); }
+    get(key) { return this.ready.get(key) || null; }
 
     startCompile(key, vertexSource, fragmentSource, onBuildMetadata = null) {
         if (this.ready.has(key) || this.pending.has(key)) return;
-        const gl = this.gl;
-        if (gl.isContextLost()) throw new Error('Cannot compile WebGL program after context loss.');
-
-        const vertexShader = gl.createShader(gl.VERTEX_SHADER);
-        const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
-        if (!vertexShader || !fragmentShader) {
-            if (vertexShader) gl.deleteShader(vertexShader);
-            if (fragmentShader) gl.deleteShader(fragmentShader);
-            throw new Error('WebGL failed to allocate shaders.');
-        }
-
-        gl.shaderSource(vertexShader, vertexSource);
-        gl.shaderSource(fragmentShader, fragmentSource);
-        gl.compileShader(vertexShader);
-        gl.compileShader(fragmentShader);
-
-        const program = gl.createProgram();
-        if (!program) {
-            gl.deleteShader(vertexShader);
-            gl.deleteShader(fragmentShader);
-            throw new Error('WebGL failed to allocate a program.');
-        }
-
-        gl.attachShader(program, vertexShader);
-        gl.attachShader(program, fragmentShader);
-        gl.linkProgram(program);
-
+        const linked = beginProgramLink(this.gl, vertexSource, fragmentSource);
         this.stats.compilesStarted++;
-        this.pending.set(key, { program, vertexShader, fragmentShader, onBuildMetadata });
+        this.pending.set(key, { ...linked, onBuildMetadata });
     }
 
     #finalizeEntry(key, entry) {
-        const gl = this.gl;
         this.pending.delete(key);
-        const { program, vertexShader, fragmentShader, onBuildMetadata } = entry;
-        const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
-        if (!linked) {
-            const vsOk = gl.getShaderParameter(vertexShader, gl.COMPILE_STATUS);
-            const fsOk = gl.getShaderParameter(fragmentShader, gl.COMPILE_STATUS);
-            const vsLog = !vsOk ? (gl.getShaderInfoLog(vertexShader) || '') : '';
-            const fsLog = !fsOk ? (gl.getShaderInfoLog(fragmentShader) || '') : '';
-            const progLog = gl.getProgramInfoLog(program) || 'No linker diagnostic was provided.';
-            gl.deleteShader(vertexShader);
-            gl.deleteShader(fragmentShader);
-            gl.deleteProgram(program);
-            throw new Error(`WebGL shader/program error [${key}]: ${vsLog || fsLog || progLog}`);
-        }
-        gl.deleteShader(vertexShader);
-        gl.deleteShader(fragmentShader);
-        const value = typeof onBuildMetadata === 'function' ? onBuildMetadata(gl, program) : { program };
+        const program = finishProgramLink(this.gl, entry, key);
+        const value = typeof entry.onBuildMetadata === 'function' ? entry.onBuildMetadata(this.gl, program) : { program };
         this.ready.set(key, value);
         this.stats.compilesCompleted++;
         return value;
@@ -365,17 +335,14 @@ export class WebGLProgramPipeline {
         if (this.ready.has(key)) return this.ready.get(key);
         const entry = this.pending.get(key);
         if (!entry) return null;
-        if (this.parallelExt) {
-            const complete = this.gl.getProgramParameter(entry.program, this.parallelExt.COMPLETION_STATUS_KHR);
-            if (!complete) return null;
+        if (this.parallelExt && !this.gl.getProgramParameter(entry.program, this.parallelExt.COMPLETION_STATUS_KHR)) {
+            return null;
         }
         return this.#finalizeEntry(key, entry);
     }
 
     pollAll() {
-        for (const key of Array.from(this.pending.keys())) {
-            this.poll(key);
-        }
+        for (const key of Array.from(this.pending.keys())) this.poll(key);
     }
 
     getOrCompileSync(key, buildSources, onBuildMetadata = null) {
@@ -393,8 +360,7 @@ export class WebGLProgramPipeline {
 
     dispose() {
         const gl = this.gl;
-        const canDelete = gl && typeof gl.isContextLost === 'function' && !gl.isContextLost();
-        if (canDelete) {
+        if (gl && typeof gl.isContextLost === 'function' && !gl.isContextLost()) {
             for (const entry of this.pending.values()) {
                 if (entry.vertexShader) gl.deleteShader(entry.vertexShader);
                 if (entry.fragmentShader) gl.deleteShader(entry.fragmentShader);
@@ -410,28 +376,15 @@ export class WebGLProgramPipeline {
     }
 }
 
+const WEBGL_FUNCTION_IDS = Object.freeze({
+    cos: 1, sin: 2, tan: 3, sec: 4, exp: 5, ln: 6, mobius: 8, polynomial: 9,
+    zeta: 11, sinh: 12, tanh: 14, power: 15, algebraic_chaining: 16,
+    dynamic_aggregate: 17, asin: 18, atan: 19, gamma: 20, loggamma: 21, bessel: 22
+});
+
 export function getWebGLFunctionIdShared(functionName, ignoreDynamic = false) {
     if (!ignoreDynamic && isDynamicAggregateGLSLActive(state)) return 17;
-    switch (functionName) {
-        case 'sin': return 2;
-        case 'cos': return 1;
-        case 'tan': return 3;
-        case 'sec': return 4;
-        case 'exp': return 5;
-        case 'ln': return 6;
-        case 'mobius': return 8;
-        case 'polynomial': return 9;
-        case 'zeta': return 11;
-        case 'sinh': return 12;
-        case 'tanh': return 14;
-        case 'power': return 15;
-        case 'asin': return 18;
-        case 'atan': return 19;
-        case 'gamma': return 20;
-        case 'loggamma': return 21;
-        case 'bessel': return 22;
-        case 'algebraic_chaining': return 16;
-        case 'dynamic_aggregate': return 17;
-        default: throw new Error(`Unsupported WebGL complex function: ${functionName}.`);
-    }
+    const id = WEBGL_FUNCTION_IDS[functionName];
+    if (id === undefined) throw new Error(`Unsupported WebGL complex function: ${functionName}.`);
+    return id;
 }

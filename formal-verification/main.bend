@@ -1678,6 +1678,179 @@ def gpu_inflight_frames(queued_frames: Nat) -> Nat:
 def pan_zoom_queue_stalls(queued_frames: Nat) -> Nat:
   0n
 
+# =====================================================================
+# 21. CERTIFIED ADAPTIVE-WIDTH ARITHMETIC (LAWS 1 & 3) & EARLY-STENCIL
+# =====================================================================
+# Single universal shader (`VM_UNIVERSAL`) + single 110-digit BigInt camera,
+# parameterized by a formally certified precision tier uniform:
+#   tier 0n: FP32 hardware (24-bit mantissa, word cost 1n)
+#   tier 1n: DF48 2-limb software (48-bit mantissa, word cost 4n)
+#   tier 2n: QS96 4-limb software (96-bit mantissa, word cost 16n)
 
+def certified_tier_from_48(le48: Bool) -> Nat:
+  match le48:
+    case True{}:
+      1n
+    case False{}:
+      2n
 
+def certified_tier_from_24(le24: Bool, req_bits: Nat) -> Nat:
+  match le24:
+    case True{}:
+      0n
+    case False{}:
+      certified_tier_from_48(Nat.is_le(req_bits, 48n))
+
+def certified_precision_tier(+req_bits: Nat) -> Nat:
+  certified_tier_from_24(Nat.is_le(req_bits, 24n), req_bits)
+
+def tier_mantissa_bits(tier: Nat) -> Nat:
+  match tier:
+    case 0n:
+      24n
+    case 1n+t1:
+      match t1:
+        case 0n:
+          48n
+        case 1n+_:
+          96n
+
+def tier_word_cost(tier: Nat) -> Nat:
+  match tier:
+    case 0n:
+      1n
+    case 1n+t1:
+      match t1:
+        case 0n:
+          4n
+        case 1n+_:
+          16n
+
+def qs96_unconditional_cost() -> Nat:
+  16n
+
+def adaptive_precision_recompiles(tier: Nat) -> Nat:
+  0n
+
+def adaptive_precision_shader(cfg: AppConfig, tier: Nat) -> UniversalShader:
+  universal_shader_of(cfg)
+
+def live_ui_certified_batch_cap_fast(tier: Nat) -> Nat:
+  match tier:
+    case 0n:
+      64n
+    case 1n+t1:
+      match t1:
+        case 0n:
+          32n
+        case 1n+_:
+          16n
+
+def live_ui_certified_batch_cap_heavy(tier: Nat) -> Nat:
+  match tier:
+    case 0n:
+      8n
+    case 1n+t1:
+      match t1:
+        case 0n:
+          4n
+        case 1n+_:
+          2n
+
+def live_ui_certified_batch_cap(frames: Nat, op_cost_class: Nat, tier: Nat) -> Nat:
+  match op_cost_class:
+    case 0n:
+      live_ui_certified_batch_cap_fast(tier)
+    case 1n+_:
+      live_ui_certified_batch_cap_heavy(tier)
+
+def early_stencil_settled_cost() -> Nat:
+  0n
+
+def unculled_settled_cost(steps: Nat) -> Nat:
+  1n+steps
+
+# =====================================================================
+# 22. MONOTONIC NON-REGRESSION ALGEBRA (LAW 4)
+# =====================================================================
+# Abstract product-preorder over ANY codebase release transition
+# (prev -> next) covering precision, throughput, shader complexity,
+# compile latency, interactive smoothness, and zero-recompile invariants.
+
+type ReleaseProfile is Data:
+  Release{
+    min_precision_bits: Nat,
+    avg_precision_bits: Nat,
+    core_op_speedup: Nat,
+    hd_4k_speedup: Nat,
+    shader_inlined_stmts: Nat,
+    compile_worst_us: Nat,
+    smoothness_score: Nat,
+    shader_recompiles: Nat,
+    panel_quality_score: Nat,
+    max_panel_draw_cost: Nat
+  }
+
+type ReleaseChain is Data:
+  ChainEnd{}
+  ChainEdit{cand: ReleaseProfile, rest: ReleaseChain}
+
+def make_release_profile(
+  min_precision_bits: Nat,
+  avg_precision_bits: Nat,
+  core_op_speedup: Nat,
+  hd_4k_speedup: Nat,
+  shader_inlined_stmts: Nat,
+  compile_worst_us: Nat,
+  smoothness_score: Nat,
+  shader_recompiles: Nat,
+  panel_quality_score: Nat,
+  max_panel_draw_cost: Nat
+) -> ReleaseProfile:
+  Release{
+    min_precision_bits,
+    avg_precision_bits,
+    core_op_speedup,
+    hd_4k_speedup,
+    shader_inlined_stmts,
+    compile_worst_us,
+    smoothness_score,
+    shader_recompiles,
+    panel_quality_score,
+    max_panel_draw_cost
+  }
+
+def is_non_regressing(prev: ReleaseProfile, next: ReleaseProfile) -> Bool:
+  match prev next:
+    case Release{p_minb, p_avgb, p_ops, p_hd, p_stmts, p_comp, p_smooth, p_recomp, p_pqual, p_dcost} Release{n_minb, n_avgb, n_ops, n_hd, n_stmts, n_comp, n_smooth, n_recomp, n_pqual, n_dcost}:
+      Bool.and(
+        Bool.and(
+          Bool.and(
+            Bool.and(Nat.is_le(p_minb, n_minb), Nat.is_le(p_avgb, n_avgb)),
+            Bool.and(Nat.is_le(p_ops, n_ops), Nat.is_le(p_hd, n_hd))
+          ),
+          Bool.and(
+            Bool.and(Nat.is_le(n_stmts, p_stmts), Nat.is_le(n_comp, p_comp)),
+            Bool.and(Nat.is_le(p_smooth, n_smooth), Nat.is_le(n_recomp, p_recomp))
+          )
+        ),
+        Bool.and(Nat.is_le(p_pqual, n_pqual), Nat.is_le(n_dcost, p_dcost))
+      )
+
+def release_gate_step(ok: Bool, prev: ReleaseProfile, cand: ReleaseProfile) -> ReleaseProfile:
+  match ok:
+    case True{}:
+      cand
+    case False{}:
+      prev
+
+def accept_release(+prev: ReleaseProfile, +cand: ReleaseProfile) -> ReleaseProfile:
+  release_gate_step(is_non_regressing(prev, cand), prev, cand)
+
+def apply_release_chain(chain: ReleaseChain, cur: ReleaseProfile) -> ReleaseProfile:
+  match chain:
+    case ChainEnd{}:
+      cur
+    case ChainEdit{cand, rest}:
+      apply_release_chain(rest, accept_release(cur, cand))
 

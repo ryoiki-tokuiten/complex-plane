@@ -1,6 +1,6 @@
 import { parseExpression } from './parser.js';
 
-export const STANDARD_CUSTOM_FUNCTIONS = Object.freeze([
+const STANDARD_CUSTOM_FUNCTIONS = Object.freeze([
     'cos', 'sin', 'tan', 'sec', 'exp', 'ln', 'sinh', 'tanh',
     'asin', 'atan', 'power', 'mobius', 'zeta', 'gamma', 'loggamma', 'bessel', 'polynomial'
 ]);
@@ -15,7 +15,7 @@ const fmtNum = v => {
     return String(Number(n.toPrecision(12)));
 };
 
-export const createFactor = (func = 'cos', extra = null) => ({
+const createFactor = (func = 'cos', extra = null) => ({
     func,
     chainedFunc: 'none',
     power: 1,

@@ -137,7 +137,6 @@ int32_t ce_evaluate_algebraic_points(const ce_map_config *config, const ce_compl
 int32_t ce_evaluate_sheets(const ce_map_config *config, const ce_complex *input,
                            const int32_t *sheets, uint32_t count,
                            ce_complex *output, uint8_t *valid);
-int32_t ce_continuation_sheets(const ce_complex *path, uint32_t point_count, double cut_angle);
 int32_t ce_evaluate_dynamic(const ce_map_config *config, double parameter_re, double parameter_im,
                             ce_complex *point_values, ce_complex *term_values,
                             uint8_t *errors, uint8_t *reduction_status,

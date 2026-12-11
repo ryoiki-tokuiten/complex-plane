@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { cpus, homedir } from 'node:os';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +18,25 @@ const output = join(nativeRoot, 'build', 'complex_engine.wasm');
 const stamp = join(nativeRoot, 'build', '.source-hash');
 const bendStamp = join(nativeRoot, 'build', '.bend-hash');
 const force = process.argv.includes('--force');
+
+function ensureXzAvailable() {
+    if (process.platform === 'win32') return;
+    try {
+        execFileSync('xz', ['--version'], { stdio: 'ignore' });
+        return;
+    } catch {
+        // Attempt automatic install on Linux containers where xz-utils is omitted
+    }
+    if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
+        try {
+            console.log('[wasm] Installing missing xz-utils for archive extraction...');
+            execFileSync('apt-get', ['update', '-qq'], { stdio: 'inherit' });
+            execFileSync('apt-get', ['install', '-y', '-qq', 'xz-utils'], { stdio: 'inherit' });
+        } catch {
+            // Fall through; subsequent tar call will surface any remaining error
+        }
+    }
+}
 
 function resolveBendBin() {
     const homeBend = join(homedir(), '.bend', 'bin', 'bend');
@@ -109,6 +128,7 @@ if (!force && existsSync(output) && existsSync(stamp) && readFileSync(stamp, 'ut
 
 mkdirSync(cacheRoot, { recursive: true });
 mkdirSync(dirname(output), { recursive: true });
+ensureXzAvailable();
 
 if (!existsSync(join(emsdkRoot, 'emsdk.py'))) {
     const archive = join(cacheRoot, `emsdk-${EMSCRIPTEN_VERSION}.tar.gz`);
@@ -138,12 +158,13 @@ if (!existsSync(emConfig)) {
 const dependencyRoot = join(cacheRoot, 'precision-libs');
 const dependencyPrefix = join(dependencyRoot, 'prefix');
 const emscriptenBin = join(emsdkRoot, 'upstream', 'emscripten');
+const jobs = Math.max(4, cpus().length || 4);
 const buildEnvironment = {
     ...process.env,
     EM_CONFIG: emConfig,
     PATH: `${emscriptenBin}:${process.env.PATH || ''}`,
     CFLAGS: '-O3 -flto -fno-fast-math',
-    MAKEFLAGS: '-j4'
+    MAKEFLAGS: `-j${jobs}`
 };
 
 async function downloadAndExtract(name, version, url) {
@@ -194,7 +215,7 @@ await ensurePrecisionLibraries();
 const exported = [
     '_ce_alloc', '_ce_free', '_ce_abi_version', '_ce_prepare_map_config',
     '_ce_evaluate_points', '_ce_evaluate_algebraic_points',
-    '_ce_evaluate_sheets', '_ce_continuation_sheets',
+    '_ce_evaluate_sheets',
     '_ce_evaluate_dynamic',
     '_ce_evaluate_expression', '_ce_generate_discrete_values',
     '_ce_compute_taylor_coefficients',

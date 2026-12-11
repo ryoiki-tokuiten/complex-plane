@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 2,
+  "description": "High-water baseline metrics enforced by Constitutional Law 4 (Monotonic Non-Regression Law) via compiled Bend 2 bendEngine.is_non_regressing(baseline, current). Update strictly monotonically when verified improvements land.",
+  "units": {
+    "min_precision_bits": "min oracle precision bits * 100 (higher is better)",
+    "avg_precision_bits": "avg oracle precision bits * 100 (higher is better)",
+    "core_op_speedup": "core 26-workload mean instruction speedup * 10 (higher is better)",
+    "hd_4k_speedup": "1080p/4K full-pipeline mean speedup * 10 (higher is better)",
+    "shader_inlined_stmts": "VM_UNIVERSAL main() inlined GLSL statements (lower is better, hard cap <= 24000)",
+    "compile_worst_us": "worst-case CPU expression compile latency in microseconds (lower is better)",
+    "smoothness_score": "live pan/zoom & preemption smoothness score 0..100 (higher is better)",
+    "shader_recompiles": "switch-time WebGL shader recompiles across all 99 configs (lower is better, must be 0)",
+    "panel_quality_score": "panel-size precision parity, integer SSAA preservation, and anti-beating filter score 0..100 (higher is better)",
+    "max_panel_draw_cost": "worst-case single-draw-call GPU work (fboTexels * batchCap * tierWordCost / 1e6) across 360px..1080p x DPR 1..2 x SSAA 1..3 (lower is better)"
+  },
+  "baseline": {
+    "min_precision_bits": 7435,
+    "avg_precision_bits": 9124,
+    "core_op_speedup": 1106,
+    "hd_4k_speedup": 203,
+    "shader_inlined_stmts": 23510,
+    "compile_worst_us": 5000,
+    "smoothness_score": 100,
+    "shader_recompiles": 0,
+    "panel_quality_score": 100,
+    "max_panel_draw_cost": 300
+  }
+}

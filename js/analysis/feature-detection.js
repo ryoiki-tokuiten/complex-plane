@@ -4,7 +4,7 @@ import { estimateNativeResidue, evaluateNativePoints, findNativePolynomialRoots 
 import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { nativeOptionsForActiveMap, resolveNativeMapOptions } from '../native/map-runtime.js';
 import { requestUiRedraw } from '../rendering/redraw-scheduler.js';
-import { CRITICAL_POINT_FIND_GRID_SIZE, TWO_PI, ZERO_POLE_GRID_SIZE, ZETA_POLE } from '../constants/numerical.js';
+import { CRITICAL_POINT_FIND_GRID_SIZE, ZERO_POLE_GRID_SIZE, ZETA_POLE } from '../constants/numerical.js';
 import { requireVisibleViewport } from '../utils/numeric-contracts.js';
 
 const mag2 = v => v.re * v.re + v.im * v.im;
@@ -53,42 +53,47 @@ function mobiusFeatures() {
     };
 }
 
+const ORIGIN_ZERO = () => ({ zeros: [{ re: 0, im: 0, order: 1 }], poles: [] });
+const UNKNOWN_ZEROS = () => ({ zeros: null, poles: [] });
+const SIMPLE_FEATURE_PLANS = Object.freeze({
+    identity: ORIGIN_ZERO,
+    asin: ORIGIN_ZERO,
+    atan: ORIGIN_ZERO,
+    exp: () => ({ zeros: [], poles: [] }),
+    sin: (xr) => ({ zeros: lattice(xr, 0, Math.PI), poles: [] }),
+    cos: (xr) => ({ zeros: lattice(xr, Math.PI / 2, Math.PI), poles: [] }),
+    tan: (xr) => ({ zeros: lattice(xr, 0, Math.PI), poles: lattice(xr, Math.PI / 2, Math.PI).map(p => ({ ...p, residue: { re: -1, im: 0 } })) }),
+    sec: (xr) => ({ zeros: [], poles: lattice(xr, Math.PI / 2, Math.PI).map(p => ({ ...p, residue: { re: -1 / Math.sin(p.re), im: 0 } })) }),
+    sinh: (_xr, yr) => ({ zeros: lattice(yr, 0, Math.PI, true), poles: [] }),
+    tanh: (_xr, yr) => ({ zeros: lattice(yr, 0, Math.PI, true), poles: lattice(yr, Math.PI / 2, Math.PI, true).map(p => ({ ...p, residue: { re: 1, im: 0 } })) }),
+    ln: () => ({ zeros: [{ re: 1, im: 0, order: 1 }], poles: [] }),
+    gamma: (xr) => {
+        const poles = [];
+        for (let n = 0, fact = 1; -n >= xr[0]; n++, fact *= n) {
+            poles.push({ re: -n, im: 0, order: 1, residue: { re: (n % 2 ? -1 : 1) / fact, im: 0 } });
+        }
+        return { zeros: [], poles };
+    },
+    loggamma: UNKNOWN_ZEROS,
+    bessel: UNKNOWN_ZEROS,
+    power: () => {
+        const n = state.fractionalPowerN;
+        if (!Number.isInteger(n) || n === 0) return { zeros: [], poles: [] };
+        return n > 0
+            ? { zeros: [{ re: 0, im: 0, order: n }], poles: [] }
+            : { zeros: [], poles: [{ re: 0, im: 0, order: -n, residue: { re: n === -1 ? 1 : 0, im: 0 } }] };
+    },
+    mobius: mobiusFeatures,
+    polynomial: () => {
+        if (state.polynomialCoeffs.every(c => mag2(c) === 0)) throw new Error('The zero polynomial has no isolated zeros.');
+        return { zeros: findNativePolynomialRoots([...state.polynomialCoeffs].reverse(), { maxIterations: 1000, tolerance: 1e-7 }), poles: [] };
+    },
+    zeta: () => ({ zeros: state.zetaContinuationEnabled ? null : [], poles: [{ ...ZETA_POLE, order: 1, residue: { re: 1, im: 0 } }] })
+});
+
 function simpleFeaturePlan(xRange, yRange) {
-    const real = (off = 0) => lattice(xRange, off, Math.PI);
-    const imag = (off = 0) => lattice(yRange, off, Math.PI, true);
-    switch (state.currentFunction) {
-        case 'identity': case 'asin': case 'atan': return { zeros: [{ re: 0, im: 0, order: 1 }], poles: [] };
-        case 'exp': return { zeros: [], poles: [] };
-        case 'sin': return { zeros: real(), poles: [] };
-        case 'cos': return { zeros: real(Math.PI / 2), poles: [] };
-        case 'tan': return { zeros: real(), poles: real(Math.PI / 2).map(p => ({ ...p, residue: { re: -1, im: 0 } })) };
-        case 'sec': return { zeros: [], poles: real(Math.PI / 2).map(p => ({ ...p, residue: { re: -1 / Math.sin(p.re), im: 0 } })) };
-        case 'sinh': return { zeros: imag(), poles: [] };
-        case 'tanh': return { zeros: imag(), poles: imag(Math.PI / 2).map(p => ({ ...p, residue: { re: 1, im: 0 } })) };
-        case 'ln': return { zeros: [{ re: 1, im: 0, order: 1 }], poles: [] };
-        case 'gamma': {
-            const poles = [];
-            for (let n = 0, fact = 1; -n >= xRange[0]; n++, fact *= n) {
-                poles.push({ re: -n, im: 0, order: 1, residue: { re: (n % 2 ? -1 : 1) / fact, im: 0 } });
-            }
-            return { zeros: [], poles };
-        }
-        case 'loggamma': case 'bessel': return { zeros: null, poles: [] };
-        case 'power': {
-            const n = state.fractionalPowerN;
-            if (!Number.isInteger(n) || n === 0) return { zeros: [], poles: [] };
-            return n > 0
-                ? { zeros: [{ re: 0, im: 0, order: n }], poles: [] }
-                : { zeros: [], poles: [{ re: 0, im: 0, order: -n, residue: { re: n === -1 ? 1 : 0, im: 0 } }] };
-        }
-        case 'mobius': return mobiusFeatures();
-        case 'polynomial':
-            if (state.polynomialCoeffs.every(c => mag2(c) === 0)) throw new Error('The zero polynomial has no isolated zeros.');
-            return { zeros: findNativePolynomialRoots([...state.polynomialCoeffs].reverse(), { maxIterations: 1000, tolerance: 1e-7 }), poles: [] };
-        case 'zeta':
-            return { zeros: state.zetaContinuationEnabled ? null : [], poles: [{ ...ZETA_POLE, order: 1, residue: { re: 1, im: 0 } }] };
-        default: return null;
-    }
+    const fn = SIMPLE_FEATURE_PLANS[state.currentFunction];
+    return fn ? fn(xRange, yRange) : null;
 }
 
 let criticalKey = null;

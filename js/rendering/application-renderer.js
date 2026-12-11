@@ -59,9 +59,9 @@ export function renderApplicationFrame(timestamp) {
     const graphActive = state.graphViewEnabled && !state.laplaceModeEnabled;
     const zIsPlanar = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled);
     const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    const wheelActive = runtime.interaction.wheelUntil > 0 && now < runtime.interaction.wheelUntil;
     const manipulating = Boolean(
-        runtime.interaction.panZ.isPanning || runtime.interaction.panW.isPanning ||
-        (runtime.interaction.wheelUntil > 0 && now < runtime.interaction.wheelUntil)
+        runtime.interaction.panZ.isPanning || runtime.interaction.panW.isPanning || wheelActive
     );
 
     if (state.showZerosPoles && !state.navigationModeEnabled && zIsPlanar) {
@@ -76,14 +76,16 @@ export function renderApplicationFrame(timestamp) {
     performCauchyAnalysis();
 
     if (!state.realPlotsEnabled) {
-        drawZPlaneContent(timestamp);
-        const zOnlyDomainDrag = manipulating && !runtime.interaction.panW.isPanning
-            && state.domainColoringEnabled && state.currentInputShape === 'empty_grid'
-            && !state.probeActive && !state.dynamicPlotting?.enabled && !state.taylorSeriesEnabled
-            && !state.riemannSurfaceEnabled && !state.conformalGridEnabled && !state.foldSurface3dEnabled
-            && !state.navigationModeEnabled && !state.showCriticalPoints && !state.cauchyIntegralModeEnabled;
-        if (!zOnlyDomainDrag) drawWPlaneContent();
-        if (state.show2DContourPlot && state.riemannSurfaceEnabled) draw2DContourPlot(controls.contour2DCanvas);
+        const zActiveOnly = (runtime.interaction.panZ.isPanning || (wheelActive && runtime.interaction.wheelPlane === 'z'))
+            && !runtime.interaction.panW.isPanning;
+        const deferWDuringZDomainInteract = zActiveOnly
+            && state.domainColoringEnabled
+            && !state.navigationModeEnabled
+            && !state.dynamicPlotting?.enabled
+            && !state.cauchyIntegralModeEnabled;
+        if (!state.isWFullScreen) drawZPlaneContent(timestamp);
+        if (!state.isZFullScreen && !deferWDuringZDomainInteract) drawWPlaneContent();
+        if (state.show2DContourPlot && state.riemannSurfaceEnabled && !deferWDuringZDomainInteract) draw2DContourPlot(controls.contour2DCanvas);
     }
 
     syncOptionalRenderer('laplace-3d', state.laplaceModeEnabled && !state.laplaceHide3DSurface, () => disposeScalarSurface(controls.laplace3DContainer));

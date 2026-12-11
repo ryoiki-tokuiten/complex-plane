@@ -1324,27 +1324,3 @@ int32_t ce_evaluate_sheets(const ce_map_config *config, const ce_complex *input,
     }
     return 0;
 }
-
-static int ce_ray_crossing(ce_complex a, ce_complex b, double angle) {
-    if (!ce_valid(a) || !ce_valid(b) || !isfinite(angle)) return 0;
-    const double cosine = cos(angle), sine = sin(angle);
-    const double ar = a.re * cosine + a.im * sine;
-    const double ai = -a.re * sine + a.im * cosine;
-    const double br = b.re * cosine + b.im * sine;
-    const double bi = -b.re * sine + b.im * cosine;
-    const double delta = bi - ai;
-    const double scale = fmax(fmax(fabs(ar), fabs(ai)), fmax(fabs(br), fabs(bi)));
-    if (delta == 0.0 || fabs(delta) <= scale * 1e-12) return 0;
-    const double t = -ai / delta;
-    if (t <= 0.0 || t > 1.0 || ar + (br - ar) * t <= 0.0) return 0;
-    return delta > 0.0 ? 1 : -1;
-}
-
-int32_t ce_continuation_sheets(const ce_complex *path, uint32_t point_count, double cut_angle) {
-    if (!path || point_count < 2u) return 0;
-    int32_t sheet = 0;
-    for (uint32_t segment = 1; segment < point_count; ++segment) {
-        sheet += ce_ray_crossing(path[segment - 1u], path[segment], cut_angle);
-    }
-    return sheet;
-}

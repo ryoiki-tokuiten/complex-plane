@@ -5,9 +5,16 @@ import { parseExpression } from '../math/expression/parser.js';
 import {
     BC_OP,
     BC_LIMITS,
+    CPU_COMPLEX_OPS,
     compileAstToBytecode,
     compileStateToBytecode,
-    bytecodeSignature
+    bytecodeSignature,
+    preprocessCustomExpression,
+    unwrapGroup,
+    getCallName,
+    extractRealLiteral,
+    isComplexBaseE,
+    hasCustomBranchCut
 } from '../math/expression/gpu-bytecode.js';
 import { computeTaylorSeriesCoefficients } from '../native/map-runtime.js';
 import { requireFiniteNumber } from '../utils/numeric-contracts.js';
@@ -18,7 +25,7 @@ import { WebGLProgramPipeline, createWebGLProgramShared } from './webgl-shared.j
 // 1. 384-BIT / 115-DIGIT DETACHED-EXPONENT BIGINT + 96-BIT QUAD-SINGLE CAMERA
 // ============================================================================
 const f32 = Math.fround;
-export const BIG_DIGITS = 110;
+const BIG_DIGITS = 110;
 const FIVE_POW_110 = 5n ** 110n;
 const _f32Buf = new Float32Array(1);
 const _u32Buf = new Uint32Array(_f32Buf.buffer);
@@ -40,7 +47,7 @@ export function numberToBigFixed(val, exp10Offset = 0) {
     }
 }
 
-export function float32ToBigFixed(val) {
+function float32ToBigFixed(val) {
     _f32Buf[0] = val;
     const bits = _u32Buf[0];
     const sign = bits >>> 31 ? -1n : 1n;
@@ -116,7 +123,7 @@ export function bigFixedToQS(bigVal) {
     return new Float32Array([w0, w1, w2, w3]);
 }
 
-export function splitDoubleToQS(val) {
+function splitDoubleToQS(val) {
     const w0 = f32(val);
     const r1 = val - w0;
     const w1 = f32(r1);
@@ -136,18 +143,16 @@ export function glslFloat(v) {
     return s.includes('.') || s.includes('e') || s.includes('E') ? s : `${s}.0`;
 }
 
-const _splitBufF32 = new Float32Array(1);
-const _splitBufU32 = new Uint32Array(_splitBufF32.buffer);
 function preSplitVec3GLSL(v0, v1, v2) {
     const hs = [];
     const ls = [];
     for (const v of [v0, v1, v2]) {
-        _splitBufF32[0] = v;
-        const full = _splitBufF32[0];
-        _splitBufU32[0] &= 0xfffff000;
-        const h = _splitBufF32[0];
-        _splitBufF32[0] = full - h;
-        const l = _splitBufF32[0];
+        _f32Buf[0] = v;
+        const full = _f32Buf[0];
+        _u32Buf[0] &= 0xfffff000;
+        const h = _f32Buf[0];
+        _f32Buf[0] = full - h;
+        const l = _f32Buf[0];
         hs.push(glslFloat(h));
         ls.push(glslFloat(l));
     }
@@ -163,18 +168,19 @@ const SPLIT_LOG2E   = preSplitVec3GLSL(1.4426950216293335, 1.9259629911266175e-8
 // ============================================================================
 // 2. 96-BIT QUAD-SINGLE (FP96 EMULATED) SIMD COMPLEX & TRANSCENDENTAL ENGINE
 // ============================================================================
-export const VS_QUAD = `#version 300 es
+const VS_QUAD = `#version 300 es
   layout(location = 0) in vec2 a_pos;
   void main() {
     gl_Position = vec4(a_pos, 0.0, 1.0);
   }
 `;
 
-export const GLSL_CDS_CORE = `
+const GLSL_CDS_CORE = `
   const float PI = 3.14159265358979323846;
   const float TAU = 6.28318530717958647692;
   uniform float u_zero;
   uniform uint u_zeroBits;
+  uniform int u_precisionTier;
 
   const vec4 QS_ONE       = vec4(1.0, 0.0, 0.0, 0.0);
   const vec4 QS_PIO2      = vec4(1.5707963705062866, -4.371138828673793e-8, -1.7288452101912154e-15, -2.21341947e-23);
@@ -237,30 +243,34 @@ export const GLSL_CDS_CORE = `
     err = e3 + al * bl;
   }
 
-  // Fast 2-Pass Pre-Ordered Limb Renormalization (10 ops vs 14 ops when |c0| >= |c1| >= |c2| >= |c3|)
+  // Fast 2-Pass Pre-Ordered Limb Renormalization (Tier 1 DF48: 1 two_sum; Tier 2 QS96: 6 two_sum)
   vec4 qs_renorm_fast(float c0, float c1, float c2, float c3) {
-    float s2, t3, s1, t2, r0, t1, u1, e2, u2, e3, r1, d2;
-    two_sum(c2, c3, s2, t3);
-    two_sum(c1, s2, s1, t2);
+    float s2 = 0.0, t3 = 0.0, s1 = c1, t2 = 0.0, r0, t1, u1, e2, u2, e3, r1, d2, r2;
+    if (u_precisionTier > 1) {
+      two_sum(c2, c3, s2, t3);
+      two_sum(c1, s2, s1, t2);
+    }
     two_sum(c0, s1, r0, t1);
+    if (u_precisionTier <= 1) return vec4(r0, t1, 0.0, 0.0);
     two_sum(t1, t2, u1, e2);
     two_sum(e2, t3, u2, e3);
     two_sum(u1, u2, r1, d2);
-    float r2 = fence1(d2 + e3);
-    float r3 = e3 - fence1(r2 - d2);
-    return vec4(r0, r1, r2, r3);
+    r2 = fence1(d2 + e3);
+    return vec4(r0, r1, r2, e3 - fence1(r2 - d2));
   }
 
   vec4 qs_add(vec4 a, vec4 b) {
-    float s0, e0, s1, e1, s2, e2;
+    float s0, e0, s1, e1, s2, e2, c1, ce1, ce1_err, c2, t1, t2 = 0.0, t3 = 0.0;
     two_sum(a.x, b.x, s0, e0);
-    two_sum(a.y, b.y, s1, e1);
-    two_sum(a.z, b.z, s2, e2);
-    float t1, c1, ce1, ce1_err, t2, c2;
-    two_sum(s1, e0, t1, c1);
-    two_sum(c1, e1, ce1, ce1_err);
-    two_sum(s2, ce1, t2, c2);
-    float t3 = a.w + b.w + e2 + c2 + ce1_err;
+    t1 = a.y + b.y + e0;
+    if (u_precisionTier > 1) {
+      two_sum(a.y, b.y, s1, e1);
+      two_sum(a.z, b.z, s2, e2);
+      two_sum(s1, e0, t1, c1);
+      two_sum(c1, e1, ce1, ce1_err);
+      two_sum(s2, ce1, t2, c2);
+      t3 = a.w + b.w + e2 + c2 + ce1_err;
+    }
     return qs_renorm_fast(s0, t1, t2, t3);
   }
 
@@ -274,51 +284,53 @@ export const GLSL_CDS_CORE = `
   }
 
   vec4 qs_add_f(float a, vec4 b) {
-    float s0, e0, s1, e1, s2, e2;
+    float s0, e0, e1, e2, s1, s2 = 0.0, s3 = 0.0;
     two_sum(a, b.x, s0, e0);
-    two_sum(b.y, e0, s1, e1);
-    two_sum(b.z, e1, s2, e2);
-    float s3 = b.w + e2;
+    s1 = b.y + e0;
+    if (u_precisionTier > 1) {
+      two_sum(b.y, e0, s1, e1);
+      two_sum(b.z, e1, s2, e2);
+      s3 = b.w + e2;
+    }
     return qs_renorm_fast(s0, s1, s2, s3);
   }
 
   // Law 73: Unrenormalized 4-Limb Product & Single-Renorm Fused Sum/Diff of Products
   void qs_mul_raw4(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl, out float p00, out float t1, out float t2, out float t3) {
-    float e00, p01, e01, p10, e10;
+    float e00, p01, e01, p10, e10, t1a, c1a, c1b, p02, e02, p11, e11, p20, e20, t2a, c2a, t2b, c2b, ec0, err_e1, ec1, err_c1, e1s, c2d, c2c;
     tp_fast(a.x, ah.x, al.x, b.x, bh.x, bl.x, p00, e00);
-    tp_fast(a.x, ah.x, al.x, b.y, bh.y, bl.y, p01, e01);
-    tp_fast(a.y, ah.y, al.y, b.x, bh.x, bl.x, p10, e10);
-
-    float t1a, c1a, c1b;
-    two_sum(p01, p10, t1a, c1a);
-    two_sum(t1a, e00, t1, c1b);
-
-    float p02, e02, p11, e11, p20, e20;
-    tp_fast(a.x, ah.x, al.x, b.z, bh.z, bl.z, p02, e02);
-    tp_fast(a.y, ah.y, al.y, b.y, bh.y, bl.y, p11, e11);
-    tp_fast(a.z, ah.z, al.z, b.x, bh.x, bl.x, p20, e20);
-
-    float t2a, c2a, t2b, c2b, ec0, err_e1, ec1, err_c1, e1s, c2d, c2c;
-    two_sum(p02, p11, t2a, c2a);
-    two_sum(t2a, p20, t2b, c2b);
-    two_sum(e01, e10, ec0, err_e1);
-    two_sum(c1a, c1b, ec1, err_c1);
-    two_sum(ec0, ec1, e1s, c2d);
-    two_sum(t2b, e1s, t2, c2c);
-
-    t3 = a.x * b.w + a.y * b.z + a.z * b.y + a.w * b.x + e02 + e11 + e20 + c2a + c2b + c2c + c2d + err_e1 + err_c1;
+    t1 = a.x * b.y + a.y * b.x + e00;
+    t2 = t3 = 0.0;
+    if (u_precisionTier > 1) {
+      tp_fast(a.x, ah.x, al.x, b.y, bh.y, bl.y, p01, e01);
+      tp_fast(a.y, ah.y, al.y, b.x, bh.x, bl.x, p10, e10);
+      two_sum(p01, p10, t1a, c1a);
+      two_sum(t1a, e00, t1, c1b);
+      tp_fast(a.x, ah.x, al.x, b.z, bh.z, bl.z, p02, e02);
+      tp_fast(a.y, ah.y, al.y, b.y, bh.y, bl.y, p11, e11);
+      tp_fast(a.z, ah.z, al.z, b.x, bh.x, bl.x, p20, e20);
+      two_sum(p02, p11, t2a, c2a);
+      two_sum(t2a, p20, t2b, c2b);
+      two_sum(e01, e10, ec0, err_e1);
+      two_sum(c1a, c1b, ec1, err_c1);
+      two_sum(ec0, ec1, e1s, c2d);
+      two_sum(t2b, e1s, t2, c2c);
+      t3 = a.x * b.w + a.y * b.z + a.z * b.y + a.w * b.x + e02 + e11 + e20 + c2a + c2b + c2c + c2d + err_e1 + err_c1;
+    }
   }
 
   vec4 qs_combine_raw4(float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3) {
-    float s0, e0, s1, e1, s2, e2;
+    float s0, e0, s1, e1, s2, e2, c1, ce1, ce1_err, c2, t1, t2 = 0.0, t3 = 0.0;
     two_sum(a0, b0, s0, e0);
-    two_sum(a1, b1, s1, e1);
-    two_sum(a2, b2, s2, e2);
-    float t1, c1, ce1, ce1_err, t2, c2;
-    two_sum(s1, e0, t1, c1);
-    two_sum(c1, e1, ce1, ce1_err);
-    two_sum(s2, ce1, t2, c2);
-    float t3 = a3 + b3 + e2 + c2 + ce1_err;
+    t1 = a1 + b1 + e0;
+    if (u_precisionTier > 1) {
+      two_sum(a1, b1, s1, e1);
+      two_sum(a2, b2, s2, e2);
+      two_sum(s1, e0, t1, c1);
+      two_sum(c1, e1, ce1, ce1_err);
+      two_sum(s2, ce1, t2, c2);
+      t3 = a3 + b3 + e2 + c2 + ce1_err;
+    }
     return qs_renorm_fast(s0, t1, t2, t3);
   }
 
@@ -356,63 +368,53 @@ export const GLSL_CDS_CORE = `
   }
 
   vec4 qs_add_mul_tail2_presplit(vec4 c, vec4 u, float uxh, float uxl, vec4 p) {
-    float pxh, pxl, p0, e0;
+    float pxh, pxl, p0, e0, s0, ce0, r0, r1;
     split1(p.x, pxh, pxl);
     tp_fast(u.x, uxh, uxl, p.x, pxh, pxl, p0, e0);
-    float p1 = u.x * p.y + u.y * p.x + e0;
-    float s0, ce0, r0, r1;
     two_sum(c.x, p0, s0, ce0);
-    float t1 = c.y + p1 + ce0;
-    two_sum(s0, t1, r0, r1);
+    two_sum(s0, c.y + u.x * p.y + u.y * p.x + e0 + ce0, r0, r1);
     return vec4(r0, r1, 0.0, 0.0);
   }
 
   vec4 qs_add_mul_tail3_presplit(vec4 c, vec4 u, float uxh, float uxl, float uyh, float uyl, vec4 p) {
-    float pxh, pxl, pyh, pyl;
+    float pxh, pxl, pyh, pyl, p00, e00, p01, e01, p10, e10, t1a, c1a, t1, c1b, s0, ce0, s1, ce1, m1, mc1, r0, e_0, r1, r2;
     split1(p.x, pxh, pxl);
     split1(p.y, pyh, pyl);
-    float p00, e00, p01, e01, p10, e10;
     tp_fast(u.x, uxh, uxl, p.x, pxh, pxl, p00, e00);
     tp_fast(u.x, uxh, uxl, p.y, pyh, pyl, p01, e01);
     tp_fast(u.y, uyh, uyl, p.x, pxh, pxl, p10, e10);
-    float t1a, c1a, t1, c1b;
     two_sum(p01, p10, t1a, c1a);
     two_sum(t1a, e00, t1, c1b);
-    float t2 = u.x * p.z + u.y * p.y + u.z * p.x + e01 + e10 + c1a + c1b;
-
-    float s0, ce0, s1, ce1, m1, mc1, r0, e_0, r1, r2;
     two_sum(c.x, p00, s0, ce0);
     two_sum(c.y, t1, s1, ce1);
     two_sum(s1, ce0, m1, mc1);
-    float m2 = c.z + t2 + ce1 + mc1;
     two_sum(s0, m1, r0, e_0);
-    two_sum(e_0, m2, r1, r2);
+    two_sum(e_0, c.z + u.x * p.z + u.y * p.y + u.z * p.x + e01 + e10 + c1a + c1b + ce1 + mc1, r1, r2);
     return vec4(r0, r1, r2, 0.0);
   }
 
   vec4 qs_add_mul_presplit4(vec4 c, vec4 u, vec3 uh, vec3 ul, vec4 p) {
     vec3 ph, pl;
     split3(p.xyz, ph, pl);
-
     float p00, t1, t2, t3;
     qs_mul_raw4(u, uh, ul, p, ph, pl, p00, t1, t2, t3);
     return qs_combine_raw4(c.x, c.y, c.z, c.w, p00, t1, t2, t3);
   }
 
   vec4 qs_sq_presplit(vec4 a, vec3 ah, vec3 al) {
-    float p00, e00, p01, e01, p02, e02, p11, e11;
+    float p00, e00, p01, e01, p02, e02, p11, e11, c1, t1, t2a, c2a, e1s, err_e1, t2 = 0.0, c2b, t3 = 0.0;
     tp_fast(a.x, ah.x, al.x, a.x, ah.x, al.x, p00, e00);
-    tp_fast(a.x, ah.x, al.x, a.y, ah.y, al.y, p01, e01);
-    tp_fast(a.x, ah.x, al.x, a.z, ah.z, al.z, p02, e02);
-    tp_fast(a.y, ah.y, al.y, a.y, ah.y, al.y, p11, e11);
-
-    float t1, c1, t2a, c2a, e1s, err_e1, t2, c2b;
-    two_sum(2.0 * p01, e00, t1, c1);
-    two_sum(2.0 * p02, p11, t2a, c2a);
-    two_sum(2.0 * e01, c1, e1s, err_e1);
-    two_sum(t2a, e1s, t2, c2b);
-
-    float t3 = 2.0 * (a.x * a.w + a.y * a.z + e02) + e11 + c2a + c2b + err_e1;
+    t1 = 2.0 * a.x * a.y + e00;
+    if (u_precisionTier > 1) {
+      tp_fast(a.x, ah.x, al.x, a.y, ah.y, al.y, p01, e01);
+      tp_fast(a.x, ah.x, al.x, a.z, ah.z, al.z, p02, e02);
+      tp_fast(a.y, ah.y, al.y, a.y, ah.y, al.y, p11, e11);
+      two_sum(2.0 * p01, e00, t1, c1);
+      two_sum(2.0 * p02, p11, t2a, c2a);
+      two_sum(2.0 * e01, c1, e1s, err_e1);
+      two_sum(t2a, e1s, t2, c2b);
+      t3 = 2.0 * (a.x * a.w + a.y * a.z + e02) + e11 + c2a + c2b + err_e1;
+    }
     return qs_renorm_fast(p00, t1, t2, t3);
   }
 
@@ -424,37 +426,33 @@ export const GLSL_CDS_CORE = `
 
   // Law 64: Fused Single-Renorm Sum-of-Squares & Difference-of-Squares (qs_sum_sq_presplit / qs_diff_sq_presplit)
   vec4 qs_sum_sq_presplit(vec4 a, vec3 ah, vec3 al, vec4 b, vec3 bh, vec3 bl) {
-    float a00, ae00, a01, ae01, a02, ae02, a11, ae11;
+    float a00, ae00, b00, be00, s0, e0, a01, ae01, a02, ae02, a11, ae11, b01, be01, b02, be02, b11, be11, u1a, c1a, u1b, c1b, u1c, c1c, c1d, u2a, c2a, u2b, c2b, u2c, c2c, c1s1, ec1s1, c1s2, ec1s2, c1all, ec1all, m2a, em2a, m2b, em2b, em2c, t1, t2 = 0.0, t3 = 0.0;
     tp_fast(a.x, ah.x, al.x, a.x, ah.x, al.x, a00, ae00);
-    tp_fast(a.x, ah.x, al.x, a.y, ah.y, al.y, a01, ae01);
-    tp_fast(a.x, ah.x, al.x, a.z, ah.z, al.z, a02, ae02);
-    tp_fast(a.y, ah.y, al.y, a.y, ah.y, al.y, a11, ae11);
-
-    float b00, be00, b01, be01, b02, be02, b11, be11;
     tp_fast(b.x, bh.x, bl.x, b.x, bh.x, bl.x, b00, be00);
-    tp_fast(b.x, bh.x, bl.x, b.y, bh.y, bl.y, b01, be01);
-    tp_fast(b.x, bh.x, bl.x, b.z, bh.z, bl.z, b02, be02);
-    tp_fast(b.y, bh.y, bl.y, b.y, bh.y, bl.y, b11, be11);
-
-    float s0, e0, u1a, c1a, u1b, c1b, u1c, c1c, t1, c1d;
     two_sum(a00, b00, s0, e0);
-    two_sum(2.0 * a01, 2.0 * b01, u1a, c1a);
-    two_sum(ae00, be00, u1b, c1b);
-    two_sum(u1a, u1b, u1c, c1c);
-    two_sum(u1c, e0, t1, c1d);
-
-    float u2a, c2a, u2b, c2b, u2c, c2c, c1s1, ec1s1, c1s2, ec1s2, c1all, ec1all, m2a, em2a, m2b, em2b, t2, em2c;
-    two_sum(2.0 * a02, 2.0 * b02, u2a, c2a);
-    two_sum(a11, b11, u2b, c2b);
-    two_sum(2.0 * ae01, 2.0 * be01, u2c, c2c);
-    two_sum(c1a, c1b, c1s1, ec1s1);
-    two_sum(c1c, c1d, c1s2, ec1s2);
-    two_sum(c1s1, c1s2, c1all, ec1all);
-    two_sum(u2a, u2b, m2a, em2a);
-    two_sum(u2c, c1all, m2b, em2b);
-    two_sum(m2a, m2b, t2, em2c);
-
-    float t3 = 2.0 * (a.x * a.w + a.y * a.z + ae02 + b.x * b.w + b.y * b.z + be02) + ae11 + be11 + c2a + c2b + c2c + ec1s1 + ec1s2 + ec1all + em2a + em2b + em2c;
+    t1 = 2.0 * (a.x * a.y + b.x * b.y) + ae00 + be00 + e0;
+    if (u_precisionTier > 1) {
+      tp_fast(a.x, ah.x, al.x, a.y, ah.y, al.y, a01, ae01);
+      tp_fast(a.x, ah.x, al.x, a.z, ah.z, al.z, a02, ae02);
+      tp_fast(a.y, ah.y, al.y, a.y, ah.y, al.y, a11, ae11);
+      tp_fast(b.x, bh.x, bl.x, b.y, bh.y, bl.y, b01, be01);
+      tp_fast(b.x, bh.x, bl.x, b.z, bh.z, bl.z, b02, be02);
+      tp_fast(b.y, bh.y, bl.y, b.y, bh.y, bl.y, b11, be11);
+      two_sum(2.0 * a01, 2.0 * b01, u1a, c1a);
+      two_sum(ae00, be00, u1b, c1b);
+      two_sum(u1a, u1b, u1c, c1c);
+      two_sum(u1c, e0, t1, c1d);
+      two_sum(2.0 * a02, 2.0 * b02, u2a, c2a);
+      two_sum(a11, b11, u2b, c2b);
+      two_sum(2.0 * ae01, 2.0 * be01, u2c, c2c);
+      two_sum(c1a, c1b, c1s1, ec1s1);
+      two_sum(c1c, c1d, c1s2, ec1s2);
+      two_sum(c1s1, c1s2, c1all, ec1all);
+      two_sum(u2a, u2b, m2a, em2a);
+      two_sum(u2c, c1all, m2b, em2b);
+      two_sum(m2a, m2b, t2, em2c);
+      t3 = 2.0 * (a.x * a.w + a.y * a.z + ae02 + b.x * b.w + b.y * b.z + be02) + ae11 + be11 + c2a + c2b + c2c + ec1s1 + ec1s2 + ec1all + em2a + em2b + em2c;
+    }
     return qs_renorm_fast(s0, t1, t2, t3);
   }
 
@@ -466,17 +464,18 @@ export const GLSL_CDS_CORE = `
   }
 
   vec4 qs_mul_f_presplit(vec4 a, vec3 ah, vec3 al, float b) {
-    float bh, bl;
+    float bh, bl, p0, e0, p1, e1, p2, e2, c1, ec1, err_ec1, c2, t1, t2 = 0.0, t3 = 0.0;
     split1(b, bh, bl);
-    float p0, e0, p1, e1, p2, e2;
     tp_fast(a.x, ah.x, al.x, b, bh, bl, p0, e0);
-    tp_fast(a.y, ah.y, al.y, b, bh, bl, p1, e1);
-    tp_fast(a.z, ah.z, al.z, b, bh, bl, p2, e2);
-    float t1, c1, ec1, err_ec1, t2, c2;
-    two_sum(p1, e0, t1, c1);
-    two_sum(e1, c1, ec1, err_ec1);
-    two_sum(p2, ec1, t2, c2);
-    float t3 = a.w * b + e2 + c2 + err_ec1;
+    t1 = a.y * b + e0;
+    if (u_precisionTier > 1) {
+      tp_fast(a.y, ah.y, al.y, b, bh, bl, p1, e1);
+      tp_fast(a.z, ah.z, al.z, b, bh, bl, p2, e2);
+      two_sum(p1, e0, t1, c1);
+      two_sum(e1, c1, ec1, err_ec1);
+      two_sum(p2, ec1, t2, c2);
+      t3 = a.w * b + e2 + c2 + err_ec1;
+    }
     return qs_renorm_fast(p0, t1, t2, t3);
   }
 
@@ -488,48 +487,41 @@ export const GLSL_CDS_CORE = `
 
   vec4 qs_rcp(vec4 b) {
     float yn = 1.0 / b.x;
+    if (u_precisionTier == 0) return vec4(yn, 0.0, 0.0, 0.0);
     vec3 bh, bl;
     split3(b.xyz, bh, bl);
-    float q0 = yn;
-    float q0h, q0l, p0, e0, p1, e1, p2, e2;
+    float q0 = yn, q0h, q0l, p0, e0, d0, q1, q2 = 0.0, q3 = 0.0;
     split1(q0, q0h, q0l);
     tp_fast(b.x, bh.x, bl.x, q0, q0h, q0l, p0, e0);
-    tp_fast(b.y, bh.y, bl.y, q0, q0h, q0l, p1, e1);
-    tp_fast(b.z, bh.z, bl.z, q0, q0h, q0l, p2, e2);
-    float t1, c1, ec1, err_ec1, t2, c2;
-    two_sum(p1, e0, t1, c1);
-    two_sum(e1, c1, ec1, err_ec1);
-    two_sum(p2, ec1, t2, c2);
-    float t3 = b.w * q0 + e2 + c2 + err_ec1;
-
-    float d0 = fence1(1.0 - p0);
-    float r0a, r1a, r1b, r2a, r0, rt1, r1, r2;
-    two_sum(d0, -t1, r0a, r1a);
-    two_sum(r1a, -t2, r1b, r2a);
-    float r2b = r2a - t3;
-    two_sum(r0a, r1b, r0, rt1);
-    two_sum(rt1, r2b, r1, r2);
-
-    float q1 = r0 * yn;
-    float q1h, q1l, g0, ge0, g1, ge1;
-    split1(q1, q1h, q1l);
-    tp_fast(b.x, bh.x, bl.x, q1, q1h, q1l, g0, ge0);
-    tp_fast(b.y, bh.y, bl.y, q1, q1h, q1l, g1, ge1);
-    float h0 = fence1(r0 - g0);
-    float s1, s1e, u0, u0e, r1_0a, r1_1a, r1_0, r1_1;
-    two_sum(r1, -g1, s1, s1e);
-    two_sum(h0, s1, u0, u0e);
-    two_sum(u0, -ge0, r1_0a, r1_1a);
-    float r1_1b = r1_1a + (r2 - b.z * q1 + s1e - ge1 + u0e);
-    two_sum(r1_0a, r1_1b, r1_0, r1_1);
-
-    float q2 = r1_0 * yn;
-    float q2h, q2l, m0, me0;
-    split1(q2, q2h, q2l);
-    tp_fast(b.x, bh.x, bl.x, q2, q2h, q2l, m0, me0);
-    float k0 = fence1(r1_0 - m0);
-    float r2_top = k0 + (r1_1 - b.y * q2 - me0);
-    float q3 = r2_top * yn;
+    d0 = fence1(1.0 - p0);
+    q1 = (d0 - e0 - b.y * q0) * yn;
+    if (u_precisionTier > 1) {
+      float p1, e1, p2, e2, t1, c1, ec1, err_ec1, t2, c2, t3, r0a, r1a, r1b, r2a, r0, rt1, r1, r2, q1h, q1l, g0, ge0, g1, ge1, h0, s1, s1e, u0, u0e, r1_0a, r1_1a, r1_0, r1_1, q2h, q2l, m0, me0, k0;
+      tp_fast(b.y, bh.y, bl.y, q0, q0h, q0l, p1, e1);
+      tp_fast(b.z, bh.z, bl.z, q0, q0h, q0l, p2, e2);
+      two_sum(p1, e0, t1, c1);
+      two_sum(e1, c1, ec1, err_ec1);
+      two_sum(p2, ec1, t2, c2);
+      t3 = b.w * q0 + e2 + c2 + err_ec1;
+      two_sum(d0, -t1, r0a, r1a);
+      two_sum(r1a, -t2, r1b, r2a);
+      two_sum(r0a, r1b, r0, rt1);
+      two_sum(rt1, r2a - t3, r1, r2);
+      q1 = r0 * yn;
+      split1(q1, q1h, q1l);
+      tp_fast(b.x, bh.x, bl.x, q1, q1h, q1l, g0, ge0);
+      tp_fast(b.y, bh.y, bl.y, q1, q1h, q1l, g1, ge1);
+      h0 = fence1(r0 - g0);
+      two_sum(r1, -g1, s1, s1e);
+      two_sum(h0, s1, u0, u0e);
+      two_sum(u0, -ge0, r1_0a, r1_1a);
+      two_sum(r1_0a, r1_1a + (r2 - b.z * q1 + s1e - ge1 + u0e), r1_0, r1_1);
+      q2 = r1_0 * yn;
+      split1(q2, q2h, q2l);
+      tp_fast(b.x, bh.x, bl.x, q2, q2h, q2l, m0, me0);
+      k0 = fence1(r1_0 - m0);
+      q3 = (k0 + (r1_1 - b.y * q2 - me0)) * yn;
+    }
     return qs_renorm_fast(q0, q1, q2, q3);
   }
 
@@ -537,38 +529,34 @@ export const GLSL_CDS_CORE = `
   vec4 qs_sqrt(vec4 a) {
     if (a.x <= 0.0) return vec4(0.0);
     float q0 = sqrt(a.x);
-    float inv2q0 = 0.5 / q0;
-    float q0h, q0l, p0, e0;
+    if (u_precisionTier == 0) return vec4(q0, 0.0, 0.0, 0.0);
+    float inv2q0 = 0.5 / q0, q0h, q0l, p0, e0, d0, q1, q2 = 0.0, q3 = 0.0;
     split1(q0, q0h, q0l);
     tp_fast(q0, q0h, q0l, q0, q0h, q0l, p0, e0);
-    float d0 = fence1(a.x - p0);
-    float u0, u0e, v0, v0e, r0, r1a, r1, r2a;
-    two_sum(d0, a.y, u0, u0e);
-    two_sum(u0, -e0, r0, r1a);
-    two_sum(u0e, a.z, v0, v0e);
-    two_sum(r1a, v0, r1, r2a);
-    float r2 = r2a + v0e + a.w;
-
-    float q1 = r0 * inv2q0;
-    float b0 = 2.0 * q0, b0h = 2.0 * q0h, b0l = 2.0 * q0l;
-    float q1h, q1l, m0, me0, s1, se1;
-    split1(q1, q1h, q1l);
-    tp_fast(b0, b0h, b0l, q1, q1h, q1l, m0, me0);
-    tp_fast(q1, q1h, q1l, q1, q1h, q1l, s1, se1);
-    float k0 = fence1(r0 - m0);
-    float w0, w0e, n0, n0e, r1_0, r1_1a;
-    two_sum(r1, -me0, w0, w0e);
-    two_sum(k0, w0, n0, n0e);
-    two_sum(n0, -s1, r1_0, r1_1a);
-    float r1_1 = r1_1a + (r2 + n0e + w0e - se1);
-
-    float q2 = r1_0 * inv2q0;
-    float q2h, q2l, g0, ge0;
-    split1(q2, q2h, q2l);
-    tp_fast(b0, b0h, b0l, q2, q2h, q2l, g0, ge0);
-    float h0 = fence1(r1_0 - g0);
-    float r2_top = h0 + (r1_1 - ge0 - 2.0 * q1 * q2);
-    float q3 = r2_top * inv2q0;
+    d0 = fence1(a.x - p0);
+    q1 = ((d0 + a.y) - e0) * inv2q0;
+    if (u_precisionTier > 1) {
+      float u0, u0e, v0, v0e, r0, r1a, r1, r2a, r2, b0 = 2.0 * q0, b0h = 2.0 * q0h, b0l = 2.0 * q0l, q1h, q1l, m0, me0, s1, se1, k0, w0, w0e, n0, n0e, r1_0, r1_1a, r1_1, q2h, q2l, g0, ge0, h0;
+      two_sum(d0, a.y, u0, u0e);
+      two_sum(u0, -e0, r0, r1a);
+      two_sum(u0e, a.z, v0, v0e);
+      two_sum(r1a, v0, r1, r2a);
+      r2 = r2a + v0e + a.w;
+      q1 = r0 * inv2q0;
+      split1(q1, q1h, q1l);
+      tp_fast(b0, b0h, b0l, q1, q1h, q1l, m0, me0);
+      tp_fast(q1, q1h, q1l, q1, q1h, q1l, s1, se1);
+      k0 = fence1(r0 - m0);
+      two_sum(r1, -me0, w0, w0e);
+      two_sum(k0, w0, n0, n0e);
+      two_sum(n0, -s1, r1_0, r1_1a);
+      r1_1 = r1_1a + (r2 + n0e + w0e - se1);
+      q2 = r1_0 * inv2q0;
+      split1(q2, q2h, q2l);
+      tp_fast(b0, b0h, b0l, q2, q2h, q2l, g0, ge0);
+      h0 = fence1(r1_0 - g0);
+      q3 = (h0 + (r1_1 - ge0 - 2.0 * q1 * q2)) * inv2q0;
+    }
     return qs_renorm_fast(q0, q1, q2, q3);
   }
 
@@ -578,6 +566,9 @@ export const GLSL_CDS_CORE = `
     uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
     float scale = uintBitsToFloat(expBits);
     float invScale = uintBitsToFloat(0x7F000000u - expBits);
+    if (u_precisionTier == 0) {
+      return vec4(length(vec2(x.x * invScale, y.x * invScale)) * scale, 0.0, 0.0, 0.0);
+    }
     vec4 xs = x * invScale;
     vec4 ys = y * invScale;
     return qs_sqrt(qs_sum_sq(xs, ys)) * scale;
@@ -588,19 +579,31 @@ export const GLSL_CDS_CORE = `
   cqs cds_scale(cqs z, float s) { return cqs(z.re * s, z.im * s); }
 
   cqs cds_add(cqs a, cqs b) {
+    if (u_precisionTier == 0) {
+      return cqs(vec4(a.re.x + b.re.x, 0.0, 0.0, 0.0), vec4(a.im.x + b.im.x, 0.0, 0.0, 0.0));
+    }
     return cqs(qs_add(a.re, b.re), qs_add(a.im, b.im));
   }
 
   cqs cds_sub(cqs a, cqs b) {
-    return cqs(qs_sub(a.re, b.re), qs_sub(a.im, b.im));
+    return cds_add(a, cds_neg(b));
   }
 
   cqs cds_add_f(cqs z, float a) {
+    if (u_precisionTier == 0) {
+      return cqs(vec4(a + z.re.x, 0.0, 0.0, 0.0), z.im);
+    }
     return cqs(qs_add_f(a, z.re), z.im);
   }
 
-  // Fused Single-Renorm Complex Multiplication (eliminates 4 intermediate qs_renorm_fast passes)
+  // Fused Single-Renorm Complex Multiplication (Certified Adaptive-Width: Tier 0 FP32 / Tier 1 DF48 / Tier 2 QS96)
   cqs cds_mul(cqs a, cqs b) {
+    if (u_precisionTier == 0) {
+      return cqs(
+        vec4(a.re.x * b.re.x - a.im.x * b.im.x, 0.0, 0.0, 0.0),
+        vec4(a.re.x * b.im.x + a.im.x * b.re.x, 0.0, 0.0, 0.0)
+      );
+    }
     vec3 arh, arl, aih, ail, brh, brl, bih, bil;
     split3(a.re.xyz, arh, arl);
     split3(a.im.xyz, aih, ail);
@@ -618,6 +621,12 @@ export const GLSL_CDS_CORE = `
     if (m == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
     uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
     float invScale = uintBitsToFloat(0x7F000000u - expBits);
+    if (u_precisionTier == 0) {
+      float brx = b.re.x * invScale;
+      float bix = b.im.x * invScale;
+      float invD0 = invScale / (brx * brx + bix * bix);
+      return cqs(vec4(brx * invD0, 0.0, 0.0, 0.0), vec4(-bix * invD0, 0.0, 0.0, 0.0));
+    }
     vec4 br = b.re * invScale;
     vec4 bi = b.im * invScale;
     vec3 brh, brl, bih, bil, dh, dl;
@@ -661,6 +670,12 @@ export const GLSL_CDS_CORE = `
   cqs cds_sqrt(cqs z) {
     vec4 r = qs_hypot(z.re, z.im);
     if (r.x == 0.0) return cqs(vec4(0.0), vec4(0.0));
+    if (u_precisionTier == 0) {
+      float re0 = sqrt(max(0.0, (r.x + z.re.x) * 0.5));
+      float im0 = sqrt(max(0.0, (r.x - z.re.x) * 0.5));
+      if (z.im.x < 0.0) im0 = -im0;
+      return cqs(vec4(re0, 0.0, 0.0, 0.0), vec4(im0, 0.0, 0.0, 0.0));
+    }
     vec4 re = qs_sqrt(qs_add(r, z.re) * 0.5);
     vec4 im = qs_sqrt(qs_sub(r, z.re) * 0.5);
     if (z.im.x < 0.0) im = -im;
@@ -675,9 +690,14 @@ export const GLSL_CDS_CORE = `
   }
 `;
 
-export const GLSL_QS_SINCOS = `
+const GLSL_QS_SINCOS = `
   // Law 71 & Law 74: Graded-Limb Pre-Split 96-Bit qs_sincos (tail2 at S13/S11, tail3 at S9/S7/S5, presplit4 at S3)
   void qs_sincos(vec4 x, out vec4 s, out vec4 c) {
+    if (u_precisionTier == 0) {
+      s = vec4(sin(x.x), 0.0, 0.0, 0.0);
+      c = vec4(cos(x.x), 0.0, 0.0, 0.0);
+      return;
+    }
     if (abs(x.x) <= 1.7763568e-15) {
       s = x;
       c = QS_ONE;
@@ -705,14 +725,22 @@ export const GLSL_QS_SINCOS = `
       vec4 u2 = qs_sq_presplit(u, uh, ul);
       split3(u2.xyz, uxh, uxl);
 
-      float s17_tail = 2.81145725e-15 + u2.x * (-8.22063525e-18 + 1.9572941e-20 * u2.x);
-      float ds15 = C_S15.y + u2.x * s17_tail;
-      float s15_0, s15_1;
-      two_sum(C_S15.x, ds15, s15_0, s15_1);
-      vec4 ps13 = qs_add_mul_tail2_presplit(C_S13, u2, uxh.x, uxl.x, vec4(s15_0, s15_1, 0.0, 0.0));
-      vec4 ps11 = qs_add_mul_tail2_presplit(C_S11, u2, uxh.x, uxl.x, ps13);
-      vec4 ps9  = qs_add_mul_tail3_presplit(C_S9,  u2, uxh.x, uxl.x, uxh.y, uxl.y, ps11);
-      vec4 ps7  = qs_add_mul_tail3_presplit(C_S7,  u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+      vec4 ps7;
+      if (u_precisionTier <= 1) {
+        float s9_t = 2.7557318844628753e-6 + u2.x * (-2.505210838544172e-8 + 1.60590438e-10 * u2.x);
+        float p7_0, p7_1;
+        two_sum(C_S7.x, C_S7.y + u2.x * s9_t, p7_0, p7_1);
+        ps7 = vec4(p7_0, p7_1, 0.0, 0.0);
+      } else {
+        float s17_tail = 2.81145725e-15 + u2.x * (-8.22063525e-18 + 1.9572941e-20 * u2.x);
+        float ds15 = C_S15.y + u2.x * s17_tail;
+        float s15_0, s15_1;
+        two_sum(C_S15.x, ds15, s15_0, s15_1);
+        vec4 ps13 = qs_add_mul_tail2_presplit(C_S13, u2, uxh.x, uxl.x, vec4(s15_0, s15_1, 0.0, 0.0));
+        vec4 ps11 = qs_add_mul_tail2_presplit(C_S11, u2, uxh.x, uxl.x, ps13);
+        vec4 ps9  = qs_add_mul_tail3_presplit(C_S9,  u2, uxh.x, uxl.x, uxh.y, uxl.y, ps11);
+        ps7       = qs_add_mul_tail3_presplit(C_S7,  u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+      }
       vec4 ps5  = qs_add_mul_presplit4(C_S5, u2, uxh, uxl, ps7);
       vec4 ps3  = qs_add_mul_presplit4(C_S3, u2, uxh, uxl, ps5);
       vec4 t_poly = qs_mul_presplit_lhs(u2, uxh, uxl, ps3);
@@ -734,7 +762,7 @@ export const GLSL_QS_SINCOS = `
   }
 `;
 
-export const GLSL_CDS_TRIG_EXP = `
+const GLSL_CDS_TRIG_EXP = `
   // Law 64 & Law 74: Graded-Limb Pre-Split Hyperbolic Core qs_sinh_cosh_unit (tail2 at E9, tail3 at E7/E5, presplit4 at E3)
   void qs_sinh_cosh_unit(vec4 r, out vec4 shr, out vec4 chm1) {
     if (abs(r.x) <= 1.7763568e-15) {
@@ -754,13 +782,21 @@ export const GLSL_CDS_TRIG_EXP = `
     vec4 u2 = qs_sq_presplit(u, uh, ul);
     split3(u2.xyz, uxh, uxl);
 
-    float e13_tail = 1.60590438e-10 + u2.x * (7.6471637e-13 + 2.81145725e-15 * u2.x);
-    float de11 = C_E11.y + u2.x * e13_tail;
-    float e11_0, e11_1;
-    two_sum(C_E11.x, de11, e11_0, e11_1);
-    vec4 ps9 = qs_add_mul_tail2_presplit(C_E9, u2, uxh.x, uxl.x, vec4(e11_0, e11_1, 0.0, 0.0));
-    vec4 ps7 = qs_add_mul_tail3_presplit(C_E7, u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
-    vec4 ps5 = qs_add_mul_presplit4(C_E5, u2, uxh, uxl, ps7);
+    vec4 ps5;
+    if (u_precisionTier <= 1) {
+      float e7_t = 1.9841270113829523e-4 + u2.x * (2.7557318844628753e-6 + 2.505210838544172e-8 * u2.x);
+      float p5_0, p5_1;
+      two_sum(C_E5.x, C_E5.y + u2.x * e7_t, p5_0, p5_1);
+      ps5 = vec4(p5_0, p5_1, 0.0, 0.0);
+    } else {
+      float e13_tail = 1.60590438e-10 + u2.x * (7.6471637e-13 + 2.81145725e-15 * u2.x);
+      float de11 = C_E11.y + u2.x * e13_tail;
+      float e11_0, e11_1;
+      two_sum(C_E11.x, de11, e11_0, e11_1);
+      vec4 ps9 = qs_add_mul_tail2_presplit(C_E9, u2, uxh.x, uxl.x, vec4(e11_0, e11_1, 0.0, 0.0));
+      vec4 ps7 = qs_add_mul_tail3_presplit(C_E7, u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+      ps5 = qs_add_mul_presplit4(C_E5, u2, uxh, uxl, ps7);
+    }
     vec4 ps3 = qs_add_mul_presplit4(C_E3, u2, uxh, uxl, ps5);
     vec4 t_poly = qs_mul_presplit_lhs(u2, uxh, uxl, ps3);
     vec4 shu = qs_add(u, qs_mul_presplit_lhs(u, uh, ul, t_poly));
@@ -786,6 +822,12 @@ export const GLSL_CDS_TRIG_EXP = `
       sh = vec4(x.x > 0.0 ? infv : -infv, 0.0, 0.0, 0.0);
       ch = vec4(infv, 0.0, 0.0, 0.0);
       ex = vec4(x.x > 0.0 ? infv : 0.0, 0.0, 0.0, 0.0);
+      return;
+    }
+    if (u_precisionTier == 0) {
+      sh = vec4(sinh(x.x), 0.0, 0.0, 0.0);
+      ch = vec4(cosh(x.x), 0.0, 0.0, 0.0);
+      ex = vec4(exp(x.x), 0.0, 0.0, 0.0);
       return;
     }
     float k = round(x.x * 1.4426950408889634);
@@ -827,10 +869,14 @@ export const GLSL_CDS_TRIG_EXP = `
     } else if (isSinPi) {
       float k = round(z.re.x);
       parity = (abs(k) < 16777216.0 && mod(abs(k), 2.0) == 1.0) ? -1.0 : 1.0;
-      arg = cqs(
-        qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, qs_add_f(-k, z.re)),
-        qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, z.im)
-      );
+      if (u_precisionTier == 0) {
+        arg = cqs(vec4((z.re.x - k) * PI, 0.0, 0.0, 0.0), vec4(z.im.x * PI, 0.0, 0.0, 0.0));
+      } else {
+        arg = cqs(
+          qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, qs_add_f(-k, z.re)),
+          qs_mul_presplit_lhs(QS_PI, QS_PI_H, QS_PI_L, z.im)
+        );
+      }
     }
     int baseOp = isSinPi ? 1 : ((opId == 5) ? 1 : ((opId == 6) ? 2 : ((opId == 7) ? 3 : opId)));
     if (baseOp == 3 && abs(arg.im.x) > 28.0) {
@@ -844,6 +890,33 @@ export const GLSL_CDS_TRIG_EXP = `
     vec4 sx, cx, shy, chy, ex;
     qs_sincos(arg.re, sx, cx);
     qs_sinh_cosh_exp(arg.im, shy, chy, ex);
+
+    if (u_precisionTier == 0) {
+      float rx, ry;
+      if (isExp) {
+        rx = ex.x * cx.x;
+        ry = ex.x * sx.x;
+      } else if (baseOp == 1) {
+        rx = sx.x * chy.x * parity;
+        ry = cx.x * shy.x * parity;
+      } else if (baseOp == 2) {
+        rx = cx.x * chy.x;
+        ry = -sx.x * shy.x;
+      } else {
+        float m0 = max(abs(cx.x), abs(shy.x));
+        if (m0 == 0.0) return cqs(vec4(1.0 / u_zero, 0.0, 0.0, 0.0), vec4(0.0));
+        float invM = 1.0 / m0;
+        float cxs0 = cx.x * invM;
+        float shys0 = shy.x * invM;
+        float invD0 = invM / (cxs0 * cxs0 + shys0 * shys0);
+        float b1_0 = cxs0 * invD0;
+        float b2_0 = shys0 * invD0;
+        if (baseOp == 3) { rx = sx.x * b1_0; ry = chy.x * b2_0; }
+        else             { rx = chy.x * b1_0; ry = sx.x * b2_0; }
+      }
+      if (opId == 5 || opId == 7) return cqs(vec4(ry, 0.0, 0.0, 0.0), vec4(-rx, 0.0, 0.0, 0.0));
+      return cqs(vec4(rx, 0.0, 0.0, 0.0), vec4(ry, 0.0, 0.0, 0.0));
+    }
 
     vec4 a1 = sx, b1 = chy, a2 = cx, b2 = shy;
     float s1 = parity, s2 = parity;
@@ -875,7 +948,7 @@ export const GLSL_CDS_TRIG_EXP = `
   }
 `;
 
-export const GLSL_CDS_LN_POW = `
+const GLSL_CDS_LN_POW = `
   // Law 74: Fast Scalar-Seeded 2-Limb u2 qs_exp_scalar for qs_ln (seed has limbs 1..3 == 0, |r0| <= 0.3466)
   vec4 qs_exp_scalar(float r0) {
     if (r0 == 0.0) return QS_ONE;
@@ -895,13 +968,21 @@ export const GLSL_CDS_LN_POW = `
     const vec4 C_E9  = vec4(2.7557318844628753e-6, 3.793571393238459e-14, 2.0273377e-21, -7.4508615e-29);
     const vec4 C_E11 = vec4(2.505210838544172e-8, 5.527079e-16, -2.8698508e-23, -8.704229e-31);
 
-    float e13_tail = 1.60590438e-10 + p0 * (7.6471637e-13 + 2.81145725e-15 * p0);
-    float de11 = C_E11.y + p0 * e13_tail;
-    float e11_0, e11_1;
-    two_sum(C_E11.x, de11, e11_0, e11_1);
-    vec4 ps9 = qs_add_mul_tail2_presplit(C_E9, u2, uxh.x, uxl.x, vec4(e11_0, e11_1, 0.0, 0.0));
-    vec4 ps7 = qs_add_mul_tail3_presplit(C_E7, u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
-    vec4 ps5 = qs_add_mul_presplit4(C_E5, u2, uxh, uxl, ps7);
+    vec4 ps5;
+    if (u_precisionTier <= 1) {
+      float e7_t = 1.9841270113829523e-4 + p0 * (2.7557318844628753e-6 + 2.505210838544172e-8 * p0);
+      float p5_0, p5_1;
+      two_sum(C_E5.x, C_E5.y + p0 * e7_t, p5_0, p5_1);
+      ps5 = vec4(p5_0, p5_1, 0.0, 0.0);
+    } else {
+      float e13_tail = 1.60590438e-10 + p0 * (7.6471637e-13 + 2.81145725e-15 * p0);
+      float de11 = C_E11.y + p0 * e13_tail;
+      float e11_0, e11_1;
+      two_sum(C_E11.x, de11, e11_0, e11_1);
+      vec4 ps9 = qs_add_mul_tail2_presplit(C_E9, u2, uxh.x, uxl.x, vec4(e11_0, e11_1, 0.0, 0.0));
+      vec4 ps7 = qs_add_mul_tail3_presplit(C_E7, u2, uxh.x, uxl.x, uxh.y, uxl.y, ps9);
+      ps5 = qs_add_mul_presplit4(C_E5, u2, uxh, uxl, ps7);
+    }
     vec4 ps3 = qs_add_mul_presplit4(C_E3, u2, uxh, uxl, ps5);
     vec4 t_poly = qs_mul_presplit_lhs(u2, uxh, uxl, ps3);
     vec4 shu = qs_add_f(u0, qs_mul_f(t_poly, u0));
@@ -916,6 +997,7 @@ export const GLSL_CDS_LN_POW = `
   // V2 Division-Free Scalar-Seeded 95-Bit qs_ln
   vec4 qs_ln(vec4 x) {
     if (x.x <= 0.0) return vec4(-1.0 / u_zero, 0.0, 0.0, 0.0);
+    if (u_precisionTier == 0) return vec4(log(x.x), 0.0, 0.0, 0.0);
     uint bits = floatBitsToUint(x.x);
     int exp2 = int((bits >> 23u) & 0xFFu) - 127;
     uint mantBits = (bits & 0x007FFFFFu) | 0x3F800000u;
@@ -931,14 +1013,19 @@ export const GLSL_CDS_LN_POW = `
     }
     vec4 em = qs_exp_scalar(-y0);
     vec4 w = qs_add_f(-1.0, qs_mul(m, em));
-    float w0h, w0l, p0, e0;
-    split1(w.x, w0h, w0l);
-    tp_fast(w.x, w0h, w0l, w.x, w0h, w0l, p0, e0);
-    float c3 = w.x * p0 * 0.3333333432674408;
-    float t1, t1e, w2_1, w2_2;
-    two_sum(-0.5 * e0, -w.x * w.y, t1, t1e);
-    two_sum(t1, c3, w2_1, w2_2);
-    vec4 corr = qs_add(w, vec4(-0.5 * p0, w2_1, w2_2 + t1e - w.x * w.z - 0.5 * w.y * w.y, 0.0));
+    vec4 corr;
+    if (u_precisionTier <= 1) {
+      corr = qs_add(w, vec4(-0.5 * w.x * w.x, 0.0, 0.0, 0.0));
+    } else {
+      float w0h, w0l, p0, e0;
+      split1(w.x, w0h, w0l);
+      tp_fast(w.x, w0h, w0l, w.x, w0h, w0l, p0, e0);
+      float c3 = w.x * p0 * 0.3333333432674408;
+      float t1, t1e, w2_1, w2_2;
+      two_sum(-0.5 * e0, -w.x * w.y, t1, t1e);
+      two_sum(t1, c3, w2_1, w2_2);
+      corr = qs_add(w, vec4(-0.5 * p0, w2_1, w2_2 + t1e - w.x * w.z - 0.5 * w.y * w.y, 0.0));
+    }
     vec4 lnM = qs_add_f(y0, corr);
     return (exp2 == 0) ? lnM : qs_add(lnM, qs_mul_f_presplit(QS_LN2, QS_LN2_H, QS_LN2_L, float(exp2)));
   }
@@ -947,6 +1034,7 @@ export const GLSL_CDS_LN_POW = `
   vec4 qs_atan2(vec4 y, vec4 x) {
     if (y.x == 0.0) return (x.x >= 0.0) ? vec4(0.0) : QS_PI;
     if (x.x == 0.0) return (y.x > 0.0) ? QS_PIO2 : -QS_PIO2;
+    if (u_precisionTier == 0) return vec4(atan(y.x, x.x), 0.0, 0.0, 0.0);
     float m = max(abs(x.x), abs(y.x));
     uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
     float invScale = uintBitsToFloat(0x7F000000u - expBits);
@@ -964,10 +1052,15 @@ export const GLSL_CDS_LN_POW = `
     vec4 v = qs_add_mul_pair_presplit(xs, xsh, xsl, c0, c0h, c0l, ys, ysh, ysl, s0, s0h, s0l);
 
     float yn = 1.0 / v.x;
+    float q0 = u.x * yn;
+    if (u_precisionTier == 1) {
+      float a1, a2;
+      two_sum(a0, q0, a1, a2);
+      return vec4(a1, a2, 0.0, 0.0);
+    }
     float v0h, v0l, v1h, v1l, q0h, q0l, p0, e0, p1, e1;
     split1(v.x, v0h, v0l);
     split1(v.y, v1h, v1l);
-    float q0 = u.x * yn;
     split1(q0, q0h, q0l);
     tp_fast(v.x, v0h, v0l, q0, q0h, q0l, p0, e0);
     tp_fast(v.y, v1h, v1l, q0, q0h, q0l, p1, e1);
@@ -997,6 +1090,12 @@ export const GLSL_CDS_LN_POW = `
     uint expBits = clamp(floatBitsToUint(m) & 0x7F800000u, 0x00800000u, 0x7E800000u);
     int exp2 = int((expBits >> 23u) & 0xFFu) - 127;
     float invScale = uintBitsToFloat(0x7F000000u - expBits);
+    if (u_precisionTier == 0) {
+      float xs0 = z.re.x * invScale;
+      float ys0 = z.im.x * invScale;
+      float ln0 = 0.5 * log(xs0 * xs0 + ys0 * ys0) + float(exp2) * 0.6931471824645996;
+      return cqs(vec4(ln0, 0.0, 0.0, 0.0), vec4(atan(z.im.x, z.re.x), 0.0, 0.0, 0.0));
+    }
     vec4 xs = z.re * invScale;
     vec4 ys = z.im * invScale;
     vec4 norm2 = qs_sum_sq(xs, ys);
@@ -1006,7 +1105,7 @@ export const GLSL_CDS_LN_POW = `
 `;
 
 // Pure-Arithmetic Special-Function Series Helpers (ZERO ln, ZERO exp, ZERO sincos calls -> zero IR explosion)
-export const GLSL_CDS_SPECIAL_ARITH = `
+const GLSL_CDS_SPECIAL_ARITH = `
   const vec4 QS_HALF_LN2PI_G = vec4(0.9189385175704956, 1.563136243269908e-8, -7.59732863278564e-16, 0.0);
   const vec4 QS_LNPI_G = vec4(1.1447298526763916, 3.3167379188546396e-8, -1.542566595456794e-15, 0.0);
   const vec4 LANCZOS_C[8] = vec4[8](
@@ -1022,6 +1121,18 @@ export const GLSL_CDS_SPECIAL_ARITH = `
 
   // Pure 8-term Lanczos arithmetic sum (zero transcendentals; callers feed result to the single cds_ln site)
   cqs cds_lanczos_sum(cqs z) {
+    if (u_precisionTier == 0) {
+      float im2_0 = z.im.x * z.im.x;
+      float sumRe0 = 0.99999999999980993;
+      float sumW0 = 0.0;
+      for (int k = 0; k < 8; k++) {
+        float dx0 = z.re.x + float(k);
+        float w0 = LANCZOS_C[k].x / (dx0 * dx0 + im2_0);
+        sumRe0 += w0 * dx0;
+        sumW0 += w0;
+      }
+      return cqs(vec4(sumRe0, 0.0, 0.0, 0.0), vec4(-z.im.x * sumW0, 0.0, 0.0, 0.0));
+    }
     vec4 im2 = qs_sq(z.im);
     vec4 sumRe = vec4(0.99999999999980993, 0.0, 0.0, 0.0);
     vec4 sumW = vec4(0.0);
@@ -1075,30 +1186,16 @@ const BC_UBO_BYTES = BC_UBO_SLOT_COUNT * 4;
 function buildBytecodeVmGLSL() {
     return `
     cqs eval_bytecode_vm(cqs z_in, cqs c_coord, int stepInCycle) {
-      cqs acc = z_in;
-      cqs zReg = z_in;
-      cqs s0 = cqs(vec4(0.0), vec4(0.0));
-      cqs s1 = s0; cqs s2 = s0; cqs s3 = s0;
-      cqs s4 = s0; cqs s5 = s0; cqs s6 = s0; cqs s7 = s0;
-      int sp = 0;
-      int hasAcc = 0;
-      int isBc = u_bcMeta.y;
-      int startStage = (stepInCycle == 0) ? 0 : u_numInnerStages;
-      int totalIters = (isBc == 1) ? min(u_bcMeta.x, ${BC_LIMITS.MAX_OPS}) : (u_numInnerStages - startStage + 1);
-      int pcLim = totalIters + int(u_zero);
+      cqs acc = z_in, zReg = z_in, s0 = cqs(vec4(0.0), vec4(0.0)), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+      int sp = 0, hasAcc = 0, isBc = u_bcMeta.y,
+          startStage = (stepInCycle == 0) ? 0 : u_numInnerStages,
+          totalIters = (isBc == 1) ? min(u_bcMeta.x, ${BC_LIMITS.MAX_OPS}) : (u_numInnerStages - startStage + 1),
+          vmLim = totalIters + int(u_zero);
 
-      for (int pc = 0; pc < pcLim; pc++) {
-        int callStageOp = 0;
-        int callStageCount = 1;
-        int callPowInt = 1;
-        int postLnMode = 0;
-        cqs stageAux = cqs(vec4(0.0), vec4(0.0));
-        bool doRcp = false;
-        bool doMul = false;
-        bool doAdd = false;
-        cqs mulLhs = acc;
-        cqs addLhs = acc;
-        cqs addRhs = acc;
+      for (int pc = 0; pc < vmLim; pc++) {
+        int callStageOp = 0, callStageCount = 1, callPowInt = 1, postLnMode = 0;
+        bool doRcp = false, doMul = false, doAdd = false;
+        cqs aux = cqs(vec4(0.0), vec4(0.0));
 
         if (isBc == 0) {
           int s = startStage + pc;
@@ -1111,158 +1208,109 @@ function buildBytecodeVmGLSL() {
           int op = inst.x;
           int arg = inst.y;
 
-          if (op == ${BC_OP.PUSH_Z} || op == ${BC_OP.PUSH_C} || op == ${BC_OP.PUSH_CONST} || op == ${BC_OP.PUSH_Z_REG} || op == ${BC_OP.DUP}) {
+          if (op >= ${BC_OP.SIN} && op <= ${BC_OP.LOGGAMMA}) {
+            callStageOp = op;
+          } else if (op >= ${BC_OP.PUSH_Z} && op <= ${BC_OP.DUP}) {
             if (hasAcc == 1) {
-              if (sp == 0) s0 = acc;
-              else if (sp == 1) s1 = acc;
-              else if (sp == 2) s2 = acc;
-              else if (sp == 3) s3 = acc;
-              else if (sp == 4) s4 = acc;
-              else if (sp == 5) s5 = acc;
-              else if (sp == 6) s6 = acc;
-              else s7 = acc;
+              switch (sp) {
+                case 0: s0 = acc; break; case 1: s1 = acc; break; case 2: s2 = acc; break; case 3: s3 = acc; break;
+                case 4: s4 = acc; break; case 5: s5 = acc; break; case 6: s6 = acc; break; default: s7 = acc; break;
+              }
               sp++;
             }
-            if (op == ${BC_OP.PUSH_Z}) {
-              acc = z_in;
-            } else if (op == ${BC_OP.PUSH_C}) {
-              acc = c_coord;
-            } else if (op == ${BC_OP.PUSH_Z_REG}) {
-              acc = zReg;
-            } else if (op == ${BC_OP.PUSH_CONST}) {
+            if (op == ${BC_OP.PUSH_Z}) acc = z_in;
+            else if (op == ${BC_OP.PUSH_C}) acc = c_coord;
+            else if (op == ${BC_OP.PUSH_Z_REG}) acc = zReg;
+            else if (op == ${BC_OP.PUSH_CONST}) {
               int ci = clamp(arg, 0, ${BC_LIMITS.MAX_CONSTS - 1});
               acc = cqs(u_bcConstRe[ci], u_bcConstIm[ci]);
             }
             hasAcc = 1;
-          } else if (op == ${BC_OP.SWAP}) {
-            cqs tmp = acc;
-            int topIdx = sp - 1;
-            if (topIdx == 0) { acc = s0; s0 = tmp; }
-            else if (topIdx == 1) { acc = s1; s1 = tmp; }
-            else if (topIdx == 2) { acc = s2; s2 = tmp; }
-            else if (topIdx == 3) { acc = s3; s3 = tmp; }
-            else if (topIdx == 4) { acc = s4; s4 = tmp; }
-            else if (topIdx == 5) { acc = s5; s5 = tmp; }
-            else if (topIdx == 6) { acc = s6; s6 = tmp; }
-            else { acc = s7; s7 = tmp; }
-          } else if (op == ${BC_OP.STORE_Z_REG}) {
-            zReg = acc;
-            if (sp > 0) {
-              sp--;
-              if (sp == 0) acc = s0;
-              else if (sp == 1) acc = s1;
-              else if (sp == 2) acc = s2;
-              else if (sp == 3) acc = s3;
-              else if (sp == 4) acc = s4;
-              else if (sp == 5) acc = s5;
-              else if (sp == 6) acc = s6;
-              else acc = s7;
-            } else {
-              hasAcc = 0;
-            }
-          } else if (op == ${BC_OP.ADD} || op == ${BC_OP.SUB} || op == ${BC_OP.MUL} || op == ${BC_OP.MUL_POW} || op == ${BC_OP.DIV} || op == ${BC_OP.BESSEL_SERIES}) {
+          } else if (op >= ${BC_OP.ADD} && op <= ${BC_OP.BESSEL_SERIES}) {
             sp--;
             cqs lhs = s0;
-            if (sp == 1) lhs = s1;
-            else if (sp == 2) lhs = s2;
-            else if (sp == 3) lhs = s3;
-            else if (sp == 4) lhs = s4;
-            else if (sp == 5) lhs = s5;
-            else if (sp == 6) lhs = s6;
-            else if (sp == 7) lhs = s7;
+            switch (sp) {
+              case 1: lhs = s1; break; case 2: lhs = s2; break; case 3: lhs = s3; break;
+              case 4: lhs = s4; break; case 5: lhs = s5; break; case 6: lhs = s6; break; case 7: lhs = s7; break;
+            }
             if (op == ${BC_OP.ADD}) {
-              doAdd = true; addLhs = lhs; addRhs = acc;
+              doAdd = true; aux = lhs;
             } else if (op == ${BC_OP.SUB}) {
-              doAdd = true; addLhs = lhs; addRhs = cds_neg(acc);
+              doAdd = true; aux = lhs; acc = cds_neg(acc);
             } else if (op == ${BC_OP.MUL} || op == ${BC_OP.MUL_POW}) {
               if (op == ${BC_OP.MUL_POW} && lhs.re.x < -1e30 && lhs.im.x == 0.0) {
                 if (acc.re.x > 0.0) acc = cqs(vec4(-100.0, 0.0, 0.0, 0.0), vec4(0.0));
                 else if (acc.re.x == 0.0 && acc.im.x == 0.0) acc = cqs(vec4(0.0), vec4(0.0));
                 else acc = cqs(vec4(100.0, 0.0, 0.0, 0.0), vec4(0.0));
               } else {
-                doMul = true; mulLhs = lhs;
+                doMul = true; aux = lhs;
               }
             } else if (op == ${BC_OP.DIV}) {
-              doRcp = true; doMul = true; mulLhs = lhs;
+              doRcp = true; doMul = true; aux = lhs;
             } else {
-              stageAux = acc;
+              aux = acc;
               acc = lhs;
               callStageOp = 19;
             }
-          } else if (op == ${BC_OP.NEG}) {
-            acc = cds_neg(acc);
-          } else if (op == ${BC_OP.SQ}) {
-            doMul = true; mulLhs = acc;
-          } else if (op == ${BC_OP.RCP}) {
-            doRcp = true;
-          } else if (op == ${BC_OP.POW_INT}) {
-            callPowInt = arg;
-          } else if (op == ${BC_OP.SIN}) {
-            callStageOp = 1;
-          } else if (op == ${BC_OP.COS}) {
-            callStageOp = 2;
-          } else if (op == ${BC_OP.TAN}) {
-            callStageOp = 3;
-          } else if (op == ${BC_OP.SEC}) {
-            callStageOp = 4;
-          } else if (op == ${BC_OP.SINH}) {
-            callStageOp = 5;
-          } else if (op == ${BC_OP.COSH}) {
-            callStageOp = 6;
-          } else if (op == ${BC_OP.TANH}) {
-            callStageOp = 7;
-          } else if (op == ${BC_OP.EXP}) {
-            callStageOp = 8;
-          } else if (op == ${BC_OP.LN}) {
-            callStageOp = 9;
-          } else if (op == ${BC_OP.LN_BRANCH}) {
-            callStageOp = 9;
-            postLnMode = 1;
-          } else if (op == ${BC_OP.ARG}) {
-            callStageOp = 9;
-            postLnMode = 2;
-          } else if (op == ${BC_OP.ASIN}) {
-            callStageOp = 10;
-          } else if (op == ${BC_OP.ATAN}) {
-            callStageOp = 11;
-          } else if (op == ${BC_OP.SQRT}) {
-            callStageOp = 12;
-          } else if (op == ${BC_OP.CONJ}) {
-            callStageOp = 13;
-          } else if (op == ${BC_OP.ZETA}) {
-            callStageOp = 14;
-          } else if (op == ${BC_OP.ZETA_AC}) {
-            callStageOp = 15;
-          } else if (op == ${BC_OP.GAMMA}) {
-            callStageOp = 16;
-          } else if (op == ${BC_OP.LOGGAMMA}) {
-            callStageOp = 17;
-          } else if (op == ${BC_OP.ABS}) {
-            acc = cqs(qs_hypot(acc.re, acc.im), vec4(0.0));
-          } else if (op == ${BC_OP.RE}) {
-            acc = cqs(acc.re, vec4(0.0));
-          } else if (op == ${BC_OP.IM}) {
-            acc = cqs(acc.im, vec4(0.0));
-          } else if (op == ${BC_OP.POLYNOMIAL} || op == ${BC_OP.TAYLOR}) {
-            int hOrd = clamp(int(u_hornerMeta.z), 0, ${BC_LIMITS.MAX_TAYLOR_ORDER});
-            cqs dz = acc;
-            if (u_hornerMeta.w > 0.5) {
-              dz = cds_add(acc, cds_neg(cqs(u_hornerCenterRe, u_hornerCenterIm)));
+          } else {
+            switch (op) {
+              case ${BC_OP.SWAP}: {
+                cqs tmp = acc;
+                switch (sp - 1) {
+                  case 0: acc = s0; s0 = tmp; break; case 1: acc = s1; s1 = tmp; break;
+                  case 2: acc = s2; s2 = tmp; break; case 3: acc = s3; s3 = tmp; break;
+                  case 4: acc = s4; s4 = tmp; break; case 5: acc = s5; s5 = tmp; break;
+                  case 6: acc = s6; s6 = tmp; break; default: acc = s7; s7 = tmp; break;
+                }
+                break;
+              }
+              case ${BC_OP.STORE_Z_REG}:
+                zReg = acc;
+                if (sp > 0) {
+                  sp--;
+                  switch (sp) {
+                    case 0: acc = s0; break; case 1: acc = s1; break; case 2: acc = s2; break; case 3: acc = s3; break;
+                    case 4: acc = s4; break; case 5: acc = s5; break; case 6: acc = s6; break; default: acc = s7; break;
+                  }
+                } else {
+                  hasAcc = 0;
+                }
+                break;
+              case ${BC_OP.NEG}: acc = cds_neg(acc); break;
+              case ${BC_OP.SQ}: doMul = true; aux = acc; break;
+              case ${BC_OP.RCP}: doRcp = true; break;
+              case ${BC_OP.POW_INT}: callPowInt = arg; break;
+              case ${BC_OP.LN_BRANCH}: callStageOp = 9; postLnMode = 1; break;
+              case ${BC_OP.ARG}: callStageOp = 9; postLnMode = 2; break;
+              case ${BC_OP.ABS}: acc = cqs(qs_hypot(acc.re, acc.im), vec4(0.0)); break;
+              case ${BC_OP.RE}: acc = cqs(acc.re, vec4(0.0)); break;
+              case ${BC_OP.IM}: acc = cqs(acc.im, vec4(0.0)); break;
+              case ${BC_OP.POLYNOMIAL}:
+              case ${BC_OP.TAYLOR}: {
+                int hOrd = clamp(int(u_hornerMeta.z), 0, ${BC_LIMITS.MAX_TAYLOR_ORDER});
+                cqs hOrig = acc;
+                cqs hDz = acc;
+                if (u_hornerMeta.w > 0.5) {
+                  hDz = cds_sub(acc, cqs(u_hornerCenterRe, u_hornerCenterIm));
+                }
+                cqs hAcc = cqs(u_hornerCoeffRe[hOrd], u_hornerCoeffIm[hOrd]);
+                int hLim = hOrd + int(u_zero);
+                for (int hk = 0; hk < hLim; hk++) {
+                  int idx = hOrd - 1 - hk;
+                  hAcc = cds_add(cds_mul(hAcc, hDz), cqs(u_hornerCoeffRe[idx], u_hornerCoeffIm[idx]));
+                }
+                if (u_hornerMeta.y > 0.5) {
+                  hAcc = cds_mask_radius(hAcc, hOrig, u_hornerCenterRe.x, u_hornerCenterIm.x, u_hornerMeta.x);
+                }
+                acc = hAcc;
+                break;
+              }
             }
-            cqs hAcc = cqs(u_hornerCoeffRe[hOrd], u_hornerCoeffIm[hOrd]);
-            int kStart = hOrd - 1 + int(u_zero);
-            for (int k = kStart; k >= 0; k--) {
-              hAcc = cds_add(cds_mul(hAcc, dz), cqs(u_hornerCoeffRe[k], u_hornerCoeffIm[k]));
-            }
-            if (u_hornerMeta.y > 0.5) {
-              hAcc = cds_mask_radius(hAcc, acc, u_hornerCenterRe.x, u_hornerCenterIm.x, u_hornerMeta.x);
-            }
-            acc = hAcc;
           }
         }
 
         if (callStageOp > 0) {
-          acc = cds_stage_chain_vm(callStageOp, acc, stageAux, callStageCount);
+          acc = cds_stage_chain_vm(callStageOp, acc, aux, callStageCount);
           if (postLnMode == 1) {
             float a0 = acc.im.x;
             float sh = 0.0;
@@ -1278,8 +1326,8 @@ function buildBytecodeVmGLSL() {
         if (callPowInt != 1) {
           acc = cds_pow_int_pos(acc, abs(callPowInt));
         }
-        if (doMul) acc = cds_mul(mulLhs, acc);
-        if (doAdd) acc = cds_add(addLhs, addRhs);
+        if (doMul) acc = cds_mul(aux, acc);
+        if (doAdd) acc = cds_add(aux, acc);
       }
       return acc;
     }`;
@@ -1564,7 +1612,8 @@ export function buildUniversalComputeShader() {
             r2 = aRes;
             float tm = max(abs(r1.re.x), abs(r1.im.x));
             float sm = max(1.0, max(abs(r2.re.x), abs(r2.im.x)));
-            if (tm <= 1e-29 * sm) return r2;
+            float bTol = (u_precisionTier == 0) ? 1e-8 : ((u_precisionTier == 1) ? 1e-15 : 1e-29);
+            if (tm <= bTol * sm) return r2;
             if (bK >= 96) return cqs(vec4(0.0 / u_zero), vec4(0.0 / u_zero));
             bK++;
             bSub = 0;
@@ -1596,8 +1645,12 @@ export function buildUniversalComputeShader() {
 
     const baseBody = `return eval_bytecode_vm(z, c_coord, stepInCycle);`;
 
-    const evalBody = `float h = 0.0000152587890625 * max(1.0, max(abs(c_coord.re.x), abs(c_coord.im.x)));
-      float inv2h = 0.5 / h;
+    const evalBody = `float h = 0.0;
+      float inv2h = 0.0;
+      if (u_bcMeta.z == 1) {
+        h = 0.0000152587890625 * max(1.0, max(abs(c_coord.re.x), abs(c_coord.im.x)));
+        inv2h = 0.5 / h;
+      }
       cqs wp = cqs(vec4(0.0), vec4(0.0));
       int dLim = 1 + u_bcMeta.z + int(u_zero);
       for (int d = 0; d < dLim; d++) {
@@ -1664,6 +1717,7 @@ export function buildUniversalComputeShader() {
     uniform vec4 u_chainSeedReQS;
     uniform vec4 u_chainSeedImQS;
     uniform float u_branchCutAngle;
+    uniform int u_canMirrorTag;
 
     ${GLSL_CDS_CORE}
     ${GLSL_QS_SINCOS}
@@ -1686,32 +1740,34 @@ export function buildUniversalComputeShader() {
       if (u_passIndex > 0) {
         ivec2 px = ivec2(gl_FragCoord.xy);
         w = cqs(texelFetch(u_prevRe, px, 0), texelFetch(u_prevIm, px, 0));
-        // Law 60: Unified Cross-Pass Settled Sentinel (1e30 in limb 3, ignored by FS_DISPLAY's 2-limb domain_metrics).
+        // Law 60: Unified Cross-Pass Settled Sentinel (1e30 = settled in 1 FBO, 2e30 = mirrored in both ping-pong FBOs for Hardware Early-Stencil culling).
         // Checked BEFORE any coordinate math so settled pixels exit in 1 texture fetch.
-        if (w.re.w == 1e30) {
-          outRe = w.re;
+        if (w.re.w >= 1e30) {
+          outRe = vec4(w.re.xyz, (u_canMirrorTag == 1) ? 2e30 : 1e30);
           outIm = w.im;
           return;
         }
-        if (u_bcMeta.w == 1) {
-          vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
+      }
+      if (u_passIndex == 0 || u_bcMeta.w == 1) {
+        vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
+        if (u_precisionTier == 0) {
+          c_coord = cqs(
+            vec4(u_centerReQS.x + u_scaleQS.x * (uv.x * 2.0), 0.0, 0.0, 0.0),
+            vec4(u_centerImQS.x + u_scaleQS.x * (uv.y * 2.0), 0.0, 0.0, 0.0)
+          );
+        } else {
           vec3 scH, scL;
           split3(u_scaleQS.xyz, scH, scL);
           vec4 dx = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.x * 2.0);
           vec4 dy = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.y * 2.0);
           c_coord = cqs(qs_add(u_centerReQS, dx), qs_add(u_centerImQS, dy));
         }
-      } else {
-        vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
-        vec3 scH, scL;
-        split3(u_scaleQS.xyz, scH, scL);
-        vec4 dx = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.x * 2.0);
-        vec4 dy = qs_mul_f_presplit(u_scaleQS, scH, scL, uv.y * 2.0);
-        c_coord = cqs(qs_add(u_centerReQS, dx), qs_add(u_centerImQS, dy));
-        if (u_useChainSeed == 1) {
-          w = cqs(u_chainSeedReQS, u_chainSeedImQS);
-        } else {
-          w = c_coord;
+        if (u_passIndex == 0) {
+          if (u_useChainSeed == 1) {
+            w = cqs(u_chainSeedReQS, u_chainSeedImQS);
+          } else {
+            w = c_coord;
+          }
         }
       }
 
@@ -1721,7 +1777,6 @@ export function buildUniversalComputeShader() {
         if (cds_invalid(w)) break;
         int globalStep = u_completedSteps + i;
         int stepInCycle = (u_outerChainCount > 1) ? (globalStep % u_outerChainCount) : 0;
-        float mag2 = w.re.x * w.re.x + w.im.x * w.im.x;
         int efStep = derivChain ? 0 : stepInCycle;
         int efCount = derivChain ? u_totalSteps : 1;
         cqs wNext = eval_full(w, c_coord, efStep, efCount);
@@ -1740,7 +1795,8 @@ export function buildUniversalComputeShader() {
           float mag2Next = wNext.re.x * wNext.re.x + wNext.im.x * wNext.im.x;
           if (cds_invalid(wNext) || mag2Next > 65536.0) {
             float stepNum = float(globalStep + 1);
-            float safeMag2 = cds_invalid(wNext) ? max(mag2 * mag2, 65536.001) : max(mag2Next, 65536.001);
+            float prevMag2 = w.re.x * w.re.x + w.im.x * w.im.x;
+            float safeMag2 = cds_invalid(wNext) ? max(prevMag2 * prevMag2, 65536.001) : max(mag2Next, 65536.001);
             float log2Zn = 0.5 * log2(safeMag2);
             float nu = max(0.0, stepNum + 4.0 - log2(max(1.0, log2Zn)));
             float phaseTurn = fract(0.22 * log2(nu + 1.0));
@@ -1795,6 +1851,16 @@ export const GLSL_DISPLAY_CORE = `
   ${GLSL_CDS_LN_POW}
 `;
 
+// Hardware Early-Stencil Settled-Pixel Marker (writes stencil=1 into stencil-only FBO for mirrored 2e30 pixels)
+export const FS_STENCIL_MARK = `#version 300 es
+  precision highp float;
+  precision highp int;
+  uniform sampler2D u_stateReTex;
+  void main() {
+    if (texelFetch(u_stateReTex, ivec2(gl_FragCoord.xy), 0).w < 1.5e30) discard;
+  }
+`;
+
 // Law 55, Law 56, Law 70 & Law 77: Single Unified Domain Coloring Display Shader with Cauchy-Riemann Differential SSAA
 export const FS_DISPLAY = `#version 300 es
   precision highp float;
@@ -1822,21 +1888,22 @@ export const FS_DISPLAY = `#version 300 es
   }
 
   cqs sanitize_settled(cqs w) {
-    float rw3 = (w.re.w == 1e30) ? 0.0 : w.re.w;
+    float rw3 = (w.re.w >= 1e30) ? 0.0 : w.re.w;
     return cqs(vec4(w.re.xyz, rw3), w.im);
   }
 
   // Law 54 & Law 55: 96-Bit 4-Limb Exponent-Scaled Display Metrics with Sub-Ring Exact Distance
   void domain_metrics(cqs wRaw, out float normPhase, out float fracMag, out float log2Mag, out float magApprox, out float distToRing, out float distToRay) {
-    if (u_recurrenceMode > 0 && wRaw.re.w != 1e30) {
-      if (u_recurrenceMode == 2 && (wRaw.re.x != 0.0 || wRaw.im.x != 0.0)) {
+    if (u_recurrenceMode > 0) {
+      if (wRaw.re.w >= 1e30 || (u_recurrenceMode == 2 && (wRaw.re.x != 0.0 || wRaw.im.x != 0.0))) {
         float phase = atan(wRaw.im.x, wRaw.re.x);
         normPhase = fract((phase + PI) / TAU);
         fracMag = 0.5;
         log2Mag = 2.5;
         magApprox = 5.6568542;
         distToRing = 0.5;
-        distToRay = 0.5;
+        float np12 = normPhase * 12.0;
+        distToRay = (wRaw.re.w >= 1e30) ? min(0.5, abs(np12 - round(np12))) : 0.5;
         return;
       }
       normPhase = 0.0;
@@ -1890,9 +1957,9 @@ export const FS_DISPLAY = `#version 300 es
 
     vec3 col = lut(normPhase);
 
-    if (u_showModulus == 1) {
-      float nyquistFade = 1.0 - smoothstep(0.20, 0.48, fwMod);
-      float ringLine = 1.0 - (1.0 - smoothstep(0.0, 1.35, distToRing / max(fwMod, 1e-30))) * nyquistFade;
+    if (u_showModulus == 1 && u_recurrenceMode == 0) {
+      float nyquistFade = 1.0 - smoothstep(0.24, 0.52, fwMod);
+      float ringLine = 1.0 - (1.0 - smoothstep(0.0, 1.15, distToRing / max(fwMod, 1e-30))) * nyquistFade;
 
       float octaveSaw = fracMag - 0.5;
       float harmonicWave = sin(TAU * fracMag);
@@ -1900,9 +1967,9 @@ export const FS_DISPLAY = `#version 300 es
       col *= mix(1.0, 0.62, 1.0 - ringLine) * bandShade;
     }
 
-    if (u_showPhase == 1) {
-      float nyquistFadeP = 1.0 - smoothstep(0.20, 0.48, fwPhase);
-      float rayLine = 1.0 - (1.0 - smoothstep(0.0, 1.35, distToRay / max(fwPhase, 1e-30))) * nyquistFadeP;
+    if (u_showPhase == 1 && u_recurrenceMode == 0) {
+      float nyquistFadeP = 1.0 - smoothstep(0.24, 0.52, fwPhase);
+      float rayLine = 1.0 - (1.0 - smoothstep(0.0, 1.15, distToRay / max(fwPhase, 1e-30))) * nyquistFadeP;
       col *= mix(1.0, 0.68, 1.0 - rayLine);
     }
 
@@ -1921,9 +1988,7 @@ export const FS_DISPLAY = `#version 300 es
     return shade_from_metrics(normPhase, fracMag, log2Mag, magApprox, distToRing, distToRay, fwMod, fwPhase);
   }
 
-  // Law 77: Cauchy-Riemann Complex Logarithm Differential SSAA Tap Evaluator
-  // Evaluates secondary SSAA taps from the 96-bit primary anchor (w00) + complex log differential
-  // ln(w_tap) = ln(w00) + ln(1 + dw / w00), eliminating 3 to 4 redundant 96-bit qs_atan2 + qs_ln calls per pixel.
+  // Law 77: Guarded Cauchy-Riemann Complex Logarithm Differential SSAA Tap Evaluator
   vec3 shade_domain_tap_cr(
     cqs wTapRaw,
     cqs w00s,
@@ -1940,7 +2005,7 @@ export const FS_DISPLAY = `#version 300 es
     if (cds_invalid(wTapRaw)) {
       return vec3(0.95, 0.94, 0.91);
     }
-    if (u_recurrenceMode > 0 && wTapRaw.re.w != 1e30) {
+    if (u_recurrenceMode > 0) {
       return shade_domain_point(wTapRaw, fwMod, fwPhase);
     }
     cqs wTap = sanitize_settled(wTapRaw);
@@ -1950,6 +2015,9 @@ export const FS_DISPLAY = `#version 300 es
     float dv = dImQS.x + dImQS.y;
     float a = (du * u0 + dv * v0) * invNorm0;
     float b = (dv * u0 - du * v0) * invNorm0;
+    if (a * a + b * b > 0.04) {
+      return shade_domain_point(wTapRaw, fwMod, fwPhase);
+    }
     float dlnMag = a - 0.5 * (a * a - b * b) + 0.33333333 * a * (a * a - 3.0 * b * b);
     float dArg = b * (1.0 - a + a * a - 0.33333333 * b * b);
     float dLog2 = dlnMag * 1.4426950408889634;
@@ -1971,94 +2039,122 @@ export const FS_DISPLAY = `#version 300 es
     return cqs(texelFetch(u_stateReTex, cpx, 0), texelFetch(u_stateImTex, cpx, 0));
   }
 
-  // Law 70 & Law 77: Sub-Pixel Jacobian Ring Sharpness & Cauchy-Riemann Differential SSAA
+  // Exact 2D Area-Integrated Full-Footprint SSAA Resolve + Symmetric Sub-Pixel Jacobian
   vec3 shade_domain_ssaa(vec2 fragxy) {
     vec2 ratio = u_fboResolution / u_resolution;
-    bool isExtremeSsaa = (u_ssaa > 2.1 && ratio.x > 2.1);
-    vec2 fboCoord = isExtremeSsaa ? (fragxy * ratio) : (fragxy * ratio - vec2(0.5));
-    ivec2 p00 = ivec2(floor(fboCoord));
-    vec2 f = isExtremeSsaa ? vec2(0.5) : fract(fboCoord);
+    vec2 fboMin = (fragxy - vec2(0.5)) * ratio;
+    vec2 fboMax = (fragxy + vec2(0.5)) * ratio;
+    ivec2 pMin = ivec2(floor(fboMin));
+    ivec2 pMax = min(pMin + ivec2(3), max(pMin, ivec2(ceil(fboMax)) - ivec2(1)));
+    ivec2 pCenter = clamp(ivec2(floor(fragxy * ratio)), pMin, pMax);
 
-    cqs w00 = fetch_state_clamped(p00);
-    cqs w10 = fetch_state_clamped(p00 + ivec2(1, 0));
-    cqs w01 = fetch_state_clamped(p00 + ivec2(0, 1));
-
+    cqs w00 = fetch_state_clamped(pCenter);
     bool inv00 = cds_invalid(w00);
-    bool inv10 = cds_invalid(w10);
-    bool inv01 = cds_invalid(w01);
 
-    cqs w00s = sanitize_settled(w00);
-    cqs w10s = w00s;
-    if (!inv10) w10s = sanitize_settled(w10);
-    cqs w01s = w00s;
-    if (!inv01) w01s = sanitize_settled(w01);
+    float fwMod = 0.5;
+    float fwPhase = 0.5;
+    float dLnW = 1.0;
+    float m0 = 0.0;
+    float invScale0 = 1.0;
+    float u0 = 0.0;
+    float v0 = 0.0;
+    float invNorm0 = 1.0;
+    cqs w00s = cqs(vec4(0.0), vec4(0.0));
+    bool canEarlySkip = false;
 
-    float m0 = max(abs(w00s.re.x), abs(w00s.im.x));
-    float invScale0 = (m0 > 0.0)
-      ? uintBitsToFloat(0x7F000000u - clamp(floatBitsToUint(m0) & 0x7F800000u, 0x00800000u, 0x7E800000u))
-      : 1.0;
+    if (u_recurrenceMode == 0 && !inv00) {
+      cqs w10 = fetch_state_clamped(pCenter + ivec2(1, 0));
+      cqs w01 = fetch_state_clamped(pCenter + ivec2(0, 1));
+      cqs wm10 = fetch_state_clamped(pCenter + ivec2(-1, 0));
+      cqs w0m1 = fetch_state_clamped(pCenter + ivec2(0, -1));
+      bool inv10 = cds_invalid(w10);
+      bool inv01 = cds_invalid(w01);
+      bool invM10 = cds_invalid(wm10);
+      bool inv0M1 = cds_invalid(w0m1);
 
-    vec4 dwReX = qs_sub(w10s.re * invScale0, w00s.re * invScale0);
-    vec4 dwImX = qs_sub(w10s.im * invScale0, w00s.im * invScale0);
-    vec4 dwReY = qs_sub(w01s.re * invScale0, w00s.re * invScale0);
-    vec4 dwImY = qs_sub(w01s.im * invScale0, w00s.im * invScale0);
-    float dWx = length(vec2(dwReX.x + dwReX.y, dwImX.x + dwImX.y));
-    float dWy = length(vec2(dwReY.x + dwReY.y, dwImY.x + dwImY.y));
-    float u0 = (w00s.re.x + w00s.re.y) * invScale0;
-    float v0 = (w00s.im.x + w00s.im.y) * invScale0;
-    float norm0 = max(1e-30, u0 * u0 + v0 * v0);
-    float wMag = sqrt(norm0);
-    float dLnW = max(1e-30, length(vec2(dWx, dWy)) / wMag);
+      w00s = sanitize_settled(w00);
+      m0 = max(abs(w00s.re.x), abs(w00s.im.x));
+      invScale0 = (m0 > 0.0)
+        ? uintBitsToFloat(0x7F000000u - clamp(floatBitsToUint(m0) & 0x7F800000u, 0x00800000u, 0x7E800000u))
+        : 1.0;
 
-    float ssaaScale = max(1.0, ratio.x * 0.85);
-    float fwMod = clamp(dLnW * 1.4426950408889634 * ssaaScale, 1e-30, 1.0);
-    float fwPhase = clamp(dLnW * (12.0 / TAU) * ssaaScale, 1e-30, 1.0);
+      cqs w10s = w00s;
+      if (!inv10) w10s = sanitize_settled(w10);
+      cqs w01s = w00s;
+      if (!inv01) w01s = sanitize_settled(w01);
+      cqs wm10s = w00s;
+      if (!invM10) wm10s = sanitize_settled(wm10);
+      cqs w0m1s = w00s;
+      if (!inv0M1) w0m1s = sanitize_settled(w0m1);
 
-    if (inv00) {
-      return vec3(0.95, 0.94, 0.91);
+      vec4 dwReXp = qs_sub(w10s.re * invScale0, w00s.re * invScale0);
+      vec4 dwImXp = qs_sub(w10s.im * invScale0, w00s.im * invScale0);
+      vec4 dwReXm = qs_sub(w00s.re * invScale0, wm10s.re * invScale0);
+      vec4 dwImXm = qs_sub(w00s.im * invScale0, wm10s.im * invScale0);
+      vec4 dwReYp = qs_sub(w01s.re * invScale0, w00s.re * invScale0);
+      vec4 dwImYp = qs_sub(w01s.im * invScale0, w00s.im * invScale0);
+      vec4 dwReYm = qs_sub(w00s.re * invScale0, w0m1s.re * invScale0);
+      vec4 dwImYm = qs_sub(w00s.im * invScale0, w0m1s.im * invScale0);
+
+      float dWx = max(
+        length(vec2(dwReXp.x + dwReXp.y, dwImXp.x + dwImXp.y)),
+        length(vec2(dwReXm.x + dwReXm.y, dwImXm.x + dwImXm.y))
+      );
+      float dWy = max(
+        length(vec2(dwReYp.x + dwReYp.y, dwImYp.x + dwImYp.y)),
+        length(vec2(dwReYm.x + dwReYm.y, dwImYm.x + dwImYm.y))
+      );
+      u0 = (w00s.re.x + w00s.re.y) * invScale0;
+      v0 = (w00s.im.x + w00s.im.y) * invScale0;
+      float norm0 = max(1e-30, u0 * u0 + v0 * v0);
+      invNorm0 = 1.0 / norm0;
+      float wMag = sqrt(norm0);
+      dLnW = max(1e-30, 0.70710678 * length(vec2(dWx, dWy)) / wMag);
+
+      float ssaaScale = max(1.0, max(ratio.x, ratio.y));
+      fwMod = clamp(dLnW * 1.4426950408889634 * ssaaScale, 1e-30, 1.0);
+      fwPhase = clamp(dLnW * (12.0 / TAU) * ssaaScale, 1e-30, 1.0);
+      canEarlySkip = (!inv10 && !inv01 && !invM10 && !inv0M1 && dLnW < 0.004);
     }
 
-    float normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0;
-    domain_metrics(w00, normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0);
-    vec3 c00 = shade_from_metrics(normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0, fwMod, fwPhase);
+    float normPhase0 = 0.0, fracMag0 = 0.0, log2Mag0 = -126.0, magApprox0 = 0.0, distToRing0 = 0.5, distToRay0 = 0.5;
+    vec3 c00 = vec3(0.95, 0.94, 0.91);
+    if (!inv00) {
+      domain_metrics(w00, normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0);
+      c00 = shade_from_metrics(normPhase0, fracMag0, log2Mag0, magApprox0, distToRing0, distToRay0, fwMod, fwPhase);
+    }
 
-    if (u_ssaa <= 1.05 || ratio.x <= 1.05) {
+    if (u_ssaa <= 1.05 || (pMin.x == pMax.x && pMin.y == pMax.y)) {
       return c00;
     }
-    if (!inv10 && !inv01 && dLnW < 0.006 && distToRing0 > 2.2 * fwMod && (u_showPhase == 0 || distToRay0 > 2.2 * fwPhase)) {
+    if (canEarlySkip && distToRing0 > 2.5 * fwMod && (u_showPhase == 0 || distToRay0 > 2.5 * fwPhase)) {
       return c00;
     }
 
-    bool useCrTap = (u_recurrenceMode == 0 && dLnW < 0.18 && m0 > 0.0 && log2Mag0 > -120.0);
-    float invNorm0 = 1.0 / norm0;
-    vec3 c10 = useCrTap
-      ? shade_domain_tap_cr(w10, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
-      : shade_domain_point(w10, fwMod, fwPhase);
-    vec3 c01 = useCrTap
-      ? shade_domain_tap_cr(w01, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
-      : shade_domain_point(w01, fwMod, fwPhase);
-
-    if (!isExtremeSsaa) {
-      cqs w11 = fetch_state_clamped(p00 + ivec2(1, 1));
-      vec3 c11 = useCrTap
-        ? shade_domain_tap_cr(w11, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
-        : shade_domain_point(w11, fwMod, fwPhase);
-      vec3 b00 = c00 * c00, b10 = c10 * c10, b01 = c01 * c01, b11 = c11 * c11;
-      vec3 quadSq = mix(mix(b00, b10, f.x), mix(b01, b11, f.x), f.y);
-      return sqrt(max(vec3(0.0), quadSq));
+    bool useCrTap = (u_recurrenceMode == 0 && !inv00 && dLnW < 0.08 && m0 > 0.0 && log2Mag0 > -120.0);
+    vec3 accSq = vec3(0.0);
+    float totalW = 0.0;
+    for (int iy = pMin.y; iy <= pMax.y; iy++) {
+      float wy = clamp(min(float(iy + 1), fboMax.y) - max(float(iy), fboMin.y), 0.0, 1.0);
+      if (wy <= 1e-5) continue;
+      for (int ix = pMin.x; ix <= pMax.x; ix++) {
+        float wx = clamp(min(float(ix + 1), fboMax.x) - max(float(ix), fboMin.x), 0.0, 1.0);
+        float w = wx * wy;
+        if (w <= 1e-5) continue;
+        vec3 cTap;
+        if (ix == pCenter.x && iy == pCenter.y) {
+          cTap = c00;
+        } else {
+          cqs wTap = fetch_state_clamped(ivec2(ix, iy));
+          cTap = useCrTap
+            ? shade_domain_tap_cr(wTap, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
+            : shade_domain_point(wTap, fwMod, fwPhase);
+        }
+        accSq += (cTap * cTap) * w;
+        totalW += w;
+      }
     }
-
-    // 3x Extreme SSAA: Phase-locked symmetric 5-tap cross tent filter centered on p00
-    cqs wm10 = fetch_state_clamped(p00 + ivec2(-1, 0));
-    cqs w0m1 = fetch_state_clamped(p00 + ivec2(0, -1));
-    vec3 cm10 = useCrTap
-      ? shade_domain_tap_cr(wm10, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
-      : shade_domain_point(wm10, fwMod, fwPhase);
-    vec3 c0m1 = useCrTap
-      ? shade_domain_tap_cr(w0m1, w00s, invScale0, u0, v0, invNorm0, normPhase0, fracMag0, log2Mag0, fwMod, fwPhase)
-      : shade_domain_point(w0m1, fwMod, fwPhase);
-    vec3 crossSq = (c00 * c00) * 0.40 + (c10 * c10 + cm10 * cm10 + c01 * c01 + c0m1 * c0m1) * 0.15;
-    return sqrt(max(vec3(0.0), crossSq));
+    return sqrt(max(vec3(0.0), accSq / max(totalW, 1e-5)));
   }
 
   vec3 apply_bcs(vec3 col) {
@@ -2077,7 +2173,7 @@ export const FS_DISPLAY = `#version 300 es
 // ============================================================================
 // 3. STRICT AST & CORE STATE TO 96-BIT QUAD-SINGLE (cqs) GLSL COMPILER
 // ============================================================================
-export const FN_MAP = {
+const FN_MAP = Object.freeze({
     sin: 'cds_sin',
     cos: 'cds_cos',
     tan: 'cds_tan',
@@ -2096,336 +2192,78 @@ export const FN_MAP = {
     zeta_ac: 'cds_zeta_ac',
     sqrt: 'cds_sqrt',
     conj: 'cds_conj'
-};
+});
 
-export function preprocessNotation(raw) {
-    const s = String(raw ?? '').trim().toLowerCase();
-    if (!s) throw new Error('Expression cannot be empty');
+const AST_UNARY_CPU = Object.freeze({
+    sin: CPU_COMPLEX_OPS.sin,
+    cos: CPU_COMPLEX_OPS.cos,
+    tan: CPU_COMPLEX_OPS.tan,
+    sec: CPU_COMPLEX_OPS.sec,
+    sinh: CPU_COMPLEX_OPS.sinh,
+    cosh: CPU_COMPLEX_OPS.cosh,
+    tanh: CPU_COMPLEX_OPS.tanh,
+    exp: CPU_COMPLEX_OPS.exp,
+    ln: CPU_COMPLEX_OPS.ln,
+    log: CPU_COMPLEX_OPS.ln,
+    sqrt: CPU_COMPLEX_OPS.sqrt,
+    asin: CPU_COMPLEX_OPS.asin,
+    atan: CPU_COMPLEX_OPS.atan,
+    gamma: CPU_COMPLEX_OPS.gamma,
+    loggamma: CPU_COMPLEX_OPS.loggamma,
+    zeta: CPU_COMPLEX_OPS.zeta,
+    zeta_ac: CPU_COMPLEX_OPS.zeta,
+    conj: a => ({ re: a.re, im: -a.im }),
+    abs: a => ({ re: Math.hypot(a.re, a.im), im: 0 }),
+    re: a => ({ re: a.re, im: 0 }),
+    im: a => ({ re: a.im, im: 0 }),
+    arg: a => ({ re: Math.atan2(a.im, a.re), im: 0 })
+});
 
-    let depth = 0;
-    for (const ch of s) {
-        if (ch === '(') depth++;
-        else if (ch === ')') {
-            depth--;
-            if (depth < 0) throw new Error("Unmatched closing parenthesis ')'");
-        }
-    }
-    if (depth !== 0) throw new Error(`Missing ${depth} closing parenthesis ')'`);
-
-    let out = s
-        .replace(/zeta-ac/g, 'zeta_ac')
-        .replace(/\b(sin|cos|tan|sec|sinh|cosh|tanh|ln|log|asin|atan|gamma|loggamma|zeta_ac|zeta)\s*\^\s*([0-9]+)\s*\(/g, '($1#$2)(');
-
-    while (out.includes('#')) {
-        const idx = out.indexOf('#');
-        const start = out.lastIndexOf('(', idx);
-        const closeFn = out.indexOf(')', idx);
-        const fn = out.slice(start + 1, idx);
-        const pow = out.slice(idx + 1, closeFn);
-        let d = 0,
-            endArg = closeFn + 1;
-        for (; endArg < out.length; endArg++) {
-            if (out[endArg] === '(') d++;
-            else if (out[endArg] === ')' && --d === 0) break;
-        }
-        const arg = out.slice(closeFn + 2, endArg);
-        out = `${out.slice(0, start)}(${fn}(${arg})^${pow})${out.slice(endArg + 1)}`;
-    }
-    return out;
-}
-
-function unwrapGroupNode(node) {
-    let cur = node;
-    while (cur && (cur.type === 'ParenthesisNode' || cur.type === 'group')) {
-        cur = cur.content || cur.expression;
-    }
-    return cur;
-}
-
-function getCallFnName(node) {
-    if (!node) return null;
-    if (node.type === 'FunctionNode') return node.fn?.name;
-    if (node.type === 'call') return node.name;
-    return null;
-}
-
-function extractRealConst(node) {
-    const n = unwrapGroupNode(node);
-    if (!n) return null;
-    if (n.type === 'ConstantNode') {
-        const v = Number(n.value);
-        return Number.isFinite(v) ? v : null;
-    }
-    if (n.type === 'literal') {
-        if (typeof n.value === 'object') {
-            const re = Number(n.value.re);
-            const im = Number(n.value.im) || 0;
-            return im === 0 && Number.isFinite(re) ? re : null;
-        }
-        const v = Number(n.value);
-        return Number.isFinite(v) ? v : null;
-    }
-    if ((n.type === 'OperatorNode' && n.isUnary() && n.op === '-') || (n.type === 'unary' && n.op === '-')) {
-        const inner = extractRealConst(n.type === 'OperatorNode' ? n.args[0] : n.argument);
-        return inner !== null ? -inner : null;
-    }
-    return null;
-}
-
-
-
-const LANCZOS_CPU = [
-    0.99999999999980993, 676.5203681218851, -1259.1392167224028,
-    771.32342877765313, -176.61502916214059, 12.507343278686905,
-    -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
-];
-
-function cpxMulCPU(a, b) {
-    return { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re };
-}
-
-function cpxDivCPU(a, b) {
-    const d = b.re * b.re + b.im * b.im;
-    return d === 0
-        ? { re: Infinity, im: Infinity }
-        : { re: (a.re * b.re + a.im * b.im) / d, im: (a.im * b.re - a.re * b.im) / d };
-}
-
-function cpxExpCPU(a) {
-    const ex = Math.exp(a.re);
-    return { re: ex * Math.cos(a.im), im: ex * Math.sin(a.im) };
-}
-
-function cpxLnCPU(a) {
-    return { re: Math.log(Math.hypot(a.re, a.im)), im: Math.atan2(a.im, a.re) };
-}
-
-function evalLogGammaRhpCPU(z) {
-    const zm = { re: z.re - 1, im: z.im };
-    let sr = LANCZOS_CPU[0], si = 0;
-    for (let k = 1; k < LANCZOS_CPU.length; k++) {
-        const dr = zm.re + k, di = zm.im;
-        const dd = dr * dr + di * di;
-        sr += (LANCZOS_CPU[k] * dr) / dd;
-        si -= (LANCZOS_CPU[k] * di) / dd;
-    }
-    const t = { re: z.re + 6.5, im: z.im };
-    const logT = cpxLnCPU(t);
-    const logSum = cpxLnCPU({ re: sr, im: si });
-    const prod = cpxMulCPU({ re: z.re - 0.5, im: z.im }, logT);
-    const halfLn2Pi = 0.9189385332046727;
-    return {
-        re: halfLn2Pi + prod.re - t.re + logSum.re,
-        im: prod.im - t.im + logSum.im
-    };
-}
-
-export function evalSinglePrimCPU(fnName, a, stateConfig = null) {
-    const x = a.re, y = a.im;
-    switch (fnName) {
-        case 'sin': return { re: Math.sin(x) * Math.cosh(y), im: Math.cos(x) * Math.sinh(y) };
-        case 'cos': return { re: Math.cos(x) * Math.cosh(y), im: -Math.sin(x) * Math.sinh(y) };
-        case 'tan': {
-            if (Math.abs(y) > 28.0) return { re: 0, im: Math.sign(y) };
-            const d = Math.cos(2 * x) + Math.cosh(2 * y);
-            return d === 0 ? { re: Infinity, im: Infinity } : { re: Math.sin(2 * x) / d, im: Math.sinh(2 * y) / d };
-        }
-        case 'sec': {
-            if (Math.abs(y) > 85.0) return { re: 0, im: 0 };
-            const cx = Math.cos(x), sx = Math.sin(x), chy = Math.cosh(y), shy = Math.sinh(y);
-            const d = cx * cx + shy * shy;
-            return d === 0 ? { re: Infinity, im: Infinity } : { re: (cx * chy) / d, im: (sx * shy) / d };
-        }
-        case 'sinh': return { re: Math.sinh(x) * Math.cos(y), im: Math.cosh(x) * Math.sin(y) };
-        case 'cosh': return { re: Math.cosh(x) * Math.cos(y), im: Math.sinh(x) * Math.sin(y) };
-        case 'tanh': {
-            if (Math.abs(x) > 28.0) return { re: Math.sign(x), im: 0 };
-            const d = Math.cosh(2 * x) + Math.cos(2 * y);
-            return d === 0 ? { re: Infinity, im: Infinity } : { re: Math.sinh(2 * x) / d, im: Math.sin(2 * y) / d };
-        }
-        case 'exp': {
-            const ex = Math.exp(x);
-            return { re: ex * Math.cos(y), im: ex * Math.sin(y) };
-        }
-        case 'ln':
-        case 'log':
-            return { re: Math.log(Math.hypot(x, y)), im: Math.atan2(y, x) };
-        case 'sqrt': {
-            const r = Math.hypot(x, y);
-            return { re: Math.sqrt(Math.max(0, (r + x) * 0.5)), im: (y < 0 ? -1 : 1) * Math.sqrt(Math.max(0, (r - x) * 0.5)) };
-        }
-        case 'asin': {
-            const sq = { re: 1 - (x * x - y * y), im: -2 * x * y };
-            const root = evalSinglePrimCPU('sqrt', sq);
-            const lg = cpxLnCPU({ re: -y + root.re, im: x + root.im });
-            return { re: lg.im, im: -lg.re };
-        }
-        case 'atan': {
-            const upper = cpxLnCPU({ re: 1 - y, im: x });
-            const lower = cpxLnCPU({ re: 1 + y, im: -x });
-            return { re: (upper.im - lower.im) * 0.5, im: -(upper.re - lower.re) * 0.5 };
-        }
-        case 'loggamma': {
-            if (x < 0.5) {
-                const refl = evalLogGammaRhpCPU({ re: 1 - x, im: -y });
-                const sn = evalSinglePrimCPU('sin', { re: Math.PI * x, im: Math.PI * y });
-                const snLog = cpxLnCPU(sn);
-                return { re: Math.log(Math.PI) - snLog.re - refl.re, im: -snLog.im - refl.im };
-            }
-            return evalLogGammaRhpCPU(a);
-        }
-        case 'gamma': {
-            if (x < 0.5) {
-                const refl = cpxExpCPU(evalLogGammaRhpCPU({ re: 1 - x, im: -y }));
-                const sn = evalSinglePrimCPU('sin', { re: Math.PI * x, im: Math.PI * y });
-                return cpxDivCPU({ re: Math.PI, im: 0 }, cpxMulCPU(sn, refl));
-            }
-            return cpxExpCPU(evalLogGammaRhpCPU(a));
-        }
-        case 'bessel': {
-            const order = stateConfig?.besselOrder ?? { re: 0, im: 0 };
-            let sign = 1;
-            let nu = { re: Number(order.re) || 0, im: Number(order.im) || 0 };
-            if (Math.abs(nu.im) < 1e-14 && Math.floor(nu.re) === nu.re && nu.re < 0) {
-                if (Math.abs(nu.re) % 2 !== 0) sign = -1;
-                nu = { re: -nu.re, im: 0 };
-            }
-            if (x === 0 && y === 0) {
-                if (nu.re === 0 && nu.im === 0) return { re: sign, im: 0 };
-                return nu.re > 0 ? { re: 0, im: 0 } : { re: NaN, im: NaN };
-            }
-            const halfLog = cpxLnCPU({ re: x * 0.5, im: y * 0.5 });
-            const lg = evalSinglePrimCPU('loggamma', { re: nu.re + 1, im: nu.im });
-            const nuh = cpxMulCPU(nu, halfLog);
-            let term = cpxExpCPU({ re: nuh.re - lg.re, im: nuh.im - lg.im });
-            let sum = { ...term };
-            const step = { re: -(x * x - y * y) * 0.25, im: -x * y * 0.5 };
-            for (let k = 0; k < 48; k++) {
-                const k1 = k + 1;
-                const denom = { re: k1 * (k1 + nu.re), im: k1 * nu.im };
-                term = cpxDivCPU(cpxMulCPU(term, step), denom);
-                sum = { re: sum.re + term.re, im: sum.im + term.im };
-                if (Math.hypot(term.re, term.im) <= 1e-14 * Math.max(1, Math.hypot(sum.re, sum.im))) break;
-            }
-            return { re: sum.re * sign, im: sum.im * sign };
-        }
-        case 'conj':
-            return { re: x, im: -y };
-        case 'abs':
-            return { re: Math.hypot(x, y), im: 0 };
-        case 're':
-            return { re: x, im: 0 };
-        case 'im':
-            return { re: y, im: 0 };
-        case 'arg':
-            return { re: Math.atan2(y, x), im: 0 };
-        case 'zeta':
-        case 'zeta_ac': {
-            const evalEm = s => {
-                const sm1 = { re: s.re - 1, im: s.im };
-                if (Math.hypot(sm1.re, sm1.im) === 0) return { re: Infinity, im: Infinity };
-                const M = Math.min(256, Math.max(16, Math.ceil(1.25 * Math.abs(s.im) + 16)));
-                let sr = 0, si = 0, mr = 0, mi = 0;
-                for (let n = 1; n <= M; n++) {
-                    const ln = Math.log(n);
-                    const mag = Math.exp(-s.re * ln);
-                    const ang = -s.im * ln;
-                    const tr = mag * Math.cos(ang), ti = mag * Math.sin(ang);
-                    if (n < M) { sr += tr; si += ti; } else { mr = tr; mi = ti; }
-                }
-                const poleTerm = cpxDivCPU({ re: mr * M, im: mi * M }, sm1);
-                sr += poleTerm.re + 0.5 * mr;
-                si += poleTerm.im + 0.5 * mi;
-                const B = [1 / 12, -1 / 720, 1 / 30240, -1 / 1209600, 1 / 47900160, -691 / 1307674368000, 1 / 74724249600, -3617 / 10670622842880000];
-                let term = cpxMulCPU(s, { re: mr / M, im: mi / M });
-                const invM2 = 1 / (M * M);
-                for (let k = 0; k < B.length; k++) {
-                    sr += term.re * B[k];
-                    si += term.im * B[k];
-                    if (k + 1 < B.length) {
-                        const f1 = { re: s.re + 2 * k + 1, im: s.im };
-                        const f2 = { re: s.re + 2 * k + 2, im: s.im };
-                        term = cpxMulCPU(term, cpxMulCPU(f1, f2));
-                        term = { re: term.re * invM2, im: term.im * invM2 };
-                    }
-                }
-                return { re: sr, im: si };
-            };
-            if (x >= 0.5) return evalEm(a);
-            const oms = { re: 1 - x, im: -y };
-            const zRef = evalEm(oms);
-            const gVal = evalSinglePrimCPU('gamma', oms);
-            const sVal = evalSinglePrimCPU('sin', { re: 0.5 * Math.PI * x, im: 0.5 * Math.PI * y });
-            const p2 = cpxExpCPU({ re: x * Math.LN2, im: y * Math.LN2 });
-            const lpi = Math.log(Math.PI);
-            const pPi = cpxExpCPU({ re: (x - 1) * lpi, im: y * lpi });
-            return cpxMulCPU(cpxMulCPU(cpxMulCPU(p2, pPi), sVal), cpxMulCPU(gVal, zRef));
-        }
-        default:
-            return a;
-    }
-}
+const AST_CONST_VARS = Object.freeze({
+    i: { re: 0, im: 1 },
+    e: { re: Math.E, im: 0 },
+    pi: { re: Math.PI, im: 0 }
+});
 
 export function evalAstCPU(node, z, c = z, stateConfig = null) {
-    const n = unwrapGroupNode(node);
+    const n = unwrapGroup(node);
     switch (n.type) {
-        case 'ConstantNode':
-            return { re: Number(n.value), im: 0 };
         case 'literal':
             return typeof n.value === 'object'
                 ? { re: Number(n.value.re), im: Number(n.value.im) }
                 : { re: Number(n.value), im: 0 };
-        case 'SymbolNode':
         case 'variable':
             if (n.name === 'z') return z;
             if (n.name === 'c') return c;
-            if (n.name === 'i') return { re: 0, im: 1 };
-            if (n.name === 'e') return { re: Math.E, im: 0 };
-            if (n.name === 'pi') return { re: Math.PI, im: 0 };
-            return { re: 0, im: 0 };
+            return AST_CONST_VARS[n.name] || { re: 0, im: 0 };
         case 'unary': {
             const a = evalAstCPU(n.argument, z, c, stateConfig);
             return n.op === '-' ? { re: -a.re, im: -a.im } : a;
         }
-        case 'OperatorNode':
         case 'binary': {
-            if (n.type === 'OperatorNode' && n.isUnary()) {
-                const a = evalAstCPU(n.args[0], z, c, stateConfig);
-                return n.op === '-' ? { re: -a.re, im: -a.im } : a;
-            }
-            const L = evalAstCPU(n.type === 'OperatorNode' ? n.args[0] : n.left, z, c, stateConfig);
-            const R = evalAstCPU(n.type === 'OperatorNode' ? n.args[1] : n.right, z, c, stateConfig);
-            if (n.op === '+') return { re: L.re + R.re, im: L.im + R.im };
-            if (n.op === '-') return { re: L.re - R.re, im: L.im - R.im };
-            if (n.op === '*') return cpxMulCPU(L, R);
-            if (n.op === '/') return cpxDivCPU(L, R);
-            if (n.op === '^') {
-                const r = Math.hypot(L.re, L.im);
-                if (r === 0) return R.re === 0 && R.im === 0 ? { re: 1, im: 0 } : R.re > 0 ? { re: 0, im: 0 } : { re: Infinity, im: Infinity };
-                const lnR = Math.log(r);
-                const th = Math.atan2(L.im, L.re);
-                const u = R.re * lnR - R.im * th;
-                const v = R.re * th + R.im * lnR;
-                const eu = Math.exp(u);
-                return { re: eu * Math.cos(v), im: eu * Math.sin(v) };
-            }
+            const L = evalAstCPU(n.left, z, c, stateConfig);
+            const R = evalAstCPU(n.right, z, c, stateConfig);
+            if (n.op === '+') return CPU_COMPLEX_OPS.add(L, R);
+            if (n.op === '-') return CPU_COMPLEX_OPS.sub(L, R);
+            if (n.op === '*') return CPU_COMPLEX_OPS.mul(L, R);
+            if (n.op === '/') return CPU_COMPLEX_OPS.div(L, R);
+            if (n.op === '^') return CPU_COMPLEX_OPS.powComplex(L, R);
             return { re: 0, im: 0 };
         }
-        case 'FunctionNode':
         case 'call': {
-            const fnName = getCallFnName(n);
+            const fnName = getCallName(n);
             const fn = FN_MAP[fnName];
             const args = n.args || [];
-            if (fnName === 'bessel' && args.length === 2) {
-                const orderVal = evalAstCPU(args[0], z, c, stateConfig);
-                const argVal = evalAstCPU(args[1], z, c, stateConfig);
-                return evalSinglePrimCPU('bessel', argVal, { ...(stateConfig || {}), besselOrder: orderVal });
+            if (fnName === 'bessel') {
+                const orderVal = args.length === 2 ? evalAstCPU(args[0], z, c, stateConfig) : (stateConfig?.besselOrder ?? { re: 0, im: 0 });
+                const argVal = evalAstCPU(args.length === 2 ? args[1] : args[0], z, c, stateConfig);
+                return CPU_COMPLEX_OPS.bessel(argVal, orderVal);
             }
             let count = 1;
             let cur = args[0];
             while (cur && fn) {
-                cur = unwrapGroupNode(cur);
-                const curName = getCallFnName(cur);
+                cur = unwrapGroup(cur);
+                const curName = getCallName(cur);
                 if (curName && FN_MAP[curName] === fn && cur.args?.length === 1) {
                     count++;
                     cur = cur.args[0];
@@ -2434,13 +2272,12 @@ export function evalAstCPU(node, z, c = z, stateConfig = null) {
                 }
             }
             let w = evalAstCPU(cur, z, c, stateConfig);
+            const evalFn = AST_UNARY_CPU[fnName];
+            if (!evalFn) return w;
             for (let i = 0; i < count; i++) {
                 if (!Number.isFinite(w.re) || !Number.isFinite(w.im)) break;
-                const wn = evalSinglePrimCPU(fnName, w, stateConfig);
-                if (wn.re === w.re && wn.im === w.im) {
-                    w = wn;
-                    break;
-                }
+                const wn = evalFn(w);
+                if (wn.re === w.re && wn.im === w.im) { w = wn; break; }
                 w = wn;
             }
             return w;
@@ -2450,45 +2287,117 @@ export function evalAstCPU(node, z, c = z, stateConfig = null) {
     }
 }
 
-// Law 61 & Law 62: Formally verified 120 FPS batch cap from Bend 2 proof engine
-function compute120FpsBatchSize(opCostClass, avgStepWeight) {
-    const cap = Number(bendEngine.live_ui_120fps_batch_cap(1, opCostClass));
+// Law 1 & Law 3: Tier-scaled formally verified batch cap from Bend 2 proof engine
+export function computeCertifiedBatchSize(opCostClass, avgStepWeight, precisionTier = 2) {
+    const cap = Number(bendEngine.live_ui_certified_batch_cap(1, opCostClass, precisionTier));
     return opCostClass
-        ? Math.max(1, Math.min(2, Math.floor(cap / Math.max(1, avgStepWeight * 0.5))))
+        ? Math.max(1, Math.min(cap, Math.floor(cap / Math.max(1, avgStepWeight * 0.25))))
         : Math.max(1, Math.min(cap, Math.round(cap / Math.max(1, avgStepWeight))));
+}
+
+// Law 1 & Law 3: Bend-certified adaptive arithmetic width selector (0=FP32 24b, 1=DF48 48b, 2=QS96 96b)
+// Derived continuously from viewport bit dynamic range + mode/function error guards (zero magic zoom thresholds).
+export function computeCertifiedPrecisionTier(planeParams, compiled, runtimeState, fboDim = 1200) {
+    ensureBigIntCamera(planeParams);
+    const scaleMant = Number.isFinite(planeParams?.scaleMant) && planeParams.scaleMant > 0
+        ? planeParams.scaleMant
+        : 2.4;
+    const scaleExp10 = Number.isFinite(planeParams?.scaleExp10) ? planeParams.scaleExp10 : 0;
+    const log2HalfSpan = Math.log2(scaleMant) + scaleExp10 * Math.LOG2E * Math.LN10;
+
+    const cRe = typeof planeParams?.centerBigX === 'bigint' ? Math.abs(bigFixedToNumber(planeParams.centerBigX)) : 0;
+    const cIm = typeof planeParams?.centerBigY === 'bigint' ? Math.abs(bigFixedToNumber(planeParams.centerBigY)) : 0;
+    const centerMag = Math.max(cRe, cIm);
+    const log2Center = centerMag > 0 && Number.isFinite(centerMag) ? Math.log2(centerMag) : -126;
+
+    const resolvedFboDim = Math.max(256, Number(fboDim) || 1200);
+    const pixelBits = Math.log2(resolvedFboDim);
+    const panelFloor = resolvedFboDim > 256 ? 25 : 1;
+    const coordBits = Math.max(0, Math.max(0, log2Center) - log2HalfSpan) + pixelBits + 4;
+    const derivGuard = compiled?.isDerivative ? 18 : 0;
+    const specialGuard = compiled?.isHeavy ? 12 : 0;
+    const totalSteps = Math.max(1, getEffectiveChainCount(runtimeState) * Math.max(1, compiled?.outerChainCount ?? 1));
+    const iterGuard = totalSteps > 1 ? Math.min(8, Math.ceil(Math.log2(Math.min(totalSteps, 4096)) * 0.75)) : 0;
+
+    const reqBits = Math.max(panelFloor, Math.min(96, Math.ceil(coordBits + derivGuard + specialGuard + iterGuard)));
+    return Number(bendEngine.certified_precision_tier(reqBits));
+}
+
+// Law 2 & Law 4: Single-source-of-truth panel FBO resolution & per-draw-call batch planner.
+// Cold-start (adaptiveBatchScale <= 1.0) strictly respects Bend's certified safe launch budget;
+// live GPU fence feedback (adaptiveBatchScale > 1.0) scales batchCap smoothly up to hardware throughput.
+const MAX_FBO_TEXELS = 18700000;
+function computeWorkstationCanvasSizing(cssW, cssH, dprIn = 1, resScaleIn = 1.5, maxTex = 8192) {
+    const safeCssW = Math.max(1, Math.floor(Number(cssW) || 1));
+    const safeCssH = Math.max(1, Math.floor(Number(cssH) || 1));
+    const dpr = Number.isFinite(dprIn) ? Math.max(1, Math.min(dprIn, 2)) : 1;
+    const dispScale = Math.min(dpr, maxTex / Math.max(1, safeCssW, safeCssH));
+    const dispW = Math.max(1, Math.round(safeCssW * dispScale));
+    const dispH = Math.max(1, Math.round(safeCssH * dispScale));
+    const resScale = Number.isFinite(Number(resScaleIn)) && Number(resScaleIn) > 0 ? Number(resScaleIn) : 1.5;
+    const dispTexels = Math.max(1, dispW * dispH);
+    const texelScaleCap = resScale > 1 ? Math.max(1.0, Math.sqrt(MAX_FBO_TEXELS / dispTexels)) : resScale;
+    const fboScaleCap = Math.min(resScale, texelScaleCap, maxTex / Math.max(1, dispW, dispH));
+    const fboW = Math.max(1, Math.round(dispW * fboScaleCap));
+    const fboH = Math.max(1, Math.round(dispH * fboScaleCap));
+    const fboTexels = Math.max(1, fboW * fboH);
+    return { dpr, dispW, dispH, resScale, fboScaleCap, fboW, fboH, fboTexels };
+}
+
+function computeBatchCapFromSizing(sizing, opCostClass = 0, astWeight = 1, precisionTier = 1, adaptiveBatchScale = 1.0) {
+    const baseBatch = computeCertifiedBatchSize(opCostClass, astWeight, precisionTier);
+    const areaScale = Math.min(1.0, 1000000 / sizing.fboTexels);
+    const scaled = Math.floor(baseBatch * areaScale * adaptiveBatchScale);
+    const maxDynamicBatch = Math.max(baseBatch, opCostClass ? 32 : 128);
+    const upperCap = adaptiveBatchScale > 1.0 ? maxDynamicBatch : baseBatch;
+    const batchCap = Math.max(1, Math.min(upperCap, scaled));
+    return { baseBatch, areaScale, batchCap };
+}
+
+export function computeWorkstationDispatchPlan(
+    cssW,
+    cssH,
+    dprIn = 1,
+    resScaleIn = 1.5,
+    maxTex = 8192,
+    opCostClass = 0,
+    astWeight = 1,
+    precisionTier = 1,
+    adaptiveBatchScale = 1.0
+) {
+    const sizing = computeWorkstationCanvasSizing(cssW, cssH, dprIn, resScaleIn, maxTex);
+    const batch = computeBatchCapFromSizing(sizing, opCostClass, astWeight, precisionTier, adaptiveBatchScale);
+    return { ...sizing, ...batch };
 }
 
 // Law 51, Law 56 & Law 63: Multi-Stage Peel Decomposition for 0ms Uniform Re-Use Across Arbitrary Nesting
 function peelUnaryAndPowerStages(node) {
     const stages = [];
-    let cur = unwrapGroupNode(node);
+    let cur = unwrapGroup(node);
 
     while (stages.length < 8) {
-        cur = unwrapGroupNode(cur);
+        cur = unwrapGroup(cur);
         let powExp = 1;
 
-        const isBinaryPow =
-            (cur.type === 'OperatorNode' && !cur.isUnary() && cur.op === '^') ||
-            (cur.type === 'binary' && cur.op === '^');
-        if (isBinaryPow) {
-            const lhs = unwrapGroupNode(cur.type === 'OperatorNode' ? cur.args[0] : cur.left);
-            const rhs = unwrapGroupNode(cur.type === 'OperatorNode' ? cur.args[1] : cur.right);
-            const isBaseE = (lhs.type === 'SymbolNode' || lhs.type === 'variable') && lhs.name === 'e';
-            const nVal = extractRealConst(rhs);
+        if (cur.type === 'binary' && cur.op === '^') {
+            const lhs = unwrapGroup(cur.left);
+            const rhs = unwrapGroup(cur.right);
+            const isBaseE = lhs.type === 'variable' && lhs.name === 'e';
+            const nVal = extractRealLiteral(rhs);
             if (!isBaseE && nVal !== null && Number.isInteger(nVal) && nVal !== 0 && nVal >= -64 && nVal <= 64) {
                 powExp = nVal;
                 cur = lhs;
             }
         }
 
-        const topFnName = getCallFnName(cur);
+        const topFnName = getCallName(cur);
         if (topFnName && FN_MAP[topFnName] && cur.args?.length === 1) {
             const fn = FN_MAP[topFnName];
             let count = 1;
             let innerNode = cur.args[0];
             while (innerNode) {
-                innerNode = unwrapGroupNode(innerNode);
-                const innerName = getCallFnName(innerNode);
+                innerNode = unwrapGroup(innerNode);
+                const innerName = getCallName(innerNode);
                 if (innerName && FN_MAP[innerName] === fn && innerNode.args?.length === 1) {
                     count++;
                     innerNode = innerNode.args[0];
@@ -2528,12 +2437,7 @@ function isHeavyStageOp(op) {
 }
 
 export function compileMathExpression(rawExpr, stateConfig = null) {
-    const normalized = preprocessNotation(rawExpr);
-    const root = unwrapGroupNode(
-        typeof window !== 'undefined' && window.math?.parse
-            ? window.math.parse(normalized)
-            : parseExpression(normalized)
-    );
+    const root = unwrapGroup(parseExpression(preprocessCustomExpression(rawExpr)));
 
     const { stages, coreNode } = peelUnaryAndPowerStages(root);
     const outerStage = stages.length > 0 ? stages[0] : { fn: null, count: 1, powExp: 1 };
@@ -2548,9 +2452,7 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
     const innerStageCounts = new Array(8).fill(1);
     const innerStagePows = new Array(8).fill(1);
 
-    const isCoreZ = Boolean(
-        coreNode && (coreNode.type === 'SymbolNode' || coreNode.type === 'variable') && coreNode.name === 'z'
-    );
+    const isCoreZ = Boolean(coreNode && coreNode.type === 'variable' && coreNode.name === 'z');
     for (let s = 0; s < innerStages.length; s++) {
         const st = innerStages[s];
         innerStageOps[s] = st.fn ? (STAGE_OP_IDS[st.fn] || 0) : 0;
@@ -2569,8 +2471,6 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
     const baseWeight = isHeavy ? 4 : 1;
     const totalPrimWeight = stages.reduce((acc, st) => acc + (st.fn ? st.count : 0), 0);
     const astWeight = baseWeight * Math.max(1, Math.min(totalPrimWeight || 1, 32));
-    // Formally verified 120 FPS batch cap from Bend 2 proof engine
-    const batchSize = compute120FpsBatchSize(isHeavy ? 1 : 0, astWeight);
     return {
         label: String(rawExpr ?? '').trim() || 'z',
         isCoreZ,
@@ -2586,19 +2486,9 @@ export function compileMathExpression(rawExpr, stateConfig = null) {
         evalMode,
         bytecode,
         isDerivative: false,
-        batchSize
+        isHeavy,
+        astWeight
     };
-}
-function isComplexBaseE(base) {
-    if (!base) return true;
-    const re = Number(base.re);
-    const im = Number(base.im);
-    return Math.abs(re - Math.E) < 1e-12 && Math.abs(im) < 1e-14;
-}
-
-function hasCustomBranchCut(runtimeState) {
-    const branchAngle = Number(runtimeState?.branchCutAngle);
-    return Number.isFinite(branchAngle) && Math.abs(branchAngle - Math.PI) > 1e-7;
 }
 
 function isStandardChainablePrim(fnKey, runtimeState) {
@@ -2779,8 +2669,6 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
     const baseWeight = isHeavy ? 4 : 1;
     const innerWeight = innerStageCounts.slice(0, numInnerStages).reduce((a, b) => a + b, 0);
     const astWeight = baseWeight * Math.max(1, Math.min(outerChainCount + innerWeight, 32));
-    // Formally verified 120 FPS batch cap from Bend 2 proof engine
-    const batchSize = compute120FpsBatchSize(isHeavy ? 1 : 0, astWeight);
 
     return {
         label,
@@ -2798,7 +2686,8 @@ export function compileStateToUnifiedExpression(runtimeState = state) {
         taylorCoeffs,
         taylorActive,
         isDerivative,
-        batchSize
+        isHeavy,
+        astWeight
     };
 }
 
@@ -2898,32 +2787,43 @@ function catmullRomSpline(p0, p1, p2, p3, t) {
     );
 }
 
+function getClosedPaletteStops(paletteId) {
+    const stops = getDomainPaletteStops(paletteId);
+    const last = stops[stops.length - 1];
+    return stops.length > 1 && stops[0][0] === last[0] && stops[0][1] === last[1] && stops[0][2] === last[2]
+        ? stops.slice(0, -1)
+        : stops;
+}
+
+function sampleCatmullRomStops(rgbs, normPhase) {
+    const N = rgbs.length;
+    const u = (((normPhase % 1.0) + 1.0) % 1.0) * N;
+    const i = Math.floor(u) % N;
+    const t = u - Math.floor(u);
+    const p0 = rgbs[(i - 1 + N) % N];
+    const p1 = rgbs[i];
+    const p2 = rgbs[(i + 1) % N];
+    const p3 = rgbs[(i + 2) % N];
+    return [
+        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[0], p1[0], p2[0], p3[0], t))),
+        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[1], p1[1], p2[1], p3[1], t))),
+        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[2], p1[2], p2[2], p3[2], t)))
+    ];
+}
+
 function buildPaletteLUTTexture(gl) {
     const W = 1024;
     const H = domainPalettes.length;
     const data = new Float32Array(W * H * 4);
 
     domainPalettes.forEach((p, row) => {
-        const stops = getDomainPaletteStops(p.id);
-        const rgbs = stops.length > 1 &&
-            stops[0][0] === stops[stops.length - 1][0] &&
-            stops[0][1] === stops[stops.length - 1][1] &&
-            stops[0][2] === stops[stops.length - 1][2]
-            ? stops.slice(0, -1)
-            : stops;
-        const N = rgbs.length;
+        const rgbs = getClosedPaletteStops(p.id);
         for (let x = 0; x < W; x++) {
-            const u = (x / W) * N;
-            const i = Math.floor(u) % N;
-            const t = u - Math.floor(u);
-            const p0 = rgbs[(i - 1 + N) % N];
-            const p1 = rgbs[i];
-            const p2 = rgbs[(i + 1) % N];
-            const p3 = rgbs[(i + 2) % N];
+            const [r, g, b] = sampleCatmullRomStops(rgbs, x / W);
             const idx = (row * W + x) * 4;
-            for (let c = 0; c < 3; c++) {
-                data[idx + c] = Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[c], p1[c], p2[c], p3[c], t)));
-            }
+            data[idx] = r;
+            data[idx + 1] = g;
+            data[idx + 2] = b;
             data[idx + 3] = 1.0;
         }
     });
@@ -3009,7 +2909,7 @@ export function syncBigIntCameraFromPlaneParams(planeParams, forceFromFloat = fa
 }
 
 // Workstation state driving the unified compute/display pipeline
-export const workstationState = {
+const workstationState = {
     expr: 'cos(z)',
     mode: 0,
     palette: 0,
@@ -3029,6 +2929,41 @@ export const workstationState = {
 
 let ws = null;
 let expressionDirty = true;
+let domainPresentedListener = null;
+
+function snapshotPlaneParamsForOverlay(pP) {
+    if (!pP) return null;
+    return {
+        width: pP.width,
+        height: pP.height,
+        origin: { x: pP.origin?.x ?? 0, y: pP.origin?.y ?? 0 },
+        scale: { x: pP.scale?.x ?? 1, y: pP.scale?.y ?? 1 },
+        currentVisXRange: [pP.currentVisXRange?.[0] ?? -2, pP.currentVisXRange?.[1] ?? 2],
+        currentVisYRange: [pP.currentVisYRange?.[0] ?? -2, pP.currentVisYRange?.[1] ?? 2],
+        preciseViewport: pP.preciseViewport || null,
+        centerBigX: pP.centerBigX,
+        centerBigY: pP.centerBigY,
+        scaleMant: pP.scaleMant,
+        scaleExp10: pP.scaleExp10
+    };
+}
+
+export function setDomainPresentedListener(listener) {
+    domainPresentedListener = typeof listener === 'function' ? listener : null;
+}
+
+export function getPresentedDomainPlaneParams(fallbackParams = zPlaneParams) {
+    if (
+        state.domainColoringEnabled &&
+        ws?.presentedPlaneParams &&
+        fallbackParams &&
+        ws.presentedPlaneParams.width === fallbackParams.width &&
+        ws.presentedPlaneParams.height === fallbackParams.height
+    ) {
+        return ws.presentedPlaneParams;
+    }
+    return fallbackParams;
+}
 
 
 
@@ -3044,11 +2979,6 @@ function syncFromBendUI(w, nextUI) {
 }
 
 function syncWorkstationStateFromCore(w, runtimeState = state) {
-    const nextMode = getBendRecurrenceMode(runtimeState);
-    const nextChainEnabled = Boolean(runtimeState.chainingEnabled);
-    const nextCount = getEffectiveChainCount(runtimeState);
-    const nextFnId = STAGE_OP_IDS[FN_MAP[runtimeState.currentFunction]] || 0;
-
     workstationState.palette = getPaletteRowIndex(runtimeState.domainPalette);
     workstationState.brightness = (Number(runtimeState.domainBrightness) || 1.0) - 1.0;
     workstationState.contrast = Number(runtimeState.domainContrast) || 1.0;
@@ -3064,41 +2994,10 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
             ? Boolean(runtimeState.domainShowModulus)
             : (Number(runtimeState.domainLightnessCycles) || 0) > 0.0001;
     workstationState.showPhase = Boolean(runtimeState.domainShowPhase);
-
-    if (!w) {
-        workstationState.mode = nextMode;
-        workstationState.chainEnabled = nextChainEnabled;
-        workstationState.chainCount = nextCount;
-        workstationState.stageFnId = nextFnId;
-        return;
-    }
-
-    const liveUI = w.liveUI;
-    liveUI.read_idx = w.fbos.readIdx;
-    liveUI.has_display = Boolean(w.fbos.hasDisplay);
-
-    if (nextMode !== workstationState.mode) {
-        workstationState.mode = nextMode;
-        workstationState.chainEnabled = nextChainEnabled;
-        workstationState.chainCount = nextCount;
-        workstationState.stageFnId = nextFnId;
-        liveUI.chain_enabled = nextChainEnabled;
-        liveUI.chain_count = nextCount;
-        syncFromBendUI(w, bendEngine.live_ui_set_mode(liveUI, nextMode));
-    } else if (nextChainEnabled !== workstationState.chainEnabled) {
-        workstationState.chainEnabled = nextChainEnabled;
-        workstationState.chainCount = nextCount;
-        workstationState.stageFnId = nextFnId;
-        liveUI.chain_count = nextCount;
-        syncFromBendUI(w, bendEngine.live_ui_toggle_chain(liveUI));
-    } else if (nextCount !== workstationState.chainCount) {
-        workstationState.chainCount = nextCount;
-        workstationState.stageFnId = nextFnId;
-        syncFromBendUI(w, bendEngine.live_ui_set_depth(liveUI, nextCount));
-    } else if (nextFnId !== workstationState.stageFnId) {
-        workstationState.stageFnId = nextFnId;
-        syncFromBendUI(w, bendEngine.live_ui_switch_stage_fn(liveUI, nextFnId));
-    }
+    workstationState.mode = getBendRecurrenceMode(runtimeState);
+    workstationState.chainEnabled = Boolean(runtimeState.chainingEnabled);
+    workstationState.chainCount = getEffectiveChainCount(runtimeState);
+    workstationState.stageFnId = STAGE_OP_IDS[FN_MAP[runtimeState.currentFunction]] || 0;
 }
 
 function deleteFBO2Attachments(gl, fbo) {
@@ -3128,10 +3027,15 @@ function disposeWorkstationResources(w) {
         if (w.displayProg?.program) {
             gl.deleteProgram(w.displayProg.program);
         }
+        if (w.stencilMarkProg?.program) {
+            gl.deleteProgram(w.stencilMarkProg.program);
+        }
         if (w.fbos) {
             deleteFBO2Attachments(gl, w.fbos.stateA);
             deleteFBO2Attachments(gl, w.fbos.stateB);
             deleteFBO2Attachments(gl, w.fbos.display);
+            if (w.fbos.stencilFbo) gl.deleteFramebuffer(w.fbos.stencilFbo);
+            if (w.fbos.stencilRb) gl.deleteRenderbuffer(w.fbos.stencilRb);
         }
         if (w.paletteTex) {
             gl.deleteTexture(w.paletteTex);
@@ -3153,6 +3057,7 @@ function disposeWorkstationResources(w) {
     w.gpuFenceAt = 0;
     w.computeProg = null;
     w.displayProg = null;
+    w.stencilMarkProg = null;
     w.lastUboSignature = '';
     w.paletteTex = null;
     w.bcUbo = null;
@@ -3162,18 +3067,21 @@ function disposeWorkstationResources(w) {
         w.fbos.stateA = null;
         w.fbos.stateB = null;
         w.fbos.display = null;
+        w.fbos.stencilFbo = null;
+        w.fbos.stencilRb = null;
+        w.fbos.stencilReady = false;
         w.fbos.hasDisplay = false;
         w.fbos.w = 0;
         w.fbos.h = 0;
     }
-}
-
-export function disposePlanarDomainColoring() {
-    if (ws) {
-        disposeWorkstationResources(ws);
-        ws = null;
-    }
-    expressionDirty = true;
+    w.presentedPlaneParams = null;
+    w.presentedCamSig = '';
+    w.displayPlaneParams = null;
+    w.displayCamSig = '';
+    w.activeComputePlaneParams = null;
+    w.activeComputeCamSig = '';
+    w.lastSubmitFrameTs = -1;
+    w.lastPolledFrameTs = -1;
 }
 
 function ensureWorkstation(targetCanvas) {
@@ -3225,6 +3133,7 @@ function ensureWorkstation(targetCanvas) {
     const maxTex = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 8192, 8192);
     const paletteTex = buildPaletteLUTTexture(gl);
     const displayProg = createProgramInfo(gl, [VS_QUAD, FS_DISPLAY]);
+    const stencilMarkProg = createProgramInfo(gl, [VS_QUAD, FS_STENCIL_MARK]);
     const pipeline = new WebGLProgramPipeline(gl);
 
     const liveUI = bendEngine.live_ui_start();
@@ -3240,6 +3149,7 @@ function ensureWorkstation(targetCanvas) {
         bcUboF32,
         paletteTex,
         displayProg,
+        stencilMarkProg,
         pipeline,
         computeProg: null,
         compiled: null,
@@ -3247,6 +3157,11 @@ function ensureWorkstation(targetCanvas) {
             stateA: null,
             stateB: null,
             display: null,
+            stencilRb: null,
+            stencilFbo: null,
+            stencilFormat: 0,
+            stencilAttachment: 0,
+            stencilReady: false,
             hasDisplay: false,
             w: 0,
             h: 0,
@@ -3255,9 +3170,17 @@ function ensureWorkstation(targetCanvas) {
         rafId: null,
         gpuFence: null,
         gpuFenceAt: 0,
-        adaptiveBatchScale: 1.0,
+        lastSubmitFrameTs: -1,
+        lastPolledFrameTs: -1,
+        adaptiveBatchScale: 0.0625,
+        lastChunkSteps: 0,
+        lastPlannedBatchCap: 0,
+        hasPresentedCurrentDisplay: false,
         lastComputeFrameTime: 0.0,
+        lastGpuSubmitAt: 0.0,
         didComputePrevFrame: false,
+        wasContinuationFrame: false,
+        fenceWasPolled: false,
         liveUI,
         remainingSteps: Number(liveUI.remaining_steps),
         completedSteps: Number(liveUI.completed_steps),
@@ -3266,9 +3189,19 @@ function ensureWorkstation(targetCanvas) {
         pendingCompute: false,
         dirtyDisplay: Boolean(liveUI.dirty_display),
         continueFromDisplay: false,
+        stencilValid: false,
+        stepsSinceStencilMark: 0,
+        activePrecisionTier: 2,
+        displayPrecisionTier: 2,
         lastCompletedChainCount: 0,
         lastBaseComputeSignature: '',
         activeComputeCam: null,
+        activeComputePlaneParams: null,
+        activeComputeCamSig: '',
+        displayPlaneParams: null,
+        displayCamSig: '',
+        presentedPlaneParams: null,
+        presentedCamSig: '',
         lastComputeSignature: '',
         lastCamSignature: '',
         lastStyleSignature: '',
@@ -3283,32 +3216,8 @@ function ensureWorkstation(targetCanvas) {
             e => {
                 e.preventDefault();
                 if (ws) {
-                    if (ws.rafId !== null && typeof cancelAnimationFrame === 'function') {
-                        cancelAnimationFrame(ws.rafId);
-                        ws.rafId = null;
-                    }
-                    ws.pipeline?.dispose();
-                    ws.pipeline = null;
-                    ws.computeProg = null;
-                    ws.displayProg = null;
-                    ws.lastUboSignature = '';
-                    ws.paletteTex = null;
-                    ws.bcUbo = null;
-                    ws.vao = null;
-                    ws.vbo = null;
-                    ws.gpuFence = null;
-                    ws.gpuFenceAt = 0;
-                    if (ws.fbos) {
-                        ws.fbos.stateA = null;
-                        ws.fbos.stateB = null;
-                        ws.fbos.display = null;
-                        ws.fbos.hasDisplay = false;
-                        ws.fbos.w = 0;
-                        ws.fbos.h = 0;
-                    }
-                    if (ws.liveUI) {
-                        ws.liveUI.has_display = false;
-                    }
+                    disposeWorkstationResources(ws);
+                    if (ws.liveUI) ws.liveUI.has_display = false;
                 }
             },
             false
@@ -3327,6 +3236,56 @@ function ensureWorkstation(targetCanvas) {
     return ws;
 }
 
+function attachSharedStencilToFBOs(gl, fbos, fboW, fboH) {
+    if (!fbos.stencilRb) {
+        fbos.stencilRb = gl.createRenderbuffer();
+    }
+    if (!fbos.stencilFbo) {
+        fbos.stencilFbo = gl.createFramebuffer();
+    }
+
+    const candidates = fbos.stencilFormat
+        ? [[fbos.stencilFormat, fbos.stencilAttachment]]
+        : [
+            [gl.STENCIL_INDEX8, gl.STENCIL_ATTACHMENT],
+            [gl.DEPTH24_STENCIL8, gl.DEPTH_STENCIL_ATTACHMENT]
+        ];
+
+    fbos.stencilReady = false;
+    for (const [fmt, attachPoint] of candidates) {
+        gl.bindRenderbuffer(gl.RENDERBUFFER, fbos.stencilRb);
+        gl.renderbufferStorage(gl.RENDERBUFFER, fmt, fboW, fboH);
+
+        for (const fbo of [fbos.stateA, fbos.stateB, fbos.display]) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.framebuffer);
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachPoint, gl.RENDERBUFFER, fbos.stencilRb);
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbos.stencilFbo);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachPoint, gl.RENDERBUFFER, fbos.stencilRb);
+        gl.drawBuffers([gl.NONE]);
+
+        const stencilOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbos.stateA.framebuffer);
+        const stateOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        if (stencilOk && stateOk) {
+            fbos.stencilFormat = fmt;
+            fbos.stencilAttachment = attachPoint;
+            fbos.stencilReady = true;
+            break;
+        }
+        // Detach failed candidate cleanly
+        for (const fbo of [fbos.stateA, fbos.stateB, fbos.display]) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.framebuffer);
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachPoint, gl.RENDERBUFFER, null);
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbos.stencilFbo);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachPoint, gl.RENDERBUFFER, null);
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
 function ensureWorkstationFBOs(w, fboW, fboH) {
     const { gl, fbos } = w;
     if (fbos.w === fboW && fbos.h === fboH && fbos.stateA && fbos.stateB && fbos.display) return;
@@ -3339,12 +3298,26 @@ function ensureWorkstationFBOs(w, fboW, fboH) {
         fbos.stateB = createFBO2Attachments(gl, fboW, fboH);
         fbos.display = createFBO2Attachments(gl, fboW, fboH);
     }
+    attachSharedStencilToFBOs(gl, fbos, fboW, fboH);
+    w.stencilValid = false;
+    w.stepsSinceStencilMark = 0;
     fbos.hasDisplay = false;
     fbos.readIdx = 0;
     w.liveUI.has_display = false;
     w.liveUI.read_idx = 0;
     fbos.w = fboW;
     fbos.h = fboH;
+    w.adaptiveBatchScale = 1.0;
+    w.lastChunkSteps = 0;
+    w.lastPlannedBatchCap = 0;
+    w.hasPresentedCurrentDisplay = false;
+    w.didComputePrevFrame = false;
+    w.wasContinuationFrame = false;
+    w.fenceWasPolled = false;
+    w.displayPlaneParams = null;
+    w.displayCamSig = '';
+    w.presentedPlaneParams = null;
+    w.presentedCamSig = '';
 }
 
 function startWorkstationComputeJob(w, runtimeState, planeParams) {
@@ -3353,7 +3326,7 @@ function startWorkstationComputeJob(w, runtimeState, planeParams) {
     w.liveUI.chain_enabled = workstationState.chainEnabled;
     w.liveUI.chain_count = workstationState.chainCount;
     w.liveUI.read_idx = w.fbos.readIdx;
-    w.liveUI.has_display = true;
+    w.liveUI.has_display = Boolean(w.liveUI.has_display || w.fbos.hasDisplay);
     const nextUI = bendEngine.live_ui_preempt(w.liveUI);
     const outerMul = Math.max(1, w.compiled?.outerChainCount ?? 1);
     if (outerMul > 1) {
@@ -3361,11 +3334,19 @@ function startWorkstationComputeJob(w, runtimeState, planeParams) {
         nextUI.active_total_steps = Number(nextUI.active_total_steps) * outerMul;
     }
     syncFromBendUI(w, nextUI);
-    w.fbos.hasDisplay = Number(nextUI.remaining_steps) === 0 && Boolean(nextUI.has_display);
     w.continueFromDisplay = false;
+    w.stencilValid = false;
+    w.stepsSinceStencilMark = 0;
     w.lastCompletedChainCount = 0;
     w.pendingCompute = false;
     w.activeComputeCam = syncBigIntCameraFromPlaneParams(planeParams);
+    w.activeComputePlaneParams = snapshotPlaneParamsForOverlay(planeParams);
+    w.activeComputeCamSig = buildCameraSignature(planeParams);
+    const prevTier = w.activePrecisionTier;
+    w.activePrecisionTier = computeCertifiedPrecisionTier(planeParams, w.compiled, runtimeState, Math.max(w.fbos.w, w.fbos.h));
+    if (prevTier !== w.activePrecisionTier && w.activePrecisionTier > prevTier) {
+        w.adaptiveBatchScale = Math.max(1.0, w.adaptiveBatchScale * 0.5);
+    }
     workstationState.centerBigX = planeParams?.centerBigX ?? 0n;
     workstationState.centerBigY = planeParams?.centerBigY ?? 0n;
     workstationState.scaleMant = planeParams?.scaleMant ?? 2.4;
@@ -3375,6 +3356,8 @@ function startWorkstationComputeJob(w, runtimeState, planeParams) {
 function tryExtendWorkstationComputeJob(w, runtimeState, planeParams, nextCount) {
     const prevCount = w.lastCompletedChainCount || 0;
     if (!runtimeState?.chainingEnabled || !w.fbos?.hasDisplay || !w.fbos.display || w.needSeedPass || w.remainingSteps > 0 || prevCount < 1 || nextCount <= prevCount) return false;
+    const nextTier = computeCertifiedPrecisionTier(planeParams, w.compiled, runtimeState, Math.max(w.fbos.w, w.fbos.h));
+    if (nextTier !== w.displayPrecisionTier) return false;
     const mul = Math.max(1, w.compiled?.outerChainCount ?? 1);
     workstationState.chainEnabled = true;
     workstationState.chainCount = nextCount;
@@ -3386,8 +3369,13 @@ function tryExtendWorkstationComputeJob(w, runtimeState, planeParams, nextCount)
     });
     w.fbos.hasDisplay = true;
     w.continueFromDisplay = true;
+    w.stencilValid = false;
+    w.stepsSinceStencilMark = 0;
+    w.activePrecisionTier = nextTier;
     w.pendingCompute = false;
     w.activeComputeCam = syncBigIntCameraFromPlaneParams(planeParams);
+    w.activeComputePlaneParams = snapshotPlaneParamsForOverlay(planeParams);
+    w.activeComputeCamSig = buildCameraSignature(planeParams);
     return true;
 }
 
@@ -3488,9 +3476,32 @@ function uploadBytecodeUBO(w, runtimeState, uboSig) {
     w.lastUboSignature = uboSig || '';
 }
 
-function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, totalStepsForJob, camUniforms, runtimeState, uboSig) {
+function markSettledStencilPass(w, writeFbo) {
+    const { gl, fbos, stencilMarkProg, vao } = w;
+    if (!fbos.stencilReady || !fbos.stencilFbo || !stencilMarkProg) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbos.stencilFbo);
+    gl.viewport(0, 0, fbos.w, fbos.h);
+    gl.colorMask(false, false, false, false);
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilMask(0xff);
+    gl.stencilFunc(gl.ALWAYS, 1, 0xff);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+    gl.useProgram(stencilMarkProg.program);
+    gl.bindVertexArray(vao);
+    setProgramUniforms(gl, stencilMarkProg, {
+        u_stateReTex: writeFbo.attachments[0]
+    });
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    gl.disable(gl.STENCIL_TEST);
+    gl.colorMask(true, true, true, true);
+    w.stencilValid = true;
+}
+
+function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, totalStepsForJob, camUniforms, runtimeState, uboSig, hasMorePassesAfter) {
     const { gl, fbos, computeProg, vao } = w;
-    const readFbo = (w.continueFromDisplay && fbos.display)
+    const isExtSeed = Boolean(w.continueFromDisplay && fbos.display);
+    const readFbo = isExtSeed
         ? fbos.display
         : (fbos.readIdx === 0 ? fbos.stateA : fbos.stateB);
     const writeFbo = fbos.readIdx === 0 ? fbos.stateB : fbos.stateA;
@@ -3498,12 +3509,33 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
     const seedRe = Number(runtimeState.chainSeed?.re) || 0;
     const seedIm = Number(runtimeState.chainSeed?.im) || 0;
     const paramUniforms = computeParameterUniforms(runtimeState);
+    const canMirrorTag = passIndex > 0 && !isExtSeed ? 1 : 0;
 
     uploadBytecodeUBO(w, runtimeState, uboSig);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo.framebuffer);
     gl.viewport(0, 0, fbos.w, fbos.h);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+
+    // Hardware Early-Stencil culling: clear stencil on pass 0 / extension start; cull mirrored settled pixels (stencil==1) on later passes
+    if (fbos.stencilReady) {
+        if (passIndex === 0 || isExtSeed) {
+            gl.disable(gl.STENCIL_TEST);
+            gl.stencilMask(0xff);
+            gl.clearStencil(0);
+            gl.clear(gl.STENCIL_BUFFER_BIT);
+            w.stencilValid = false;
+            w.stepsSinceStencilMark = 0;
+        } else if (w.stencilValid) {
+            gl.enable(gl.STENCIL_TEST);
+            gl.stencilMask(0x00);
+            gl.stencilFunc(gl.EQUAL, 0, 0xff);
+            gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+        } else {
+            gl.disable(gl.STENCIL_TEST);
+        }
+    }
+
     gl.useProgram(computeProg.program);
     gl.bindVertexArray(vao);
     setProgramUniforms(gl, computeProg, {
@@ -3515,6 +3547,8 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
         u_scaleQS: camUniforms.scaleQS,
         u_zero: 0.0,
         u_zeroBits: 0,
+        u_precisionTier: w.activePrecisionTier ?? 2,
+        u_canMirrorTag: canMirrorTag,
         u_passIndex: passIndex,
         u_batchSteps: batchSteps,
         u_completedSteps: doneBeforePass,
@@ -3534,6 +3568,18 @@ function runWorkstationComputePass(w, passIndex, batchSteps, doneBeforePass, tot
     });
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
+
+    if (fbos.stencilReady) {
+        gl.disable(gl.STENCIL_TEST);
+        gl.stencilMask(0xff);
+        if (canMirrorTag === 1 && hasMorePassesAfter) {
+            w.stepsSinceStencilMark = (w.stepsSinceStencilMark || 0) + batchSteps;
+            if (!w.stencilValid || w.stepsSinceStencilMark >= 8) {
+                markSettledStencilPass(w, writeFbo);
+                w.stepsSinceStencilMark = 0;
+            }
+        }
+    }
 }
 
 function buildUboSignature(compiled, runtimeState) {
@@ -3599,10 +3645,6 @@ export function synchronizePlanarDomainVisibility() {
     return visible;
 }
 
-export function hasPlanarDomainDisplay() {
-    return Boolean(ws && ws.fbos && ws.fbos.hasDisplay);
-}
-
 export function isPlanarDomainComputing() {
     return Boolean(
         state.domainColoringEnabled &&
@@ -3614,12 +3656,14 @@ export function isPlanarDomainComputing() {
     );
 }
 
-export function cancelPlanarDomainColoring() {
+function cancelPlanarDomainColoring() {
     if (ws) {
         if (ws.rafId !== null && typeof cancelAnimationFrame === 'function') {
             cancelAnimationFrame(ws.rafId);
             ws.rafId = null;
         }
+        ws.presentedPlaneParams = null;
+        ws.presentedCamSig = '';
     }
 }
 
@@ -3687,18 +3731,31 @@ subscribeState(() => {
 
 function scheduleWorkstationFrame(w, pP) {
     if (!w || w.rafId !== null || typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') return;
-    w.rafId = requestAnimationFrame(() => {
+    w.rafId = requestAnimationFrame(ts => {
         w.rafId = null;
         if (!state.domainColoringEnabled || !w.canvas || w.canvas.hidden) {
             return;
         }
-        stepWorkstationFrame(w, pP || zPlaneParams);
+        stepWorkstationFrame(w, pP || zPlaneParams, ts, true);
     });
 }
 
-function stepWorkstationFrame(w, pP = zPlaneParams) {
+function stepWorkstationFrame(w, pP = zPlaneParams, frameTs = null, fromScheduler = false) {
     const { gl, fbos } = w;
     if (!gl || gl.isContextLost()) return false;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const hasFrameTs = typeof frameTs === 'number' && Number.isFinite(frameTs);
+
+    // Prevent double-rAF same-frame collision between redraw-scheduler and workstation continuation loop:
+    // never re-poll a fence submitted earlier in the exact same animation frame or falsely throttle batch scale.
+    if (hasFrameTs && (w.lastSubmitFrameTs === frameTs || w.lastPolledFrameTs === frameTs)) {
+        const stillNeedsFollowup = w.needSeedPass || w.remainingSteps > 0 || w.pendingCompute || w.dirtyDisplay || w.gpuFence !== null;
+        if (stillNeedsFollowup) {
+            scheduleWorkstationFrame(w, pP);
+        }
+        return true;
+    }
+
     if (w.rafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(w.rafId);
         w.rafId = null;
@@ -3706,10 +3763,11 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
 
     // Non-blocking WebGL2 GPU fence pacing: cap in-flight compute frames at <= 1 so continuous
     // pan/zoom never floods the GPU command queue or stalls browser input/compositing.
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (w.gpuFence && typeof gl.getSyncParameter === 'function') {
         const syncStatus = gl.getSyncParameter(w.gpuFence, gl.SYNC_STATUS);
-        if (syncStatus === gl.UNSIGNALED && (now - w.gpuFenceAt) < 2000) {
+        if (syncStatus === gl.UNSIGNALED && !gl.isContextLost()) {
+            w.fenceWasPolled = true;
+            if (hasFrameTs) w.lastPolledFrameTs = frameTs;
             scheduleWorkstationFrame(w, pP);
             return true;
         }
@@ -3717,26 +3775,37 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.gpuFence = null;
     }
 
-    // 120 FPS adaptive batch controller: ignore idle gaps & preserve full throughput on 60Hz+ displays
-    if (w.didComputePrevFrame && w.lastComputeFrameTime > 0) {
-        const frameDt = now - w.lastComputeFrameTime;
-        if (frameDt > 0 && frameDt < 200.0) {
-            if (frameDt > 22.0) {
-                w.adaptiveBatchScale = Math.max(0.25, w.adaptiveBatchScale * (16.0 / Math.min(frameDt, 80.0)));
-            } else if (frameDt < 18.5) {
-                w.adaptiveBatchScale = Math.min(1.5, w.adaptiveBatchScale * 1.15);
+    // Law 2: Strict interactive adaptive GPU batch controller (throttles immediately on real fence poll or overrun;
+    // scales smoothly upward when GPU fence feedback proves sustained 60Hz+ headroom on saturated batches)
+    if (w.didComputePrevFrame && w.lastGpuSubmitAt > 0 && (w.wasContinuationFrame || w.fenceWasPolled)) {
+        const gpuDt = now - w.lastGpuSubmitAt;
+        if (gpuDt > 0) {
+            if (w.fenceWasPolled || gpuDt > 22.0) {
+                const shrink = Math.min(w.fenceWasPolled ? 0.5 : 0.8, 14.0 / Math.max(22.0, gpuDt));
+                w.adaptiveBatchScale = Math.max(0.03125, w.adaptiveBatchScale * shrink);
+            } else if (gpuDt <= 19.0 && w.lastChunkSteps >= w.lastPlannedBatchCap && w.lastPlannedBatchCap > 0) {
+                w.adaptiveBatchScale = Math.min(256.0, w.adaptiveBatchScale * 2.0);
             }
         }
     }
     w.lastComputeFrameTime = now;
     w.didComputePrevFrame = false;
+    w.wasContinuationFrame = false;
+    w.fenceWasPolled = false;
 
     const cssW = Math.max(1, Math.floor(pP?.width || w.canvas.clientWidth || 0));
     const cssH = Math.max(1, Math.floor(pP?.height || w.canvas.clientHeight || 0));
     if (cssW === 0 || cssH === 0) return false;
 
-    const dispW = cssW;
-    const dispH = cssH;
+    const dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? Math.max(1, Math.min(window.devicePixelRatio, 2))
+        : 1;
+    const maxTex = w.maxTex || 8192;
+    const resScale = Number.isFinite(Number(state.domainResScale)) && Number(state.domainResScale) > 0
+        ? Number(state.domainResScale)
+        : 1.5;
+    const sizing = computeWorkstationCanvasSizing(cssW, cssH, dpr, resScale, maxTex);
+    const { dispW, dispH, fboW, fboH } = sizing;
 
     // Single universal shader: compile once non-blockingly via KHR_parallel_shader_compile; never recompile on switches/edits
     if (!w.computeProg) {
@@ -3761,16 +3830,10 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.canvas.width = dispW;
         w.canvas.height = dispH;
         w.lastComputeSignature = '';
+        w.hasPresentedCurrentDisplay = false;
     }
 
-    const resScale = Number.isFinite(Number(state.domainResScale)) && Number(state.domainResScale) > 0
-        ? Number(state.domainResScale)
-        : 1.5;
     workstationState.resScale = resScale;
-    const maxTex = w.maxTex || 8192;
-    const fboScaleCap = Math.min(resScale, maxTex / Math.max(1, dispW, dispH));
-    const fboW = Math.max(1, Math.floor(dispW * fboScaleCap));
-    const fboH = Math.max(1, Math.floor(dispH * fboScaleCap));
     if (fbos.w !== fboW || fbos.h !== fboH || !fbos.stateA) {
         ensureWorkstationFBOs(w, fboW, fboH);
         w.lastComputeSignature = '';
@@ -3784,7 +3847,11 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     const styleSig = buildStyleSignature(state);
 
     if (computeSig !== w.lastComputeSignature) {
-        const sameBaseAndCam = baseComputeSig === w.lastBaseComputeSignature && camSig === w.lastCamSignature;
+        const baseChanged = baseComputeSig !== w.lastBaseComputeSignature;
+        const sameBaseAndCam = !baseChanged && camSig === w.lastCamSignature;
+        if (baseChanged) {
+            w.adaptiveBatchScale = Math.min(w.adaptiveBatchScale, 0.0625);
+        }
         w.lastComputeSignature = computeSig;
         w.lastBaseComputeSignature = baseComputeSig;
         w.lastCamSignature = camSig;
@@ -3801,6 +3868,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         w.lastStyleSignature = styleSig;
         syncWorkstationStateFromCore(w, state);
         w.dirtyDisplay = true;
+        w.hasPresentedCurrentDisplay = false;
         w.liveUI.dirty_display = true;
     }
 
@@ -3812,12 +3880,20 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     let didGlWork = false;
 
     if (isBusyCompute && w.computeProg && w.compiled) {
-        // Law 44, Law 54, Law 61 & Law 62: adaptive non-blocking progressive batch (1 full interactive batch per frame, zero partial-depth pumping)
-        const baseBatch = w.compiled.batchSize;
+        // Law 1, Law 2, Law 3 & Law 4: pixel-area-budgeted certified batch size + Hardware Early-Stencil culling
+        const activeTier = w.activePrecisionTier ?? 2;
+        const dispatchBatch = computeBatchCapFromSizing(
+            sizing,
+            w.compiled.isHeavy ? 1 : 0,
+            w.compiled.astWeight || 1,
+            activeTier,
+            w.adaptiveBatchScale
+        );
         const singlePassDeriv = Boolean(w.compiled.isDerivative && workstationState.mode === 0);
-        const batchCap = singlePassDeriv ? w.remainingSteps : Math.max(1, Math.round(baseBatch * w.adaptiveBatchScale));
+        const batchCap = singlePassDeriv ? w.remainingSteps : dispatchBatch.batchCap;
         const passIdx = w.needSeedPass ? 0 : 1;
         const chunk = Math.min(w.remainingSteps, batchCap);
+        const hasMorePassesAfter = (w.remainingSteps - chunk) > 0;
         runWorkstationComputePass(
             w,
             passIdx,
@@ -3826,13 +3902,18 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
             w.activeTotalSteps,
             w.activeComputeCam || syncBigIntCameraFromPlaneParams(pP),
             state,
-            uboSig
+            uboSig,
+            hasMorePassesAfter
         );
         w.continueFromDisplay = false;
+        w.lastChunkSteps = chunk;
+        w.lastPlannedBatchCap = batchCap;
         const liveUI = w.liveUI;
         syncFromBendUI(w, bendEngine.live_ui_step_batch(liveUI, batchCap));
         didGlWork = true;
         w.didComputePrevFrame = true;
+        w.lastGpuSubmitAt = now;
+        w.wasContinuationFrame = hasMorePassesAfter;
 
         if (w.remainingSteps <= 0) {
             // Law 13 & Law 43: atomic swap of the completed f^(N)(z) FBO into fbos.display
@@ -3846,9 +3927,13 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
                 fbos.stateA = tmp;
             }
             fbos.hasDisplay = true;
+            w.displayPrecisionTier = activeTier;
+            w.displayPlaneParams = w.activeComputePlaneParams;
+            w.displayCamSig = w.activeComputeCamSig;
             w.lastCompletedChainCount = workstationState.chainCount;
             w.liveUI.has_display = true;
             w.dirtyDisplay = true;
+            w.hasPresentedCurrentDisplay = false;
             w.liveUI.dirty_display = true;
 
             if (w.pendingCompute) {
@@ -3857,14 +3942,20 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
         }
     }
 
-    // Law 58: Bend-verified zero-blackout display presentation guard
+    // Law 58: Bend-verified zero-blackout direct-streaming display presentation guard
     const liveUI = w.liveUI;
-    const mustPresent = Boolean(bendEngine.live_ui_must_present(didGlWork, liveUI));
-    if (mustPresent && (fbos.hasDisplay || w.completedSteps > 0)) {
+    const mustPresent = Boolean(bendEngine.live_ui_must_present(didGlWork, liveUI)) || Boolean(didGlWork && w.completedSteps > 0);
+    const skipRedundantDisplay = Boolean(fbos.hasDisplay && !w.dirtyDisplay && w.hasPresentedCurrentDisplay);
+    let presentedCameraChanged = false;
+    if (mustPresent && !skipRedundantDisplay && (fbos.hasDisplay || w.completedSteps > 0)) {
         w.dirtyDisplay = false;
         liveUI.dirty_display = false;
+        liveUI.has_display = true;
         const latestComputeFbo = fbos.readIdx === 1 ? fbos.stateB : fbos.stateA;
         const stateFbo = fbos.hasDisplay ? fbos.display : latestComputeFbo;
+        const displayTier = stateFbo === fbos.display
+            ? (w.displayPrecisionTier ?? w.activePrecisionTier ?? 1)
+            : (w.activePrecisionTier ?? 1);
         const state = workstationState;
         const activeSsaa = state.resScale;
 
@@ -3881,22 +3972,47 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
             u_fboResolution: [fbos.w, fbos.h],
             u_zero: 0.0,
             u_zeroBits: 0,
-            u_recurrenceMode: Number(bendEngine.live_ui_is_recurrence(workstationState.mode, workstationState.chainEnabled)),
-            u_palette: workstationState.palette,
+            u_precisionTier: displayTier,
+            u_recurrenceMode: Number(bendEngine.live_ui_is_recurrence(state.mode, state.chainEnabled)),
+            u_palette: state.palette,
             u_paletteCount: domainPalettes.length,
-            u_showModulus: workstationState.showModulus ? 1 : 0,
-            u_showPhase: workstationState.showPhase ? 1 : 0,
+            u_showModulus: state.showModulus ? 1 : 0,
+            u_showPhase: state.showPhase ? 1 : 0,
             u_ssaa: activeSsaa,
-            u_bcs: [workstationState.brightness, workstationState.contrast, workstationState.saturation]
+            u_bcs: [state.brightness, state.contrast, state.saturation]
         });
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.bindVertexArray(null);
+        if (stateFbo === fbos.display) {
+            w.hasPresentedCurrentDisplay = true;
+        }
+
+        const nextPresentedParams = fbos.hasDisplay
+            ? (w.displayPlaneParams || w.activeComputePlaneParams)
+            : w.activeComputePlaneParams;
+        const nextPresentedCamSig = fbos.hasDisplay
+            ? (w.displayCamSig || w.activeComputeCamSig)
+            : w.activeComputeCamSig;
+        if (nextPresentedParams) {
+            presentedCameraChanged = nextPresentedCamSig !== w.presentedCamSig;
+            w.presentedPlaneParams = nextPresentedParams;
+            w.presentedCamSig = nextPresentedCamSig;
+        }
     }
 
-    if (didGlWork && typeof gl.fenceSync === 'function') {
-        w.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        w.gpuFenceAt = now;
-        gl.flush();
+    if (didGlWork) {
+        if (hasFrameTs) w.lastSubmitFrameTs = frameTs;
+        if (typeof gl.fenceSync === 'function') {
+            w.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            w.gpuFenceAt = now;
+            gl.flush();
+        }
+    }
+
+    // When a deferred continuation frame presents a new camera, commit the 2D axes overlay
+    // synchronously in this exact animation frame so both canvases swap in the same compositor VSync.
+    if (fromScheduler && presentedCameraChanged && domainPresentedListener) {
+        domainPresentedListener(hasFrameTs ? frameTs : now);
     }
 
     const stillRunning = w.needSeedPass || w.remainingSteps > 0 || w.pendingCompute || w.dirtyDisplay;
@@ -3907,7 +4023,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams) {
     return true;
 }
 
-export function renderPlanarDomainColoring(tCtxOrCanvas, pP = zPlaneParams) {
+export function renderPlanarDomainColoring(tCtxOrCanvas, pP = zPlaneParams, frameTs = null) {
     synchronizePlanarDomainVisibility();
     const targetCanvas =
         tCtxOrCanvas && typeof tCtxOrCanvas.getContext === 'function'
@@ -3916,7 +4032,7 @@ export function renderPlanarDomainColoring(tCtxOrCanvas, pP = zPlaneParams) {
 
     const w = ensureWorkstation(targetCanvas);
     if (!w) return false;
-    return stepWorkstationFrame(w, pP);
+    return stepWorkstationFrame(w, pP, frameTs, false);
 }
 
 // ============================================================================
@@ -3928,27 +4044,7 @@ function glslSmoothstep(edge0, edge1, x) {
 }
 
 function evaluateCatmullRomPalette(paletteId, normPhase) {
-    const stops = getDomainPaletteStops(paletteId);
-    const rgbs = stops.length > 1 &&
-        stops[0][0] === stops[stops.length - 1][0] &&
-        stops[0][1] === stops[stops.length - 1][1] &&
-        stops[0][2] === stops[stops.length - 1][2]
-        ? stops.slice(0, -1)
-        : stops;
-    const N = rgbs.length;
-    const wrapped = ((normPhase % 1.0) + 1.0) % 1.0;
-    const u = wrapped * N;
-    const i = Math.floor(u) % N;
-    const t = u - Math.floor(u);
-    const p0 = rgbs[(i - 1 + N) % N];
-    const p1 = rgbs[i];
-    const p2 = rgbs[(i + 1) % N];
-    const p3 = rgbs[(i + 2) % N];
-    return [
-        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[0], p1[0], p2[0], p3[0], t))),
-        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[1], p1[1], p2[1], p3[1], t))),
-        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[2], p1[2], p2[2], p3[2], t)))
-    ];
+    return sampleCatmullRomStops(getClosedPaletteStops(paletteId), normPhase);
 }
 
 export function domainColorForValue(re, im, runtimeState) {

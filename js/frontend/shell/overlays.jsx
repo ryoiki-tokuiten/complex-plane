@@ -29,7 +29,7 @@ const RangeControls = ({ controls, labelClass = '' }) => controls.map(([id, labe
         outputId={outputId} outputValue={value} min={min} max={max} step={step} value={value} data-tooltip={tooltip} />
 ));
 
-export function DomainColoringControls() {
+function DomainColoringControls() {
     return (
         <Ui as="div" id="domain_coloring_options_div" class="inspector-subpanel hidden">
             <div class="domain-palette-selector-container">
@@ -75,7 +75,7 @@ export function DomainColoringControls() {
     );
 }
 
-export function ManifoldControls() {
+function ManifoldControls() {
     return (
         <Ui as="div" id="manifold_options_div" class="inspector-subpanel hidden">
             <div class="control-group">
@@ -96,7 +96,7 @@ export function ManifoldControls() {
     );
 }
 
-export function RiemannSurfaceControls() {
+function RiemannSurfaceControls() {
     return (
         <Ui as="div" id="riemann_surface_options_div" class="inspector-subpanel hidden">
             <div class="control-group">
@@ -120,7 +120,7 @@ export function RiemannSurfaceControls() {
     );
 }
 
-export function TaylorSeriesControls() {
+function TaylorSeriesControls() {
     return (
         <Ui as="div" id="taylor_series_options_detail_div" class="inspector-subpanel hidden">
             <div class="taylor-series-header">

@@ -1,7 +1,7 @@
 import * as engine from './complex-engine.js';
+import { isFiniteComplex } from '../utils/numeric-contracts.js';
 
 const TWO_PI = Math.PI * 2;
-const isFiniteComplex = v => Boolean(v && Number.isFinite(v.re) && Number.isFinite(v.im));
 
 function buildPlanarFrame(payload) {
     const {
@@ -351,7 +351,7 @@ function buildRasterManifoldTask({ mapOptions, xMin, yMin, width, height, res, e
     };
 }
 
-export const WORKER_TASKS = Object.freeze({
+const WORKER_TASKS = Object.freeze({
     buildPlanarFrame,
     buildManifoldFrame,
     computeCriticalPointsTask,

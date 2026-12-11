@@ -83,11 +83,12 @@ const f32_round = function f32_round(s) {
 };
 
 const char_new = function char_new(c) {
-  return c < 55296 || c >= 57344 && c <= 1114111 ? String.fromCodePoint(c) : String.fromCharCode(56320, c >>> 22, c >>> 11 & 2047, c & 2047);
+  return c < 55296 ? String.fromCharCode(c) : c >= 57344 && c <= 1114111 ? String.fromCodePoint(c) : String.fromCharCode(56320, c >>> 22, c >>> 11 & 2047, c & 2047);
 };
 
 function char_len(s, at = 0) {
-  return s[at] === "\uDC00" ? 4 : s.codePointAt(at) > 0xFFFF ? 2 : 1;
+  const c = s.codePointAt(at);
+  return c === 0xDC00 ? 4 : c > 0xFFFF ? 2 : 1;
 }
 
 function char_code(s) {
@@ -130,9 +131,9 @@ function array_node(a, b) {
   return a.concat(b);
 }
 
-function array_rmw(a, i, f) {
-  const old = a[i %= a.length];
-  a[i] = f(old);
+function array_swap(a, i, v) {
+  const old = a[i &= a.length - 1];
+  a[i] = v;
   return tup_new(a, old);
 }
 
@@ -2340,8 +2341,130 @@ function $pan_zoom_queue_stalls(_queued_frames_0) {
   return 0;
 }
 
+function $certified_tier_from_48(_le48_0) {
+  if (_le48_0) {
+    return 1;
+  } else {
+    return 2;
+  }
+}
+
+function $certified_tier_from_24(_le24_0, _req_bits_0) {
+  if (_le24_0) {
+    return 0;
+  } else {
+    return $certified_tier_from_48($$Nat_is_le(_req_bits_0, 48));
+  }
+}
+
+function $certified_precision_tier(_req_bits_0) {
+  return $certified_tier_from_24($$Nat_is_le(_req_bits_0, 24), _req_bits_0);
+}
+
+function $tier_mantissa_bits(_tier_0) {
+  return TAB_2[Math.min(_tier_0, 2)];
+}
+
+function $tier_word_cost(_tier_0) {
+  return TAB_3[Math.min(_tier_0, 2)];
+}
+
+function $qs96_unconditional_cost() {
+  return 16;
+}
+
+function $adaptive_precision_recompiles(_tier_0) {
+  return 0;
+}
+
+function $adaptive_precision_shader(_cfg_0, _tier_0) {
+  return $universal_shader_of(_cfg_0);
+}
+
+function $live_ui_certified_batch_cap_fast(_tier_0) {
+  return TAB_4[Math.min(_tier_0, 2)];
+}
+
+function $live_ui_certified_batch_cap_heavy(_tier_0) {
+  return TAB_5[Math.min(_tier_0, 2)];
+}
+
+function $live_ui_certified_batch_cap(_frames_0, _op_cost_class_0, _tier_0) {
+  if (_op_cost_class_0 == 0) {
+    return $live_ui_certified_batch_cap_fast(_tier_0);
+  } else {
+    return $live_ui_certified_batch_cap_heavy(_tier_0);
+  }
+}
+
+function $early_stencil_settled_cost() {
+  return 0;
+}
+
+function $unculled_settled_cost(_steps_0) {
+  return nat_chk(_steps_0 + 1);
+}
+
+function $make_release_profile(_min_precision_bits_0, _avg_precision_bits_0, _core_op_speedup_0, _hd_4k_speedup_0, _shader_inlined_stmts_0, _compile_worst_us_0, _smoothness_score_0, _shader_recompiles_0, _panel_quality_score_0, _max_panel_draw_cost_0) {
+  return {$: "Release", "min_precision_bits": _min_precision_bits_0, "avg_precision_bits": _avg_precision_bits_0, "core_op_speedup": _core_op_speedup_0, "hd_4k_speedup": _hd_4k_speedup_0, "shader_inlined_stmts": _shader_inlined_stmts_0, "compile_worst_us": _compile_worst_us_0, "smoothness_score": _smoothness_score_0, "shader_recompiles": _shader_recompiles_0, "panel_quality_score": _panel_quality_score_0, "max_panel_draw_cost": _max_panel_draw_cost_0};
+}
+
+function $is_non_regressing(_prev_0, _next_0) {
+  const _p_minb_0 = _prev_0["min_precision_bits"];
+  const _p_avgb_0 = _prev_0["avg_precision_bits"];
+  const _p_ops_0 = _prev_0["core_op_speedup"];
+  const _p_hd_0 = _prev_0["hd_4k_speedup"];
+  const _p_stmts_0 = _prev_0["shader_inlined_stmts"];
+  const _p_comp_0 = _prev_0["compile_worst_us"];
+  const _p_smooth_0 = _prev_0["smoothness_score"];
+  const _p_recomp_0 = _prev_0["shader_recompiles"];
+  const _p_pqual_0 = _prev_0["panel_quality_score"];
+  const _p_dcost_0 = _prev_0["max_panel_draw_cost"];
+  const _n_minb_0 = _next_0["min_precision_bits"];
+  const _n_avgb_0 = _next_0["avg_precision_bits"];
+  const _n_ops_0 = _next_0["core_op_speedup"];
+  const _n_hd_0 = _next_0["hd_4k_speedup"];
+  const _n_stmts_0 = _next_0["shader_inlined_stmts"];
+  const _n_comp_0 = _next_0["compile_worst_us"];
+  const _n_smooth_0 = _next_0["smoothness_score"];
+  const _n_recomp_0 = _next_0["shader_recompiles"];
+  const _n_pqual_0 = _next_0["panel_quality_score"];
+  const _n_dcost_0 = _next_0["max_panel_draw_cost"];
+  return $Bool_and($$Bool_and($$Bool_and($$Bool_and($$Nat_is_le(_p_minb_0, _n_minb_0), $$Nat_is_le(_p_avgb_0, _n_avgb_0)), $$Bool_and($$Nat_is_le(_p_ops_0, _n_ops_0), $$Nat_is_le(_p_hd_0, _n_hd_0))), $$Bool_and($$Bool_and($$Nat_is_le(_n_stmts_0, _p_stmts_0), $$Nat_is_le(_n_comp_0, _p_comp_0)), $$Bool_and($$Nat_is_le(_p_smooth_0, _n_smooth_0), $$Nat_is_le(_n_recomp_0, _p_recomp_0)))), $$Bool_and($$Nat_is_le(_p_pqual_0, _n_pqual_0), $$Nat_is_le(_n_dcost_0, _p_dcost_0)));
+}
+
+function $release_gate_step(_ok_0, _prev_0, _cand_0) {
+  if (_ok_0) {
+    return _cand_0;
+  } else {
+    return _prev_0;
+  }
+}
+
+function $accept_release(_prev_0, _cand_0) {
+  return $release_gate_step($$is_non_regressing(_prev_0, _cand_0), _prev_0, _cand_0);
+}
+
+function $apply_release_chain($0, $1) {
+  for (;;) {
+    {
+      const _chain_0 = $0;
+      const _cur_0 = $1;
+      if (_chain_0.$ === "ChainEnd") {
+        return _cur_0;
+      } else {
+        const _cand_0 = _chain_0["cand"];
+        const _rest_0 = _chain_0["rest"];
+        $0 = _rest_0;
+        $1 = $$accept_release(_cur_0, _cand_0);
+        continue;
+      }
+    }
+  }
+}
+
 function $Nat_div(_a_0, _b_0) {
-  return $Pair_fst(nat_divmod(_a_0, _b_0));
+  return $Nat_div_go(nat_divmod(_a_0, _b_0));
 }
 
 function $Bool_and(_a_0, _b_0) {
@@ -2378,9 +2501,13 @@ function $Nat_is_gt(_a_0, _b_0) {
   return $Cmp_is_gt(cmp_new(_a_0, _b_0));
 }
 
-function $Pair_fst(_p_0) {
-  const _a_0 = _p_0["fst"];
-  return _a_0;
+function $Nat_is_le(_a_0, _b_0) {
+  return $Cmp_is_le(cmp_new(_a_0, _b_0));
+}
+
+function $Nat_div_go(_p_0) {
+  const _q_0 = _p_0["fst"];
+  return _q_0;
 }
 
 function $Cmp_is_eq(_c_0) {
@@ -2396,6 +2523,14 @@ function $Cmp_is_gt(_c_0) {
     return true;
   } else {
     return false;
+  }
+}
+
+function $Cmp_is_le(_c_0) {
+  if (_c_0.$ === "GT") {
+    return false;
+  } else {
+    return true;
   }
 }
 
@@ -2489,8 +2624,15 @@ const $$cache_has_tier = $cache_has_tier;
 const $$max_safe_inlined_stmts = $max_safe_inlined_stmts;
 const $$switch_shader_recompiles = $switch_shader_recompiles;
 const $$cpu_reconfig_us = $cpu_reconfig_us;
+const $$Nat_is_le = $Nat_is_le;
+const $$is_non_regressing = $is_non_regressing;
+const $$accept_release = $accept_release;
 const TAB_0 = [1, 0];
-const TAB_1 = [24, 8];export default {
+const TAB_1 = [24, 8];
+const TAB_2 = [24, 48, 96];
+const TAB_3 = [1, 4, 16];
+const TAB_4 = [64, 32, 16];
+const TAB_5 = [8, 4, 2];export default {
   "base_limbs": run_lib(() => run_loop($base_limbs()), 0),
   "extra_limbs": run_lib((a0) => run_loop($extra_limbs(nat_in(a0))), 1),
   "limbs_for_zoom": run_lib((a0) => run_loop($limbs_for_zoom(nat_in(a0))), 1),
@@ -2721,4 +2863,22 @@ const TAB_1 = [24, 8];export default {
   "camera_threshold_switches": run_lib((a0) => run_loop($camera_threshold_switches(nat_in(a0))), 1),
   "gpu_inflight_frames": run_lib((a0) => run_loop($gpu_inflight_frames(nat_in(a0))), 1),
   "pan_zoom_queue_stalls": run_lib((a0) => run_loop($pan_zoom_queue_stalls(nat_in(a0))), 1),
+  "certified_tier_from_48": run_lib((a0) => run_loop($certified_tier_from_48(a0)), 1),
+  "certified_tier_from_24": run_lib((a0,a1) => run_loop($certified_tier_from_24(a0,nat_in(a1))), 2),
+  "certified_precision_tier": run_lib((a0) => run_loop($certified_precision_tier(nat_in(a0))), 1),
+  "tier_mantissa_bits": run_lib((a0) => run_loop($tier_mantissa_bits(nat_in(a0))), 1),
+  "tier_word_cost": run_lib((a0) => run_loop($tier_word_cost(nat_in(a0))), 1),
+  "qs96_unconditional_cost": run_lib(() => run_loop($qs96_unconditional_cost()), 0),
+  "adaptive_precision_recompiles": run_lib((a0) => run_loop($adaptive_precision_recompiles(nat_in(a0))), 1),
+  "adaptive_precision_shader": run_lib((a0,a1) => run_loop($adaptive_precision_shader(a0,nat_in(a1))), 2),
+  "live_ui_certified_batch_cap_fast": run_lib((a0) => run_loop($live_ui_certified_batch_cap_fast(nat_in(a0))), 1),
+  "live_ui_certified_batch_cap_heavy": run_lib((a0) => run_loop($live_ui_certified_batch_cap_heavy(nat_in(a0))), 1),
+  "live_ui_certified_batch_cap": run_lib((a0,a1,a2) => run_loop($live_ui_certified_batch_cap(nat_in(a0),nat_in(a1),nat_in(a2))), 3),
+  "early_stencil_settled_cost": run_lib(() => run_loop($early_stencil_settled_cost()), 0),
+  "unculled_settled_cost": run_lib((a0) => run_loop($unculled_settled_cost(nat_in(a0))), 1),
+  "make_release_profile": run_lib((a0,a1,a2,a3,a4,a5,a6,a7,a8,a9) => run_loop($make_release_profile(nat_in(a0),nat_in(a1),nat_in(a2),nat_in(a3),nat_in(a4),nat_in(a5),nat_in(a6),nat_in(a7),nat_in(a8),nat_in(a9))), 10),
+  "is_non_regressing": run_lib((a0,a1) => run_loop($is_non_regressing(a0,a1)), 2),
+  "release_gate_step": run_lib((a0,a1,a2) => run_loop($release_gate_step(a0,a1,a2)), 3),
+  "accept_release": run_lib((a0,a1) => run_loop($accept_release(a0,a1)), 2),
+  "apply_release_chain": run_lib((a0,a1) => run_loop($apply_release_chain(a0,a1)), 2),
 };

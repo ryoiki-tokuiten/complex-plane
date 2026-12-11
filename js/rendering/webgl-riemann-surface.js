@@ -3,7 +3,7 @@ import { getCanvasBackgroundColor } from '../frontend/theme.js';
 import { computeTaylorSeriesCoefficients } from '../native/map-runtime.js';
 import { ZETA_REFLECTION_POINT_RE } from '../constants/numerical.js';
 import {
-  buildComplexMathLibraryGLSL,
+  COMPLEX_MATH_LIBRARY_GLSL,
   createWebGLProgramShared,
   getWebGLFunctionIdShared,
   WebGLProgramPipeline
@@ -178,12 +178,11 @@ vec2 complexPowIntSimple(vec2 z, int n) {
 }
 
 function buildSurfaceMathGLSL(appState, isDynamic) {
-  const allFuncs = { usedFids: null, useZeta: true, useGamma: true, useBessel: true, usePoly: true };
   const dynamic = isDynamic
     ? buildDynamicAggregateGLSL(appState, fn => getWebGLFunctionIdShared(fn, true))
     : { source: '' };
   return `const int RIEMANN_SURFACE_MAX_ITER = ${DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH};
-${buildComplexMathLibraryGLSL(allFuncs)}
+${COMPLEX_MATH_LIBRARY_GLSL}
 ${DOMAIN_DYNAMICS_GLSL}
 bool pointTouchesActiveBranchCut(vec2 z, float branchCutWidth) {
   if (branchCutWidth <= 0.0) return false;
@@ -222,13 +221,15 @@ bool complexPowRealOnSheet(vec2 z, float exponent, float branchIndex, float bran
 ${buildRiemannBytecodeEvaluatorGLSL()}
 bool evaluateBasicOnSheet(float functionId, vec2 z, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, out vec2 mapped) {
   float fId = floor(functionId + 0.5);
-  if (abs(fId - 6.0) < 0.5) return complexLnOnSheet(z, branchIndex, branchCutWidth, mapped);
-  if (abs(fId - 15.0) < 0.5) return complexPowRealOnSheet(z, fracPower, branchIndex, branchCutWidth, mapped);
-  if (abs(fId - 18.0) < 0.5) { float p = mod(abs(branchIndex), 2.0) < 0.5 ? 1.0 : -1.0; mapped = p * complexArcsin(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }
-  if (abs(fId - 19.0) < 0.5) { mapped = complexArctan(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }
-  if (abs(fId - 21.0) < 0.5) { mapped = complexLogGamma(z) + vec2(0.0, branchIndex * TWO_PI); return isFiniteVec2Compat(mapped); }
-  if (abs(fId - 22.0) < 0.5) { mapped = complexMul(complexBesselJ(z, u_besselOrder), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), u_besselOrder))); return isFiniteVec2Compat(mapped); }
-  return evaluateBasicFuncShared(fId, z, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
+  switch (int(fId)) {
+    case 6: return complexLnOnSheet(z, branchIndex, branchCutWidth, mapped);
+    case 15: return complexPowRealOnSheet(z, fracPower, branchIndex, branchCutWidth, mapped);
+    case 18: { float p = mod(abs(branchIndex), 2.0) < 0.5 ? 1.0 : -1.0; mapped = p * complexArcsin(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped); }
+    case 19: mapped = complexArctan(z) + vec2(branchIndex * PI, 0.0); return isFiniteVec2Compat(mapped);
+    case 21: mapped = complexLogGamma(z) + vec2(0.0, branchIndex * TWO_PI); return isFiniteVec2Compat(mapped);
+    case 22: mapped = complexMul(complexBesselJ(z, u_besselOrder), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), u_besselOrder))); return isFiniteVec2Compat(mapped);
+    default: return evaluateBasicFuncShared(fId, z, mA, mB, mC, mD, polyDeg, polyCoeffs, zetaCont, zetaRefl, fracPower, mapped);
+  }
 }
 bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, float branchCutWidth, vec2 mA, vec2 mB, vec2 mC, vec2 mD, int polyDeg, vec2 polyCoeffs[11], float zetaCont, float zetaRefl, float fracPower, float useTaylor, vec2 taylorCenter, int taylorOrder, vec2 taylorCoefficients[${TAYLOR_COEFFICIENT_COUNT}], out vec2 mapped) {
   if (useTaylor > 0.5) {
@@ -259,16 +260,12 @@ bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, fl
       ivec4 inst = u_bcInstr[pc];
       int op = inst.x;
       int arg = inst.y;
-      if (op == ${BC_OP.PUSH_Z} || op == ${BC_OP.PUSH_C} || op == ${BC_OP.PUSH_CONST} || op == ${BC_OP.PUSH_Z_REG}) {
+      if (op >= ${BC_OP.PUSH_Z} && op <= ${BC_OP.PUSH_Z_REG}) {
         if (hasAcc == 1) {
-          if (sp == 0) s0 = acc;
-          else if (sp == 1) s1 = acc;
-          else if (sp == 2) s2 = acc;
-          else if (sp == 3) s3 = acc;
-          else if (sp == 4) s4 = acc;
-          else if (sp == 5) s5 = acc;
-          else if (sp == 6) s6 = acc;
-          else s7 = acc;
+          switch (sp) {
+            case 0: s0 = acc; break; case 1: s1 = acc; break; case 2: s2 = acc; break; case 3: s3 = acc; break;
+            case 4: s4 = acc; break; case 5: s5 = acc; break; case 6: s6 = acc; break; default: s7 = acc; break;
+          }
           sp++;
         }
         if (op == ${BC_OP.PUSH_Z}) acc = z;
@@ -280,94 +277,77 @@ bool evaluateSurfaceBase(vec2 z, vec2 c, float functionId, float branchIndex, fl
         zReg = acc;
         if (sp > 0) {
           sp--;
-          if (sp == 0) acc = s0;
-          else if (sp == 1) acc = s1;
-          else if (sp == 2) acc = s2;
-          else if (sp == 3) acc = s3;
-          else if (sp == 4) acc = s4;
-          else if (sp == 5) acc = s5;
-          else if (sp == 6) acc = s6;
-          else acc = s7;
+          switch (sp) {
+            case 0: acc = s0; break; case 1: acc = s1; break; case 2: acc = s2; break; case 3: acc = s3; break;
+            case 4: acc = s4; break; case 5: acc = s5; break; case 6: acc = s6; break; default: acc = s7; break;
+          }
         } else {
           hasAcc = 0;
         }
-      } else if (op == ${BC_OP.ADD} || op == ${BC_OP.SUB} || op == ${BC_OP.MUL} || op == ${BC_OP.DIV} || op == ${BC_OP.POW_COMPLEX} || op == ${BC_OP.BESSEL_2}) {
+      } else if (op >= ${BC_OP.ADD} && op <= ${BC_OP.BESSEL_2}) {
         sp--;
         vec2 lhs = s0;
-        if (sp == 1) lhs = s1;
-        else if (sp == 2) lhs = s2;
-        else if (sp == 3) lhs = s3;
-        else if (sp == 4) lhs = s4;
-        else if (sp == 5) lhs = s5;
-        else if (sp == 6) lhs = s6;
-        else if (sp == 7) lhs = s7;
-        if (op == ${BC_OP.ADD}) acc = lhs + acc;
-        else if (op == ${BC_OP.SUB}) acc = lhs - acc;
-        else if (op == ${BC_OP.MUL}) acc = complexMul(lhs, acc);
-        else if (op == ${BC_OP.DIV}) {
-          if (dot(acc, acc) == 0.0) return false;
-          acc = complexDiv(lhs, acc);
-        } else if (op == ${BC_OP.POW_COMPLEX}) {
-          if (abs(acc.y) < 1.0e-6) {
-            bool isInt = abs(acc.x - floor(acc.x + 0.5)) < 1.0e-6;
-            if (!complexPowRealOnSheet(lhs, acc.x, isInt ? 0.0 : branchIndex, isInt ? 0.0 : branchCutWidth, tmp)) return false;
-            acc = tmp;
-          } else {
-            if (!complexNaturalLnOnSheet(lhs, branchIndex, branchCutWidth, tmp)) return false;
-            acc = complexExp(complexMul(acc, tmp));
-          }
-        } else if (op == ${BC_OP.BESSEL_2}) {
-          acc = complexMul(complexBesselJ(acc, lhs), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), lhs)));
+        switch (sp) {
+          case 1: lhs = s1; break; case 2: lhs = s2; break; case 3: lhs = s3; break;
+          case 4: lhs = s4; break; case 5: lhs = s5; break; case 6: lhs = s6; break; case 7: lhs = s7; break;
         }
-      } else if (op == ${BC_OP.NEG}) {
-        acc = -acc;
-      } else if (op == ${BC_OP.SQ}) {
-        acc = complexMul(acc, acc);
-      } else if (op == ${BC_OP.RCP}) {
-        if (dot(acc, acc) == 0.0) return false;
-        acc = complexDiv(vec2(1.0, 0.0), acc);
-      } else if (op == ${BC_OP.POW_INT}) {
-        acc = complexPowIntSimple(acc, arg);
-      } else if (op == ${BC_OP.COS}) { callFid = 1.0;
-      } else if (op == ${BC_OP.SIN}) { callFid = 2.0;
-      } else if (op == ${BC_OP.TAN}) { callFid = 3.0;
-      } else if (op == ${BC_OP.SEC}) { callFid = 4.0;
-      } else if (op == ${BC_OP.EXP_BASE}) { callFid = 5.0;
-      } else if (op == ${BC_OP.LN_CONFIG}) { callFid = 6.0;
-      } else if (op == ${BC_OP.MOBIUS}) { callFid = 8.0;
-      } else if (op == ${BC_OP.POLYNOMIAL}) { callFid = 9.0;
-      } else if (op == ${BC_OP.ZETA}) { callFid = 11.0; callZetaCont = 0.0;
-      } else if (op == ${BC_OP.ZETA_AC}) { callFid = 11.0; callZetaCont = 1.0;
-      } else if (op == ${BC_OP.SINH}) { callFid = 12.0;
-      } else if (op == ${BC_OP.TANH}) { callFid = 14.0;
-      } else if (op == ${BC_OP.POW_REAL_PARAM}) { callFid = 15.0;
-      } else if (op == ${BC_OP.ASIN}) { callFid = 18.0;
-      } else if (op == ${BC_OP.ATAN}) { callFid = 19.0;
-      } else if (op == ${BC_OP.GAMMA}) { callFid = 20.0;
-      } else if (op == ${BC_OP.LOGGAMMA}) { callFid = 21.0;
-      } else if (op == ${BC_OP.BESSEL}) { callFid = 22.0;
-      } else if (op == ${BC_OP.COSH}) {
-        acc = complexCosh(acc);
-      } else if (op == ${BC_OP.EXP}) {
-        acc = complexExp(acc);
-      } else if (op == ${BC_OP.SQRT}) {
-        if (!complexPowRealOnSheet(acc, 0.5, branchIndex, branchCutWidth, tmp)) return false;
-        acc = tmp;
-      } else if (op == ${BC_OP.CONJ}) {
-        acc = vec2(acc.x, -acc.y);
-      } else if (op == ${BC_OP.ABS}) {
-        acc = vec2(length(acc), 0.0);
-      } else if (op == ${BC_OP.RE}) {
-        acc = vec2(acc.x, 0.0);
-      } else if (op == ${BC_OP.IM}) {
-        acc = vec2(acc.y, 0.0);
-      } else if (op == ${BC_OP.ARG}) {
-        acc = vec2(atan(acc.y, acc.x), 0.0);
-      } else if (op == ${BC_OP.LN}) {
-        if (!complexNaturalLnOnSheet(acc, branchIndex, branchCutWidth, tmp)) return false;
-        acc = tmp;
-      } else if (op == ${BC_OP.TAYLOR}) {
-        acc = evaluateTaylorSurface(acc, taylorCenter, taylorOrder, taylorCoefficients);
+        switch (op) {
+          case ${BC_OP.ADD}: acc = lhs + acc; break;
+          case ${BC_OP.SUB}: acc = lhs - acc; break;
+          case ${BC_OP.MUL}: acc = complexMul(lhs, acc); break;
+          case ${BC_OP.DIV}:
+            if (dot(acc, acc) == 0.0) return false;
+            acc = complexDiv(lhs, acc);
+            break;
+          case ${BC_OP.POW_COMPLEX}:
+            if (abs(acc.y) < 1.0e-6) {
+              bool isInt = abs(acc.x - floor(acc.x + 0.5)) < 1.0e-6;
+              if (!complexPowRealOnSheet(lhs, acc.x, isInt ? 0.0 : branchIndex, isInt ? 0.0 : branchCutWidth, tmp)) return false;
+              acc = tmp;
+            } else {
+              if (!complexNaturalLnOnSheet(lhs, branchIndex, branchCutWidth, tmp)) return false;
+              acc = complexExp(complexMul(acc, tmp));
+            }
+            break;
+          case ${BC_OP.BESSEL_2}:
+            acc = complexMul(complexBesselJ(acc, lhs), complexExp(complexMul(vec2(0.0, branchIndex * TWO_PI), lhs)));
+            break;
+        }
+      } else {
+        switch (op) {
+          case ${BC_OP.NEG}: acc = -acc; break;
+          case ${BC_OP.SQ}: acc = complexMul(acc, acc); break;
+          case ${BC_OP.RCP}: if (dot(acc, acc) == 0.0) return false; acc = complexDiv(vec2(1.0, 0.0), acc); break;
+          case ${BC_OP.POW_INT}: acc = complexPowIntSimple(acc, arg); break;
+          case ${BC_OP.COS}: callFid = 1.0; break;
+          case ${BC_OP.SIN}: callFid = 2.0; break;
+          case ${BC_OP.TAN}: callFid = 3.0; break;
+          case ${BC_OP.SEC}: callFid = 4.0; break;
+          case ${BC_OP.EXP_BASE}: callFid = 5.0; break;
+          case ${BC_OP.LN_CONFIG}: callFid = 6.0; break;
+          case ${BC_OP.MOBIUS}: callFid = 8.0; break;
+          case ${BC_OP.POLYNOMIAL}: callFid = 9.0; break;
+          case ${BC_OP.ZETA}: callFid = 11.0; callZetaCont = 0.0; break;
+          case ${BC_OP.ZETA_AC}: callFid = 11.0; callZetaCont = 1.0; break;
+          case ${BC_OP.SINH}: callFid = 12.0; break;
+          case ${BC_OP.TANH}: callFid = 14.0; break;
+          case ${BC_OP.POW_REAL_PARAM}: callFid = 15.0; break;
+          case ${BC_OP.ASIN}: callFid = 18.0; break;
+          case ${BC_OP.ATAN}: callFid = 19.0; break;
+          case ${BC_OP.GAMMA}: callFid = 20.0; break;
+          case ${BC_OP.LOGGAMMA}: callFid = 21.0; break;
+          case ${BC_OP.BESSEL}: callFid = 22.0; break;
+          case ${BC_OP.COSH}: acc = complexCosh(acc); break;
+          case ${BC_OP.EXP}: acc = complexExp(acc); break;
+          case ${BC_OP.SQRT}: if (!complexPowRealOnSheet(acc, 0.5, branchIndex, branchCutWidth, tmp)) return false; acc = tmp; break;
+          case ${BC_OP.CONJ}: acc = vec2(acc.x, -acc.y); break;
+          case ${BC_OP.ABS}: acc = vec2(length(acc), 0.0); break;
+          case ${BC_OP.RE}: acc = vec2(acc.x, 0.0); break;
+          case ${BC_OP.IM}: acc = vec2(acc.y, 0.0); break;
+          case ${BC_OP.ARG}: acc = vec2(atan(acc.y, acc.x), 0.0); break;
+          case ${BC_OP.LN}: if (!complexNaturalLnOnSheet(acc, branchIndex, branchCutWidth, tmp)) return false; acc = tmp; break;
+          case ${BC_OP.TAYLOR}: acc = evaluateTaylorSurface(acc, taylorCenter, taylorOrder, taylorCoefficients); break;
+        }
       }
     }
 

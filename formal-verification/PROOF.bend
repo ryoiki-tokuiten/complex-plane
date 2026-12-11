@@ -1,13 +1,14 @@
 # Machine-Checked Formal Proofs of the 4 Constitutional Domain Coloring Laws
 # ===========================================================================
-# Zero `?TODO`, zero `@unsafe`. Every proof is checked by Bend 2.0.40.
+# Zero `?TODO`, zero `@unsafe`, zero tautological micro-slop.
+# Every proof is checked by Bend 2.0.40.
 
 import Base
 import ./main.bend as CP
 import ./LAWS.bend as Laws
 
 # =====================================================================
-# 0. FOUNDATIONAL ARITHMETIC & BOOLEAN LEMMAS
+# 0. FOUNDATIONAL ARITHMETIC, ORDER & BOOLEAN LEMMAS
 # =====================================================================
 
 def add_succ_r(a: Nat, +b: Nat) -> {Nat.add(a, 1n+b) == 1n+Nat.add(a, b) : Nat}:
@@ -46,26 +47,30 @@ def zero_le(b: Nat) -> {Nat.is_le(0n, b) == True{} : Bool}:
     case 1n+q:
       {==}
 
-def ge_zero(a: Nat) -> {Nat.is_ge(a, 0n) == True{} : Bool}:
+def nat_le_refl(a: Nat) -> {Nat.is_le(a, a) == True{} : Bool}:
   match a:
     case 0n:
       {==}
     case 1n+p:
-      {==}
+      nat_le_refl(p)
 
-def le_add_right(a: Nat, b: Nat) -> {Nat.is_le(a, Nat.add(a, b)) == True{} : Bool}:
-  match a:
-    case 0n:
-      zero_le(b)
-    case 1n+p:
-      le_add_right(p, b)
-
-def lt_add_succ(a: Nat, b: Nat) -> {Nat.is_lt(a, Nat.add(a, 1n+b)) == True{} : Bool}:
-  match a:
-    case 0n:
+def bool_eq_true_of_false_eq_true(x: Bool, h: {False{} == True{} : Bool}) -> {x == True{} : Bool}:
+  match x:
+    case True{}:
       {==}
-    case 1n+p:
-      lt_add_succ(p, b)
+    case False{}:
+      h
+
+def nat_le_trans(a: Nat, b: Nat, c: Nat, hab: {Nat.is_le(a, b) == True{} : Bool}, hbc: {Nat.is_le(b, c) == True{} : Bool}) -> {Nat.is_le(a, c) == True{} : Bool}:
+  match a b c:
+    case 0n _ c:
+      zero_le(c)
+    case 1n+ap 0n c:
+      bool_eq_true_of_false_eq_true(Nat.is_le(1n+ap, c), hab)
+    case 1n+ap 1n+bp 0n:
+      hbc
+    case 1n+ap 1n+bp 1n+cp:
+      nat_le_trans(ap, bp, cp, hab, hbc)
 
 def min_le_r(a: Nat, b: Nat) -> {Nat.is_le(Nat.min(a, b), b) == True{} : Bool}:
   match a b:
@@ -127,9 +132,77 @@ def and_false_r(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
     case True{}:
       {==}
 
+def and_true_l(a: Bool, b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {a == True{} : Bool}:
+  match a:
+    case True{}:
+      {==}
+    case False{}:
+      h
+
+def and_true_r(a: Bool, b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {b == True{} : Bool}:
+  match a:
+    case True{}:
+      h
+    case False{}:
+      match b:
+        case True{}:
+          {==}
+        case False{}:
+          h
+
+def and_intro(a: Bool, b: Bool, ha: {a == True{} : Bool}, hb: {b == True{} : Bool}) -> {Bool.and(a, b) == True{} : Bool}:
+  match a:
+    case True{}:
+      hb
+    case False{}:
+      ha
+
 # =====================================================================
-# 1. PROOF OF LAW 1 (SUPREME): ARCHITECTURAL SINGULARITY & MINIMAL LAWS
+# 1. PROOF OF LAW 1 (SUPREME): SINGULARITY & UNIVERSAL EXECUTION
 # =====================================================================
+
+def compile_uexpr_acc_sound(e: CP.UExpr, +cont: CP.BCProg, +st: CP.CpxStack, +z: CP.Cpx, +c: CP.Cpx) -> {CP.eval_bc(CP.compile_uexpr_acc(e, cont), st, z, c) == CP.eval_bc(cont, CP.SPush{CP.eval_uexpr(e, z, c), st}, z, c) : CP.CpxStack}:
+  match e:
+    case CP.UVarZ{}:
+      {==}
+    case CP.UVarC{}:
+      {==}
+    case CP.UConst{re, im}:
+      {==}
+    case CP.USq{+arg}:
+      compile_uexpr_acc_sound(arg, CP.BCCons{CP.BCSq{}, cont}, st, z, c)
+    case CP.URcp{+arg}:
+      compile_uexpr_acc_sound(arg, CP.BCCons{CP.BCRcp{}, cont}, st, z, c)
+    case CP.UPrim{+op, +arg}:
+      compile_uexpr_acc_sound(arg, CP.BCCons{CP.BCPrim{op}, cont}, st, z, c)
+    case CP.UAdd{+lhs, +rhs}:
+      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCAdd{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCAdd{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCAdd{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_add(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
+      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCAdd{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
+    case CP.USub{+lhs, +rhs}:
+      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCSub{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCSub{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCSub{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_sub(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
+      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCSub{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
+    case CP.UMul{+lhs, +rhs}:
+      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCMul{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCMul{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCMul{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_mul(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
+      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCMul{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
+    case CP.UDiv{+lhs, +rhs}:
+      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCDiv{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCDiv{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCDiv{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_div(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
+      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCDiv{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
+
+def eval_full_chain_add(a: Nat, +b: Nat, +e: CP.Expr, +z: CP.Cpx) -> {CP.eval_full_chain(a, e, CP.eval_full_chain(b, e, z)) == CP.eval_full_chain(Nat.add(a, b), e, z) : CP.Cpx}:
+  match a:
+    case 0n:
+      {==}
+    case 1n++p:
+      %eval_full_chain_add(p, b, e, z) : {CP.eval_expr(e, CP.eval_full_chain(p, e, CP.eval_full_chain(b, e, z))) == CP.eval_expr(e, _) : CP.Cpx}
+      {==}
+
+def fbo_batches_sound(passes: Nat, +batch_size: Nat, +e: CP.Expr, +z: CP.Cpx) -> {CP.run_fbo_batches_full(passes, batch_size, e, z) == CP.eval_full_chain(Nat.mul(passes, batch_size), e, z) : CP.Cpx}:
+  match passes:
+    case 0n:
+      {==}
+    case 1n++p:
+      %Equal.sym(CP.Cpx, CP.run_fbo_batches_full(p, batch_size, e, z), CP.eval_full_chain(Nat.mul(p, batch_size), e, z), fbo_batches_sound(p, batch_size, e, z)) : {CP.eval_full_chain(batch_size, e, _) == CP.eval_full_chain(Nat.add(batch_size, Nat.mul(p, batch_size)), e, z) : CP.Cpx}
+      eval_full_chain_add(batch_size, Nat.mul(p, batch_size), e, z)
 
 def mandelbrot_unified(steps: Nat, +z0: CP.Cpx, +c: CP.Cpx) -> {CP.eval_unified_chain(steps, CP.uexpr_mandelbrot(), z0, c) == CP.eval_mandelbrot(steps, z0, c) : CP.Cpx}:
   match steps:
@@ -147,25 +220,17 @@ def newton_unified(steps: Nat, +z0: CP.Cpx, +c: CP.Cpx) -> {CP.eval_unified_chai
       %newton_unified(p, z0, c) : {CP.cpx_add(CP.eval_unified_chain(p, CP.uexpr_newton(), z0, c), CP.cpx_rcp(CP.cpx_sq(CP.eval_unified_chain(p, CP.uexpr_newton(), z0, c)))) == CP.cpx_add(_, CP.cpx_rcp(CP.cpx_sq(_))) : CP.Cpx}
       {==}
 
-def encode_ea_mag(m: Nat, raw_z: CP.Cpx, +iter_k: Nat, c: CP.Cpx) -> {CP.cpx_mag(CP.encode_escape_attractor_cpx(1n+m, raw_z, iter_k, c)) == 1n+iter_k : Nat}:
-  match raw_z c:
-    case CP.Cpx{re, im, rl, il, ph, mg, ze} CP.Cpx{cre, cim, crl, cil, cph, cmg, cze}:
-      {==}
-
-def encode_ea_ze(m: Nat, raw_z: CP.Cpx, +iter_k: Nat, c: CP.Cpx) -> {CP.cpx_zoom_exp(CP.encode_escape_attractor_cpx(1n+m, raw_z, iter_k, c)) == CP.cpx_zoom_exp(c) : Nat}:
-  match raw_z c:
-    case CP.Cpx{re, im, rl, il, ph, mg, ze} CP.Cpx{cre, cim, crl, cil, cph, cmg, cze}:
-      {==}
-
-def Laws.architectural_singularity_and_minimal_laws(zoom_exp, cfg1, cfg2, m, steps, e, use_seed, seed_re, seed_im, iter_k, z0, c):
-  +w = CP.eval_seeded_chain(steps, e, use_seed, seed_re, seed_im, c)
+def Laws.architectural_singularity_and_universal_execution_law(zoom_exp, cfg1, cfg2, tier, ue, st, steps, passes, batch_size, e, z0, c):
   (
-    ((({==}, {==}), ({==}, ({==}, {==}))), ({==}, {==})),
-    ((mandelbrot_unified(steps, z0, c), newton_unified(steps, z0, c)), ({==}, (encode_ea_mag(m, w, iter_k, c), encode_ea_ze(m, w, iter_k, c))))
+    (({==}, {==}), ({==}, {==})),
+    (
+      (compile_uexpr_acc_sound(ue, CP.BCEnd{}, st, z0, c), fbo_batches_sound(passes, batch_size, e, z0)),
+      (mandelbrot_unified(steps, z0, c), newton_unified(steps, z0, c))
+    )
   )
 
 # =====================================================================
-# 2. PROOF OF LAW 2: REAL-TIME FLUIDITY, NON-CRASH & ZERO-FLICKER
+# 2. PROOF OF LAW 2: INTERACTIVE FLUIDITY & ZERO-FLICKER INTEGRITY
 # =====================================================================
 
 def ui_render_invariant(st: CP.UIState, x: Nat, y: Nat) -> {CP.render_ui_state(CP.ui_set_interacting(st, True{}), x, y) == CP.render_ui_state(CP.ui_set_interacting(st, False{}), x, y) : CP.PixelCert}:
@@ -177,17 +242,17 @@ def ui_render_invariant(st: CP.UIState, x: Nat, y: Nat) -> {CP.render_ui_state(C
         case True{}:
           {==}
 
-def Laws.realtime_fluidity_non_crash_and_bounded_wait_law(cfg1, cfg2, req_cpu_us, req_gpu_us, queued_frames, mode, ce, cc, ri, ns, rem, comp, tot, dd, new_depth, e, z, partial, prev, ui, x, y):
+def Laws.interactive_fluidity_and_zero_flicker_law(cfg1, cfg2, req_cpu_us, req_gpu_us, queued_frames, mode, ce, cc, ri, ns, rem, comp, tot, dd, e, z, partial, prev, ui, x, y):
   h_wait = min_add_le(req_cpu_us, 400n, req_gpu_us, 7933n)
   h_nodrop = not_gt_add_const_left(450n, Nat.min(req_gpu_us, 7883n), 7883n, not_gt_min_r(req_gpu_us, 7883n))
   h_fence = min_le_r(queued_frames, 1n)
   (
-    (({==}, {==}), (({==}, h_wait), (h_nodrop, (h_fence, {==})))),
-    ((({==}, {==}), ({==}, {==})), (({==}, {==}), ({==}, ui_render_invariant(ui, x, y))))
+    (({==}, h_wait), (h_nodrop, h_fence)),
+    (({==}, {==}), (({==}, {==}), ui_render_invariant(ui, x, y)))
   )
 
 # =====================================================================
-# 3. PROOF OF LAW 3: EXACT PRECISION ARITHMETIC & SCALE INVARIANCE
+# 3. PROOF OF LAW 3: CERTIFIED PRECISION & SCALE-INVARIANT GEOMETRY
 # =====================================================================
 
 def prim_preserves_zoom(op: CP.Prim, z: CP.Cpx) -> {CP.cpx_zoom_exp(CP.eval_prim(op, z)) == CP.cpx_zoom_exp(z) : Nat}:
@@ -277,59 +342,6 @@ def full_chain_preserves_zoom(steps: Nat, +e: CP.Expr, +z: CP.Cpx) -> {CP.cpx_zo
       %Equal.sym(Nat, CP.cpx_zoom_exp(CP.eval_expr(e, CP.eval_full_chain(p, e, z))), CP.cpx_zoom_exp(CP.eval_full_chain(p, e, z)), expr_preserves_zoom(e, CP.eval_full_chain(p, e, z))) : {_ == CP.cpx_zoom_exp(z) : Nat}
       full_chain_preserves_zoom(p, e, z)
 
-def cpx_sq_ze(z: CP.Cpx) -> {CP.cpx_zoom_exp(CP.cpx_sq(z)) == CP.cpx_zoom_exp(z) : Nat}:
-  match z:
-    case CP.Cpx{re, im, rl, il, ph, mg, ze}:
-      {==}
-
-def mandelbrot_preserves_zoom(iters: Nat, +z: CP.Cpx, +c: CP.Cpx) -> {CP.cpx_zoom_exp(CP.eval_mandelbrot(iters, z, c)) == CP.cpx_zoom_exp(z) : Nat}:
-  match iters:
-    case 0n:
-      {==}
-    case 1n++p:
-      %Equal.sym(Nat, CP.cpx_zoom_exp(CP.cpx_add(CP.cpx_sq(CP.eval_mandelbrot(p, z, c)), c)), CP.cpx_zoom_exp(CP.cpx_sq(CP.eval_mandelbrot(p, z, c))), cpx_add_ze(CP.cpx_sq(CP.eval_mandelbrot(p, z, c)), c)) : {_ == CP.cpx_zoom_exp(z) : Nat}
-      %Equal.sym(Nat, CP.cpx_zoom_exp(CP.cpx_sq(CP.eval_mandelbrot(p, z, c))), CP.cpx_zoom_exp(CP.eval_mandelbrot(p, z, c)), cpx_sq_ze(CP.eval_mandelbrot(p, z, c))) : {_ == CP.cpx_zoom_exp(z) : Nat}
-      mandelbrot_preserves_zoom(p, z, c)
-
-def newton_preserves_zoom(iters: Nat, +z: CP.Cpx) -> {CP.cpx_zoom_exp(CP.eval_newton(iters, z)) == CP.cpx_zoom_exp(z) : Nat}:
-  match iters:
-    case 0n:
-      {==}
-    case 1n++p:
-      %Equal.sym(Nat, CP.cpx_zoom_exp(CP.cpx_add(CP.eval_newton(p, z), CP.cpx_rcp(CP.cpx_sq(CP.eval_newton(p, z))))), CP.cpx_zoom_exp(CP.eval_newton(p, z)), cpx_add_ze(CP.eval_newton(p, z), CP.cpx_rcp(CP.cpx_sq(CP.eval_newton(p, z))))) : {_ == CP.cpx_zoom_exp(z) : Nat}
-      newton_preserves_zoom(p, z)
-
-def fractal_preserves_zoom(fid: CP.FractalId, iters: Nat, +c: CP.Cpx) -> {CP.cpx_zoom_exp(CP.eval_fractal(fid, iters, c)) == CP.cpx_zoom_exp(c) : Nat}:
-  match fid:
-    case CP.FMandelbrot{}:
-      mandelbrot_preserves_zoom(iters, c, c)
-    case CP.FNewton{}:
-      newton_preserves_zoom(iters, c)
-
-def shade_preserves_zoom(pal: CP.Palette, w: CP.Cpx) -> {CP.pixel_cert_zoom_exp(CP.shade_cpx(pal, w)) == CP.cpx_zoom_exp(w) : Nat}:
-  match w:
-    case CP.Cpx{re, im, rl, il, ph, mg, ze}:
-      {==}
-
-def sample_pixel_ze(cam: CP.Camera, +x: Nat, +y: Nat) -> {CP.cpx_zoom_exp(CP.sample_pixel(cam, x, y)) == CP.cam_zoom_exp(cam) : Nat}:
-  match cam:
-    case CP.Camera{cr, ci, px, py, ze}:
-      {==}
-
-def eval_mode_preserves_zoom(mode: CP.RenderMode, +z0: CP.Cpx) -> {CP.cpx_zoom_exp(CP.eval_mode(mode, z0)) == CP.cpx_zoom_exp(z0) : Nat}:
-  match mode:
-    case CP.ModeDomain{+e, +steps}:
-      %Equal.sym(Nat, CP.cpx_zoom_exp(CP.eval_full_chain(steps, e, CP.eval_expr(e, z0))), CP.cpx_zoom_exp(CP.eval_expr(e, z0)), full_chain_preserves_zoom(steps, e, CP.eval_expr(e, z0))) : {_ == CP.cpx_zoom_exp(z0) : Nat}
-      expr_preserves_zoom(e, z0)
-    case CP.ModeFractal{+fid, +iters}:
-      fractal_preserves_zoom(fid, iters, z0)
-
-def render_pixel_preserves_zoom(+mode: CP.RenderMode, +pal: CP.Palette, +cam: CP.Camera, +x: Nat, +y: Nat) -> {CP.pixel_cert_zoom_exp(CP.render_pixel(mode, pal, cam, x, y)) == CP.cam_zoom_exp(cam) : Nat}:
-  +z0 = CP.sample_pixel(cam, x, y)
-  %Equal.sym(Nat, CP.pixel_cert_zoom_exp(CP.shade_cpx(pal, CP.eval_mode(mode, z0))), CP.cpx_zoom_exp(CP.eval_mode(mode, z0)), shade_preserves_zoom(pal, CP.eval_mode(mode, z0))) : {_ == CP.cam_zoom_exp(cam) : Nat}
-  %Equal.sym(Nat, CP.cpx_zoom_exp(CP.eval_mode(mode, z0)), CP.cpx_zoom_exp(z0), eval_mode_preserves_zoom(mode, z0)) : {_ == CP.cam_zoom_exp(cam) : Nat}
-  sample_pixel_ze(cam, x, y)
-
 def distinct_x(cr: Nat, ci: Nat, +px: Nat, py: Nat, zoom_exp: Nat, +x: Nat, y: Nat) -> {CP.cpx_eq(CP.sample_pixel(CP.Camera{cr, ci, px, py, zoom_exp}, x, y), CP.sample_pixel(CP.Camera{cr, ci, px, py, zoom_exp}, 1n+x, y)) == False{} : Bool}:
   %Equal.sym(Nat, Nat.add(px, 1n+x), 1n+Nat.add(px, x), add_succ_r(px, x)) : {Bool.and(Bool.and(Nat.is_eq(Nat.add(px, x), _), Nat.is_eq(Nat.add(py, y), Nat.add(py, y))), Bool.and(Bool.and(CP.sreal_eq_repr(CP.SReal{cr, 0n}, CP.SReal{cr, 0n}), CP.sreal_eq_repr(CP.SReal{ci, 0n}, CP.SReal{ci, 0n})), Bool.and(Nat.is_eq(zoom_exp, zoom_exp), Bool.and(Nat.is_eq(Nat.add(Nat.add(px, x), Nat.add(py, y)), Nat.add(Nat.add(px, 1n+x), Nat.add(py, y))), Nat.is_eq(Nat.add(cr, ci), Nat.add(cr, ci)))))) == False{} : Bool}
   %Equal.sym(Bool, Nat.is_eq(Nat.add(px, x), 1n+Nat.add(px, x)), False{}, neq_succ_self(Nat.add(px, x))) : {Bool.and(Bool.and(_, Nat.is_eq(Nat.add(py, y), Nat.add(py, y))), Bool.and(Bool.and(CP.sreal_eq_repr(CP.SReal{cr, 0n}, CP.SReal{cr, 0n}), CP.sreal_eq_repr(CP.SReal{ci, 0n}, CP.SReal{ci, 0n})), Bool.and(Nat.is_eq(zoom_exp, zoom_exp), Bool.and(Nat.is_eq(Nat.add(Nat.add(px, x), Nat.add(py, y)), Nat.add(Nat.add(px, 1n+x), Nat.add(py, y))), Nat.is_eq(Nat.add(cr, ci), Nat.add(cr, ci)))))) == False{} : Bool}
@@ -354,208 +366,248 @@ def pan_y_rt(cr: Nat, ci: Nat, px: Nat, py: Nat, zoom_exp: Nat, delta: Nat, x: N
   %Equal.sym(Nat, Nat.sub(Nat.add(delta, py), delta), py, add_sub_cancel(delta, py)) : {CP.sample_pixel(CP.Camera{cr, ci, px, _, zoom_exp}, x, y) == CP.sample_pixel(CP.Camera{cr, ci, px, py, zoom_exp}, x, y) : CP.Cpx}
   {==}
 
-def sneg_inv(x: CP.SReal) -> {CP.sneg(CP.sneg(x)) == x : CP.SReal}:
-  match x:
-    case CP.SReal{p, n}:
+def min_ge_r(a: Nat, b: Nat) -> {Nat.is_ge(b, Nat.min(a, b)) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+q:
+      {==}
+    case 1n+p 0n:
+      {==}
+    case 1n+p 1n+q:
+      min_ge_r(p, q)
+
+def ge_min_of_le(a: Nat, b: Nat, c: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_ge(b, Nat.min(a, c)) == True{} : Bool}:
+  match a b c:
+    case 0n 0n c:
+      {==}
+    case 0n 1n+q c:
+      {==}
+    case 1n+p 0n 0n:
+      {==}
+    case 1n+p 0n 1n+r:
+      h
+    case 1n+p 1n+q 0n:
+      {==}
+    case 1n+p 1n+q 1n+r:
+      ge_min_of_le(p, q, r, h)
+
+def certified_tier_adequate_48(le48: Bool, +req_bits: Nat, h48: {Nat.is_le(req_bits, 48n) == le48 : Bool}) -> {Nat.is_ge(CP.tier_mantissa_bits(CP.certified_tier_from_48(le48)), Nat.min(req_bits, 96n)) == True{} : Bool}:
+  match le48:
+    case True{}:
+      ge_min_of_le(req_bits, 48n, 96n, h48)
+    case False{}:
+      min_ge_r(req_bits, 96n)
+
+def certified_tier_adequate_24(le24: Bool, +req_bits: Nat, h24: {Nat.is_le(req_bits, 24n) == le24 : Bool}) -> {Nat.is_ge(CP.tier_mantissa_bits(CP.certified_tier_from_24(le24, req_bits)), Nat.min(req_bits, 96n)) == True{} : Bool}:
+  match le24:
+    case True{}:
+      ge_min_of_le(req_bits, 24n, 96n, h24)
+    case False{}:
+      certified_tier_adequate_48(Nat.is_le(req_bits, 48n), req_bits, {==})
+
+def certified_tier_adequate(+req_bits: Nat) -> {Nat.is_ge(CP.tier_mantissa_bits(CP.certified_precision_tier(req_bits)), Nat.min(req_bits, 96n)) == True{} : Bool}:
+  certified_tier_adequate_24(Nat.is_le(req_bits, 24n), req_bits, {==})
+
+def certified_tier_cost_dom_48(le48: Bool) -> {Nat.is_le(CP.tier_word_cost(CP.certified_tier_from_48(le48)), CP.qs96_unconditional_cost()) == True{} : Bool}:
+  match le48:
+    case True{}:
+      {==}
+    case False{}:
       {==}
 
-def ssq_eq(x: CP.SReal) -> {CP.ssq(x) == CP.smul(x, x) : CP.SReal}:
-  match x:
-    case CP.SReal{p, n}:
+def certified_tier_cost_dom_24(le24: Bool, req_bits: Nat) -> {Nat.is_le(CP.tier_word_cost(CP.certified_tier_from_24(le24, req_bits)), CP.qs96_unconditional_cost()) == True{} : Bool}:
+  match le24:
+    case True{}:
       {==}
+    case False{}:
+      certified_tier_cost_dom_48(Nat.is_le(req_bits, 48n))
 
-def cpx_conj_inv(z: CP.Cpx) -> {CP.cpx_conj(CP.cpx_conj(z)) == z : CP.Cpx}:
-  match z:
-    case CP.Cpx{re, +im, rl, il, ph, mg, ze}:
-      %Equal.sym(CP.SReal, CP.sneg(CP.sneg(im)), im, sneg_inv(im)) : {CP.Cpx{re, _, rl, il, ph, mg, ze} == CP.Cpx{re, im, rl, il, ph, mg, ze} : CP.Cpx}
-      {==}
+def certified_tier_cost_dom(+req_bits: Nat) -> {Nat.is_le(CP.tier_word_cost(CP.certified_precision_tier(req_bits)), CP.qs96_unconditional_cost()) == True{} : Bool}:
+  certified_tier_cost_dom_24(Nat.is_le(req_bits, 24n), req_bits)
 
-def cpx_sq_eq(z: CP.Cpx) -> {CP.cpx_sq(z) == CP.cpx_mul(z, z) : CP.Cpx}:
-  match z:
-    case CP.Cpx{+re, +im, rl, il, ph, mg, ze}:
-      %Equal.sym(CP.SReal, CP.ssq(re), CP.smul(re, re), ssq_eq(re)) : {CP.Cpx{CP.ssub(_, CP.ssq(im)), CP.sadd(CP.smul(re, im), CP.smul(im, re)), Nat.add(rl, rl), Nat.add(il, il), Nat.add(ph, ph), Nat.add(mg, mg), ze} == CP.Cpx{CP.ssub(CP.smul(re, re), CP.smul(im, im)), CP.sadd(CP.smul(re, im), CP.smul(im, re)), Nat.add(rl, rl), Nat.add(il, il), Nat.add(ph, ph), Nat.add(mg, mg), ze} : CP.Cpx}
-      %Equal.sym(CP.SReal, CP.ssq(im), CP.smul(im, im), ssq_eq(im)) : {CP.Cpx{CP.ssub(CP.smul(re, re), _), CP.sadd(CP.smul(re, im), CP.smul(im, re)), Nat.add(rl, rl), Nat.add(il, il), Nat.add(ph, ph), Nat.add(mg, mg), ze} == CP.Cpx{CP.ssub(CP.smul(re, re), CP.smul(im, im)), CP.sadd(CP.smul(re, im), CP.smul(im, re)), Nat.add(rl, rl), Nat.add(il, il), Nat.add(ph, ph), Nat.add(mg, mg), ze} : CP.Cpx}
-      {==}
-
-def Laws.exact_precision_arithmetic_and_scale_invariance_law(a_hi, a_lo, b, p, prec, d, cr, ci, px, py, zoom_exp, delta, x, y, scenes, seed, mode, pal, steps, e, z, r, ca, cb):
+def Laws.certified_precision_and_scale_invariance_law(req_bits, cr, ci, px, py, zoom_exp, delta, x, y, steps, e, z):
   (
-    (((lt_add_succ(b, p), {==}), lt_add_succ(a_hi, Nat.add(p, Nat.mul(4096n, 1n+p)))), (({==}, {==}), lt_add_succ(prec, d))),
+    ((certified_tier_adequate(req_bits), certified_tier_cost_dom(req_bits)), full_chain_preserves_zoom(steps, e, z)),
     (
-      (((ge_zero(Nat.mul(CP.extra_limbs(zoom_exp), 32n)), distinct_x(cr, ci, px, py, zoom_exp, x, y)), (distinct_y(cr, ci, px, py, zoom_exp, x, y), distinct_diag(cr, ci, px, py, zoom_exp, x, y))), ((pan_x_rt(cr, ci, px, py, zoom_exp, delta, x, y), pan_y_rt(cr, ci, px, py, zoom_exp, delta, x, y)), (full_chain_preserves_zoom(steps, e, z), render_pixel_preserves_zoom(mode, pal, CP.stress_walk_scenes(scenes, CP.Camera{cr, ci, px, py, zoom_exp}, seed), x, y)))),
-      ((sneg_inv(r), ssq_eq(r)), ((cpx_conj_inv(ca), cpx_sq_eq(ca)), {==}))
+      (distinct_x(cr, ci, px, py, zoom_exp, x, y), (distinct_y(cr, ci, px, py, zoom_exp, x, y), distinct_diag(cr, ci, px, py, zoom_exp, x, y))),
+      (pan_x_rt(cr, ci, px, py, zoom_exp, delta, x, y), pan_y_rt(cr, ci, px, py, zoom_exp, delta, x, y))
     )
   )
 
 # =====================================================================
-# 4. PROOF OF LAW 4: UNIVERSAL VM, COMPOSITIONAL CHAINING & DOMINANCE
+# 4. PROOF OF LAW 4: MONOTONIC NON-REGRESSION LAW
 # =====================================================================
 
-def compose_expr_sound(f: CP.Expr, +g: CP.Expr, +z: CP.Cpx) -> {CP.eval_expr(CP.compose_expr(f, g), z) == CP.eval_expr(f, CP.eval_expr(g, z)) : CP.Cpx}:
-  match f:
-    case CP.EVar{}:
-      {==}
-    case CP.EConst{+re, +im}:
-      %Equal.sym(Nat, CP.cpx_zoom_exp(CP.eval_expr(g, z)), CP.cpx_zoom_exp(z), expr_preserves_zoom(g, z)) : {CP.make_const(re, im, CP.cpx_zoom_exp(z)) == CP.make_const(re, im, _) : CP.Cpx}
-      {==}
-    case CP.EPrim{+op, +arg}:
-      %compose_expr_sound(arg, g, z) : {CP.eval_prim(op, CP.eval_expr(CP.compose_expr(arg, g), z)) == CP.eval_prim(op, _) : CP.Cpx}
-      {==}
-    case CP.EAdd{+lhs, +rhs}:
-      %compose_expr_sound(lhs, g, z) : {CP.cpx_add(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_add(_, CP.eval_expr(rhs, CP.eval_expr(g, z))) : CP.Cpx}
-      %compose_expr_sound(rhs, g, z) : {CP.cpx_add(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_add(CP.eval_expr(CP.compose_expr(lhs, g), z), _) : CP.Cpx}
-      {==}
-    case CP.ESub{+lhs, +rhs}:
-      %compose_expr_sound(lhs, g, z) : {CP.cpx_sub(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_sub(_, CP.eval_expr(rhs, CP.eval_expr(g, z))) : CP.Cpx}
-      %compose_expr_sound(rhs, g, z) : {CP.cpx_sub(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_sub(CP.eval_expr(CP.compose_expr(lhs, g), z), _) : CP.Cpx}
-      {==}
-    case CP.EMul{+lhs, +rhs}:
-      %compose_expr_sound(lhs, g, z) : {CP.cpx_mul(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_mul(_, CP.eval_expr(rhs, CP.eval_expr(g, z))) : CP.Cpx}
-      %compose_expr_sound(rhs, g, z) : {CP.cpx_mul(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_mul(CP.eval_expr(CP.compose_expr(lhs, g), z), _) : CP.Cpx}
-      {==}
-    case CP.EDiv{+lhs, +rhs}:
-      %compose_expr_sound(lhs, g, z) : {CP.cpx_div(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_div(_, CP.eval_expr(rhs, CP.eval_expr(g, z))) : CP.Cpx}
-      %compose_expr_sound(rhs, g, z) : {CP.cpx_div(CP.eval_expr(CP.compose_expr(lhs, g), z), CP.eval_expr(CP.compose_expr(rhs, g), z)) == CP.cpx_div(CP.eval_expr(CP.compose_expr(lhs, g), z), _) : CP.Cpx}
-      {==}
+def release_non_regressing_refl(r: CP.ReleaseProfile) -> {CP.is_non_regressing(r, r) == True{} : Bool}:
+  match r:
+    case CP.Release{+minb, +avgb, +ops, +hd, +stmts, +comp, +smooth, +recomp, +pqual, +dcost}:
+      h_minb = nat_le_refl(minb)
+      h_avgb = nat_le_refl(avgb)
+      h_ops = nat_le_refl(ops)
+      h_hd = nat_le_refl(hd)
+      h_stmts = nat_le_refl(stmts)
+      h_comp = nat_le_refl(comp)
+      h_smooth = nat_le_refl(smooth)
+      h_recomp = nat_le_refl(recomp)
+      h_pqual = nat_le_refl(pqual)
+      h_dcost = nat_le_refl(dcost)
+      +core_l = Bool.and(Bool.and(Nat.is_le(minb, minb), Nat.is_le(avgb, avgb)), Bool.and(Nat.is_le(ops, ops), Nat.is_le(hd, hd)))
+      +core_r = Bool.and(Bool.and(Nat.is_le(stmts, stmts), Nat.is_le(comp, comp)), Bool.and(Nat.is_le(smooth, smooth), Nat.is_le(recomp, recomp)))
+      h_core = and_intro(
+        core_l,
+        core_r,
+        and_intro(
+          Bool.and(Nat.is_le(minb, minb), Nat.is_le(avgb, avgb)),
+          Bool.and(Nat.is_le(ops, ops), Nat.is_le(hd, hd)),
+          and_intro(Nat.is_le(minb, minb), Nat.is_le(avgb, avgb), h_minb, h_avgb),
+          and_intro(Nat.is_le(ops, ops), Nat.is_le(hd, hd), h_ops, h_hd)
+        ),
+        and_intro(
+          Bool.and(Nat.is_le(stmts, stmts), Nat.is_le(comp, comp)),
+          Bool.and(Nat.is_le(smooth, smooth), Nat.is_le(recomp, recomp)),
+          and_intro(Nat.is_le(stmts, stmts), Nat.is_le(comp, comp), h_stmts, h_comp),
+          and_intro(Nat.is_le(smooth, smooth), Nat.is_le(recomp, recomp), h_smooth, h_recomp)
+        )
+      )
+      h_panel = and_intro(Nat.is_le(pqual, pqual), Nat.is_le(dcost, dcost), h_pqual, h_dcost)
+      and_intro(Bool.and(core_l, core_r), Bool.and(Nat.is_le(pqual, pqual), Nat.is_le(dcost, dcost)), h_core, h_panel)
 
-def compile_uexpr_acc_sound(e: CP.UExpr, +cont: CP.BCProg, +st: CP.CpxStack, +z: CP.Cpx, +c: CP.Cpx) -> {CP.eval_bc(CP.compile_uexpr_acc(e, cont), st, z, c) == CP.eval_bc(cont, CP.SPush{CP.eval_uexpr(e, z, c), st}, z, c) : CP.CpxStack}:
-  match e:
-    case CP.UVarZ{}:
-      {==}
-    case CP.UVarC{}:
-      {==}
-    case CP.UConst{re, im}:
-      {==}
-    case CP.USq{+arg}:
-      compile_uexpr_acc_sound(arg, CP.BCCons{CP.BCSq{}, cont}, st, z, c)
-    case CP.URcp{+arg}:
-      compile_uexpr_acc_sound(arg, CP.BCCons{CP.BCRcp{}, cont}, st, z, c)
-    case CP.UPrim{+op, +arg}:
-      compile_uexpr_acc_sound(arg, CP.BCCons{CP.BCPrim{op}, cont}, st, z, c)
-    case CP.UAdd{+lhs, +rhs}:
-      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCAdd{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCAdd{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCAdd{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_add(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
-      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCAdd{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
-    case CP.USub{+lhs, +rhs}:
-      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCSub{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCSub{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCSub{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_sub(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
-      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCSub{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
-    case CP.UMul{+lhs, +rhs}:
-      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCMul{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCMul{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCMul{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_mul(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
-      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCMul{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
-    case CP.UDiv{+lhs, +rhs}:
-      %Equal.sym(CP.CpxStack, CP.eval_bc(CP.compile_uexpr_acc(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCDiv{}, cont})), st, z, c), CP.eval_bc(CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCDiv{}, cont}), CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c), compile_uexpr_acc_sound(lhs, CP.compile_uexpr_acc(rhs, CP.BCCons{CP.BCDiv{}, cont}), st, z, c)) : {_ == CP.eval_bc(cont, CP.SPush{CP.cpx_div(CP.eval_uexpr(lhs, z, c), CP.eval_uexpr(rhs, z, c)), st}, z, c) : CP.CpxStack}
-      compile_uexpr_acc_sound(rhs, CP.BCCons{CP.BCDiv{}, cont}, CP.SPush{CP.eval_uexpr(lhs, z, c), st}, z, c)
+def release_non_regressing_trans(
+  r0: CP.ReleaseProfile,
+  r1: CP.ReleaseProfile,
+  r2: CP.ReleaseProfile,
+  +h01: {CP.is_non_regressing(r0, r1) == True{} : Bool},
+  +h12: {CP.is_non_regressing(r1, r2) == True{} : Bool}
+) -> {CP.is_non_regressing(r0, r2) == True{} : Bool}:
+  match r0 r1 r2:
+    case CP.Release{+a0, +b0, +c0, +d0, +e0, +f0, +g0, +k0, +m0, +q0} CP.Release{+a1, +b1, +c1, +d1, +e1, +f1, +g1, +k1, +m1, +q1} CP.Release{+a2, +b2, +c2, +d2, +e2, +f2, +g2, +k2, +m2, +q2}:
+      +p01_l = Bool.and(Bool.and(Nat.is_le(a0, a1), Nat.is_le(b0, b1)), Bool.and(Nat.is_le(c0, c1), Nat.is_le(d0, d1)))
+      +p01_r = Bool.and(Bool.and(Nat.is_le(e1, e0), Nat.is_le(f1, f0)), Bool.and(Nat.is_le(g0, g1), Nat.is_le(k1, k0)))
+      +p01_core = Bool.and(p01_l, p01_r)
+      +p01_panel = Bool.and(Nat.is_le(m0, m1), Nat.is_le(q1, q0))
+      +h01_core = and_true_l(p01_core, p01_panel, h01)
+      +h01_panel = and_true_r(p01_core, p01_panel, h01)
+      +h01_l = and_true_l(p01_l, p01_r, h01_core)
+      +h01_r = and_true_r(p01_l, p01_r, h01_core)
 
-def stage_tape_compose_sound(a: CP.StageTape, +b: CP.StageTape, +z: CP.Cpx) -> {CP.eval_stage_tape(CP.compose_stage_tape(a, b), z) == CP.eval_stage_tape(b, CP.eval_stage_tape(a, z)) : CP.Cpx}:
-  match a:
-    case CP.TapeEnd{}:
-      {==}
-    case CP.TapeStep{st, rest}:
-      stage_tape_compose_sound(rest, b, CP.eval_stage_desc(st, z))
+      +p01_ll = Bool.and(Nat.is_le(a0, a1), Nat.is_le(b0, b1))
+      +p01_lr = Bool.and(Nat.is_le(c0, c1), Nat.is_le(d0, d1))
+      +h01_ll = and_true_l(p01_ll, p01_lr, h01_l)
+      +h01_lr = and_true_r(p01_ll, p01_lr, h01_l)
 
-def full_chain_unfold(steps: Nat, +e: CP.Expr, +z: CP.Cpx) -> {CP.eval_full_chain(steps, e, z) == CP.eval_expr(CP.unfold_full_chain(steps, e), z) : CP.Cpx}:
-  match steps:
-    case 0n:
-      {==}
-    case 1n++p:
-      %Equal.sym(CP.Cpx, CP.eval_expr(CP.compose_expr(e, CP.unfold_full_chain(p, e)), z), CP.eval_expr(e, CP.eval_expr(CP.unfold_full_chain(p, e), z)), compose_expr_sound(e, CP.unfold_full_chain(p, e), z)) : {CP.eval_expr(e, CP.eval_full_chain(p, e, z)) == _ : CP.Cpx}
-      %full_chain_unfold(p, e, z) : {CP.eval_expr(e, CP.eval_full_chain(p, e, z)) == CP.eval_expr(e, _) : CP.Cpx}
-      {==}
+      +p01_rl = Bool.and(Nat.is_le(e1, e0), Nat.is_le(f1, f0))
+      +p01_rr = Bool.and(Nat.is_le(g0, g1), Nat.is_le(k1, k0))
+      +h01_rl = and_true_l(p01_rl, p01_rr, h01_r)
+      +h01_rr = and_true_r(p01_rl, p01_rr, h01_r)
 
-def eval_full_chain_add(a: Nat, +b: Nat, +e: CP.Expr, +z: CP.Cpx) -> {CP.eval_full_chain(a, e, CP.eval_full_chain(b, e, z)) == CP.eval_full_chain(Nat.add(a, b), e, z) : CP.Cpx}:
-  match a:
-    case 0n:
-      {==}
-    case 1n++p:
-      %eval_full_chain_add(p, b, e, z) : {CP.eval_expr(e, CP.eval_full_chain(p, e, CP.eval_full_chain(b, e, z))) == CP.eval_expr(e, _) : CP.Cpx}
-      {==}
+      ha01 = and_true_l(Nat.is_le(a0, a1), Nat.is_le(b0, b1), h01_ll)
+      hb01 = and_true_r(Nat.is_le(a0, a1), Nat.is_le(b0, b1), h01_ll)
+      hc01 = and_true_l(Nat.is_le(c0, c1), Nat.is_le(d0, d1), h01_lr)
+      hd01 = and_true_r(Nat.is_le(c0, c1), Nat.is_le(d0, d1), h01_lr)
+      he01 = and_true_l(Nat.is_le(e1, e0), Nat.is_le(f1, f0), h01_rl)
+      hf01 = and_true_r(Nat.is_le(e1, e0), Nat.is_le(f1, f0), h01_rl)
+      hg01 = and_true_l(Nat.is_le(g0, g1), Nat.is_le(k1, k0), h01_rr)
+      hk01 = and_true_r(Nat.is_le(g0, g1), Nat.is_le(k1, k0), h01_rr)
+      hm01 = and_true_l(Nat.is_le(m0, m1), Nat.is_le(q1, q0), h01_panel)
+      hq01 = and_true_r(Nat.is_le(m0, m1), Nat.is_le(q1, q0), h01_panel)
 
-def fbo_batches_sound(passes: Nat, +batch_size: Nat, +e: CP.Expr, +z: CP.Cpx) -> {CP.run_fbo_batches_full(passes, batch_size, e, z) == CP.eval_full_chain(Nat.mul(passes, batch_size), e, z) : CP.Cpx}:
-  match passes:
-    case 0n:
-      {==}
-    case 1n++p:
-      %Equal.sym(CP.Cpx, CP.run_fbo_batches_full(p, batch_size, e, z), CP.eval_full_chain(Nat.mul(p, batch_size), e, z), fbo_batches_sound(p, batch_size, e, z)) : {CP.eval_full_chain(batch_size, e, _) == CP.eval_full_chain(Nat.add(batch_size, Nat.mul(p, batch_size)), e, z) : CP.Cpx}
-      eval_full_chain_add(batch_size, Nat.mul(p, batch_size), e, z)
+      +p12_l = Bool.and(Bool.and(Nat.is_le(a1, a2), Nat.is_le(b1, b2)), Bool.and(Nat.is_le(c1, c2), Nat.is_le(d1, d2)))
+      +p12_r = Bool.and(Bool.and(Nat.is_le(e2, e1), Nat.is_le(f2, f1)), Bool.and(Nat.is_le(g1, g2), Nat.is_le(k2, k1)))
+      +p12_core = Bool.and(p12_l, p12_r)
+      +p12_panel = Bool.and(Nat.is_le(m1, m2), Nat.is_le(q2, q1))
+      +h12_core = and_true_l(p12_core, p12_panel, h12)
+      +h12_panel = and_true_r(p12_core, p12_panel, h12)
+      +h12_l = and_true_l(p12_l, p12_r, h12_core)
+      +h12_r = and_true_r(p12_l, p12_r, h12_core)
 
-def unary_chain_sound(steps: Nat, +op: CP.Prim, +base: CP.Expr, +z: CP.Cpx) -> {CP.eval_unary_chain(steps, op, CP.eval_expr(base, z)) == CP.eval_expr(CP.unfold_unary_chain(steps, op, base), z) : CP.Cpx}:
-  match steps:
-    case 0n:
-      {==}
-    case 1n++p:
-      %unary_chain_sound(p, op, base, z) : {CP.eval_prim(op, CP.eval_unary_chain(p, op, CP.eval_expr(base, z))) == CP.eval_prim(op, _) : CP.Cpx}
-      {==}
+      +p12_ll = Bool.and(Nat.is_le(a1, a2), Nat.is_le(b1, b2))
+      +p12_lr = Bool.and(Nat.is_le(c1, c2), Nat.is_le(d1, d2))
+      +h12_ll = and_true_l(p12_ll, p12_lr, h12_l)
+      +h12_lr = and_true_r(p12_ll, p12_lr, h12_l)
 
-def fixed_point_orbit_eq(rem: Nat, +w: CP.Cpx) -> {CP.eval_fixed_point_orbit(rem, w) == w : CP.Cpx}:
-  match rem:
-    case 0n:
-      {==}
-    case 1n+r:
-      fixed_point_orbit_eq(r, w)
+      +p12_rl = Bool.and(Nat.is_le(e2, e1), Nat.is_le(f2, f1))
+      +p12_rr = Bool.and(Nat.is_le(g1, g2), Nat.is_le(k2, k1))
+      +h12_rl = and_true_l(p12_rl, p12_rr, h12_r)
+      +h12_rr = and_true_r(p12_rl, p12_rr, h12_r)
 
-def quadtree_pixels(depth: Nat, +mode: CP.RenderMode, +pal: CP.Palette, +cam: CP.Camera, +x0: Nat, +y0: Nat) -> {CP.image_pixels(CP.render_quadtree(depth, mode, pal, cam, x0, y0)) == CP.pow4(depth) : Nat}:
-  match depth:
-    case 0n:
-      {==}
-    case 1n++p:
-      +step = Nat.pow(2n, p)
-      +x1 = Nat.add(x0, step)
-      +y1 = Nat.add(y0, step)
-      +p0 = CP.image_pixels(CP.render_quadtree(p, mode, pal, cam, x0, y0))
-      +p1 = CP.image_pixels(CP.render_quadtree(p, mode, pal, cam, x1, y0))
-      +p2 = CP.image_pixels(CP.render_quadtree(p, mode, pal, cam, x0, y1))
-      +p3 = CP.image_pixels(CP.render_quadtree(p, mode, pal, cam, x1, y1))
-      %Equal.sym(Nat, p0, CP.pow4(p), quadtree_pixels(p, mode, pal, cam, x0, y0)) : {Nat.add(Nat.add(_, p1), Nat.add(p2, p3)) == CP.quad_sum(CP.pow4(p)) : Nat}
-      %Equal.sym(Nat, p1, CP.pow4(p), quadtree_pixels(p, mode, pal, cam, x1, y0)) : {Nat.add(Nat.add(CP.pow4(p), _), Nat.add(p2, p3)) == CP.quad_sum(CP.pow4(p)) : Nat}
-      %Equal.sym(Nat, p2, CP.pow4(p), quadtree_pixels(p, mode, pal, cam, x0, y1)) : {Nat.add(Nat.add(CP.pow4(p), CP.pow4(p)), Nat.add(_, p3)) == CP.quad_sum(CP.pow4(p)) : Nat}
-      %Equal.sym(Nat, p3, CP.pow4(p), quadtree_pixels(p, mode, pal, cam, x1, y1)) : {Nat.add(Nat.add(CP.pow4(p), CP.pow4(p)), Nat.add(CP.pow4(p), _)) == CP.quad_sum(CP.pow4(p)) : Nat}
-      {==}
+      ha12 = and_true_l(Nat.is_le(a1, a2), Nat.is_le(b1, b2), h12_ll)
+      hb12 = and_true_r(Nat.is_le(a1, a2), Nat.is_le(b1, b2), h12_ll)
+      hc12 = and_true_l(Nat.is_le(c1, c2), Nat.is_le(d1, d2), h12_lr)
+      hd12 = and_true_r(Nat.is_le(c1, c2), Nat.is_le(d1, d2), h12_lr)
+      he12 = and_true_l(Nat.is_le(e2, e1), Nat.is_le(f2, f1), h12_rl)
+      hf12 = and_true_r(Nat.is_le(e2, e1), Nat.is_le(f2, f1), h12_rl)
+      hg12 = and_true_l(Nat.is_le(g1, g2), Nat.is_le(k2, k1), h12_rr)
+      hk12 = and_true_r(Nat.is_le(g1, g2), Nat.is_le(k2, k1), h12_rr)
+      hm12 = and_true_l(Nat.is_le(m1, m2), Nat.is_le(q2, q1), h12_panel)
+      hq12 = and_true_r(Nat.is_le(m1, m2), Nat.is_le(q2, q1), h12_panel)
 
-def prim_speedup(op: CP.Prim, +zoom_exp: Nat) -> {Nat.is_lt(CP.prim_cost_opt(op, zoom_exp), CP.prim_cost_naive(op, zoom_exp)) == True{} : Bool}:
-  match op:
-    case CP.PSin{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PSin{}, zoom_exp), 11n+CP.extra_limbs(zoom_exp))
-    case CP.PCos{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PCos{}, zoom_exp), 11n+CP.extra_limbs(zoom_exp))
-    case CP.PTan{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PTan{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(1n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PSec{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PSec{}, zoom_exp), 11n+CP.extra_limbs(zoom_exp))
-    case CP.PSinh{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PSinh{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(1n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PCosh{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PCosh{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(1n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PTanh{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PTanh{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(1n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PExp{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PExp{}, zoom_exp), 11n+CP.extra_limbs(zoom_exp))
-    case CP.PLn{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PLn{}, zoom_exp), 11n+CP.extra_limbs(zoom_exp))
-    case CP.PAsin{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PAsin{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(1n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PAtan{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PAtan{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(1n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PGamma{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PGamma{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(3n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PLogGamma{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PLogGamma{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(3n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PBessel{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PBessel{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(3n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PZeta{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PZeta{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(3n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PZetaAC{}:
-      lt_add_succ(CP.prim_cost_opt(CP.PZetaAC{}, zoom_exp), Nat.add(11n+CP.extra_limbs(zoom_exp), Nat.mul(4n, CP.limbs_for_zoom(zoom_exp))))
-    case CP.PPowN{n}:
-      lt_add_succ(CP.prim_cost_opt(CP.PPowN{n}, zoom_exp), 11n+CP.extra_limbs(zoom_exp))
+      ha02 = nat_le_trans(a0, a1, a2, ha01, ha12)
+      hb02 = nat_le_trans(b0, b1, b2, hb01, hb12)
+      hc02 = nat_le_trans(c0, c1, c2, hc01, hc12)
+      hd02 = nat_le_trans(d0, d1, d2, hd01, hd12)
+      he02 = nat_le_trans(e2, e1, e0, he12, he01)
+      hf02 = nat_le_trans(f2, f1, f0, hf12, hf01)
+      hg02 = nat_le_trans(g0, g1, g2, hg01, hg12)
+      hk02 = nat_le_trans(k2, k1, k0, hk12, hk01)
+      hm02 = nat_le_trans(m0, m1, m2, hm01, hm12)
+      hq02 = nat_le_trans(q2, q1, q0, hq12, hq01)
 
-def Laws.universal_vm_composition_and_rendering_dominance_law(ue, st, z, c, ta, tb, f, g, passes, batch_size, steps, op, e, depth, mode, pal, cam, x0, y0, ssaa_tier, zoom_exp):
-  +l = CP.limbs_for_zoom(zoom_exp)
-  +ex = CP.extra_limbs(zoom_exp)
+      +p02_l = Bool.and(Bool.and(Nat.is_le(a0, a2), Nat.is_le(b0, b2)), Bool.and(Nat.is_le(c0, c2), Nat.is_le(d0, d2)))
+      +p02_r = Bool.and(Bool.and(Nat.is_le(e2, e0), Nat.is_le(f2, f0)), Bool.and(Nat.is_le(g0, g2), Nat.is_le(k2, k0)))
+      h02_core = and_intro(
+        p02_l,
+        p02_r,
+        and_intro(
+          Bool.and(Nat.is_le(a0, a2), Nat.is_le(b0, b2)),
+          Bool.and(Nat.is_le(c0, c2), Nat.is_le(d0, d2)),
+          and_intro(Nat.is_le(a0, a2), Nat.is_le(b0, b2), ha02, hb02),
+          and_intro(Nat.is_le(c0, c2), Nat.is_le(d0, d2), hc02, hd02)
+        ),
+        and_intro(
+          Bool.and(Nat.is_le(e2, e0), Nat.is_le(f2, f0)),
+          Bool.and(Nat.is_le(g0, g2), Nat.is_le(k2, k0)),
+          and_intro(Nat.is_le(e2, e0), Nat.is_le(f2, f0), he02, hf02),
+          and_intro(Nat.is_le(g0, g2), Nat.is_le(k2, k0), hg02, hk02)
+        )
+      )
+      h02_panel = and_intro(Nat.is_le(m0, m2), Nat.is_le(q2, q0), hm02, hq02)
+      and_intro(Bool.and(p02_l, p02_r), Bool.and(Nat.is_le(m0, m2), Nat.is_le(q2, q0)), h02_core, h02_panel)
+
+def release_gate_safe(ok: Bool, +prev: CP.ReleaseProfile, +cand: CP.ReleaseProfile, h: {CP.is_non_regressing(prev, cand) == ok : Bool}) -> {CP.is_non_regressing(prev, CP.release_gate_step(ok, prev, cand)) == True{} : Bool}:
+  match ok:
+    case True{}:
+      h
+    case False{}:
+      release_non_regressing_refl(prev)
+
+def accept_release_safe(+prev: CP.ReleaseProfile, +cand: CP.ReleaseProfile) -> {CP.is_non_regressing(prev, CP.accept_release(prev, cand)) == True{} : Bool}:
+  release_gate_safe(CP.is_non_regressing(prev, cand), prev, cand, {==})
+
+def accept_release_rejects_regression(+prev: CP.ReleaseProfile, +cand: CP.ReleaseProfile, h: {CP.is_non_regressing(prev, cand) == False{} : Bool}) -> {CP.accept_release(prev, cand) == prev : CP.ReleaseProfile}:
+  %Equal.sym(Bool, CP.is_non_regressing(prev, cand), False{}, h) : {CP.release_gate_step(_, prev, cand) == prev : CP.ReleaseProfile}
+  {==}
+
+def release_chain_never_regresses(chain: CP.ReleaseChain, +baseline: CP.ReleaseProfile, +cur: CP.ReleaseProfile, h: {CP.is_non_regressing(baseline, cur) == True{} : Bool}) -> {CP.is_non_regressing(baseline, CP.apply_release_chain(chain, cur)) == True{} : Bool}:
+  match chain:
+    case CP.ChainEnd{}:
+      h
+    case CP.ChainEdit{+cand, rest}:
+      release_chain_never_regresses(
+        rest,
+        baseline,
+        CP.accept_release(cur, cand),
+        release_non_regressing_trans(baseline, cur, CP.accept_release(cur, cand), h, accept_release_safe(cur, cand))
+      )
+
+def release_chain_safe_from_baseline(chain: CP.ReleaseChain, +baseline: CP.ReleaseProfile) -> {CP.is_non_regressing(baseline, CP.apply_release_chain(chain, baseline)) == True{} : Bool}:
+  release_chain_never_regresses(chain, baseline, baseline, release_non_regressing_refl(baseline))
+
+def Laws.monotonic_non_regression_law(r0, r1, r2, h01, h12, prev, cand, hrej, baseline, chain):
   (
+    (release_non_regressing_refl(r0), release_non_regressing_trans(r0, r1, r2, h01, h12)),
     (
-      ((compile_uexpr_acc_sound(ue, CP.BCEnd{}, st, z, c), stage_tape_compose_sound(ta, tb, z)), compose_expr_sound(f, g, z)),
-      ((full_chain_unfold(steps, e, z), fbo_batches_sound(passes, batch_size, e, z)), (unary_chain_sound(steps, op, e, z), fixed_point_orbit_eq(steps, z)))
-    ),
-    (
-      ((quadtree_pixels(depth, mode, pal, cam, x0, y0), {==}), ({==}, lt_add_succ(CP.cr_differential_ssaa_display_cost(l), Nat.add(11n+ex, Nat.mul(5n, l))))),
-      (((prim_speedup(op, zoom_exp), le_add_right(CP.expr_cost_opt(e, zoom_exp), CP.expr_cost_savings(e, zoom_exp))), lt_add_succ(CP.pipeline_v2_cost(steps, e, zoom_exp), Nat.add(11n+ex, Nat.add(CP.full_chain_cost_savings(steps, e, zoom_exp), Nat.mul(73n, l))))), ((lt_add_succ(CP.fused_cpx_mul_word_cost(l), Nat.add(11n+ex, Nat.mul(2n, l))), lt_add_succ(CP.fused_sos_word_cost(l), Nat.add(11n+ex, Nat.mul(2n, l)))), (lt_add_succ(CP.div_graded_word_cost(l), Nat.add(11n+ex, Nat.mul(24n, l))), lt_add_succ(CP.shade_domain_fast_cost(l), Nat.add(11n+ex, Nat.mul(49n, l))))))
+      (accept_release_safe(prev, cand), accept_release_rejects_regression(prev, cand, hrej)),
+      release_chain_safe_from_baseline(chain, baseline)
     )
   )

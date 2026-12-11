@@ -1053,8 +1053,14 @@ export function createFrontendActions() {
             if (!c) return;
             e.preventDefault();
             runtime.interaction.wheelUntil = (typeof performance?.now === 'function' ? performance.now() : Date.now()) + 140;
+            runtime.interaction.wheelPlane = c.isZ ? 'z' : 'w';
             if (wheelSettleTimer !== null) clearTimeout(wheelSettleTimer);
-            wheelSettleTimer = setTimeout(() => { wheelSettleTimer = null; runtime.interaction.wheelUntil = 0; requestUiRedraw(); }, 150);
+            wheelSettleTimer = setTimeout(() => {
+                wheelSettleTimer = null;
+                runtime.interaction.wheelUntil = 0;
+                runtime.interaction.wheelPlane = null;
+                requestUiRedraw();
+            }, 150);
             zoomPlaneAt(c, canvasPos(c, e), e.deltaY < 0 ? ZOOM_IN_FACTOR : ZOOM_OUT_FACTOR);
         });
         on(key, 'click', e => {

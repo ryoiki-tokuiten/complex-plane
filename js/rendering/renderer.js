@@ -26,7 +26,12 @@ import {
 } from './draw-planar.js';
 import { requestRedrawAll, requestUiRedraw } from './redraw-scheduler.js';
 import { drawNavigationLayer } from '../navigation-plane.js';
-import { renderPlanarDomainColoring, synchronizePlanarDomainVisibility } from './domain-coloring.js';
+import {
+    renderPlanarDomainColoring,
+    synchronizePlanarDomainVisibility,
+    getPresentedDomainPlaneParams,
+    setDomainPresentedListener
+} from './domain-coloring.js';
 import { updateWindingNumberDisplay } from '../analysis/cauchy.js';
 import { drawDynamicWPlane, drawDynamicZPlane } from './draw-dynamic-plotting.js';
 import { selectStableTissotIndicatrices } from '../analysis/tissot.js';
@@ -277,6 +282,73 @@ function getConformalIndicatrixData(map) {
     return indicatrixCache.value;
 }
 
+function drawZPlane2DOverlay(zCtx, zDom, activeZParams, map, timestamp) {
+    const flowActive = state.vectorFieldEnabled || state.streamlineFlowEnabled;
+    if (!zCtx || !activeZParams) {
+        if (state.navigationModeEnabled) { invalidateCache(zFlowCache); invalidateCache(zPlanarInputCache); drawNavigationLayer(zCtx, activeZParams); }
+        else if (flowActive) { invalidateCache(zPlanarInputCache); zFlowCacheKey(map); }
+        else { invalidateCache(zFlowCache); planarCacheKey(false, activeZParams, map); }
+        if (state.conformalGridEnabled) getConformalIndicatrixData(map);
+        if (!state.particleAnimationEnabled || state.navigationModeEnabled) runtime.particlesLastUpdateTime = null;
+        return;
+    }
+
+    if (zDom && !zDom.hidden) {
+        if (zDom.style) zDom.style.background = getCanvasBackgroundColor();
+        withSavedContext(zCtx, () => { zCtx.setTransform(1, 0, 0, 1, 0, 0); zCtx.clearRect(0, 0, activeZParams.width, activeZParams.height); });
+    } else fillBackground(zCtx, activeZParams);
+
+    drawAxes(zCtx, activeZParams, 'Re(z)', 'Im(z)');
+    drawZetaUndefinedOverlay(zCtx, activeZParams);
+    if (!state.domainColoringEnabled && !state.navigationModeEnabled && !flowActive && state.currentInputShape !== 'empty_grid') {
+        drawGrid(zCtx, activeZParams, { targetCount: state.gridDensity, ...getCanvasGridColors() });
+    }
+
+    if (state.navigationModeEnabled) {
+        invalidateCache(zFlowCache); invalidateCache(zPlanarInputCache);
+        drawNavigationLayer(zCtx, activeZParams);
+    } else if (flowActive) {
+        invalidateCache(zPlanarInputCache);
+        const cacheEnabled = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled);
+        renderThroughCache(zFlowCache, zCtx, activeZParams, zFlowCacheKey(map), cacheEnabled, (ctx, key, _fresh, clear) =>
+            state.streamlineFlowEnabled
+                ? drawStreamlinesOnZPlane(ctx, activeZParams, state, map, { cacheKey: key, onReadyClear: clear })
+                : drawZPlaneVectorField(ctx, activeZParams, map, { onReadyClear: clear })
+        );
+    } else {
+        cancelComputeChannel('z-flow');
+        invalidateCache(zFlowCache);
+        if (state.currentInputShape !== 'empty_grid') {
+            const cacheEnabled = !state.navigationModeEnabled && !state.vectorFieldEnabled && !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled) && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panZ);
+            renderThroughCache(zPlanarInputCache, zCtx, activeZParams, planarCacheKey(false, activeZParams, map), cacheEnabled, (ctx, _k, _f, clear) => { clear?.(); drawPlanarInputShape(ctx, activeZParams); return true; });
+        }
+        if (state.radialDiscreteStepsEnabled || baseExpressionHasBranches(state)) drawPlanarInputOverlays(zCtx, activeZParams);
+    }
+
+    if (state.dynamicPlotting?.enabled) drawDynamicZPlane(zCtx, activeZParams);
+    if (!state.navigationModeEnabled) {
+        if (state.showZerosPoles) drawZerosAndPolesMarkers(zCtx, activeZParams);
+        if (state.showCriticalPoints && state.criticalPoints?.length) drawCriticalMarkers(zCtx, activeZParams, state.criticalPoints, COLOR_CRITICAL_POINT_Z);
+    }
+    if (state.graphViewEnabled) drawGraphSelectionOverlay(zCtx, activeZParams);
+    if (state.conformalGridEnabled) drawConformalIndicatrices(zCtx, activeZParams, getConformalIndicatrixData(map), 'source');
+    if (state.taylorSeriesEnabled && !state.navigationModeEnabled) drawTaylorConvergenceOverlay(zCtx, activeZParams);
+    if (state.probeActive && !state.chainingEnabled && !state.navigationModeEnabled && !isPanning(runtime.interaction.panZ)) drawPlanarProbe(zCtx, activeZParams);
+    if (state.preimageExplorerEnabled && state.preimageRoots.length) drawPreimageMarkers(zCtx, activeZParams, state.preimageRoots);
+    if (state.taylorSeriesCanvasClickCenterEnabled || state.canvasClickPickerTarget) drawTaylorPickerReticle(zCtx, activeZParams, true);
+
+    if (!state.particleAnimationEnabled || state.navigationModeEnabled) runtime.particlesLastUpdateTime = null;
+    else updateAndDrawParticles(zCtx, activeZParams, state, map, timestamp);
+}
+
+setDomainPresentedListener(timestamp => {
+    if (state.laplaceModeEnabled || state.manifoldTransformationEnabled || state.isWFullScreen) return;
+    const zCtx = context.zCtx, zDom = context.zDomainColorCanvas;
+    if (!zCtx || !zPlaneParams || !state.domainColoringEnabled || !zDom || zDom.hidden) return;
+    const activeZParams = getPresentedDomainPlaneParams(zPlaneParams);
+    drawZPlane2DOverlay(zCtx, zDom, activeZParams, resolveActiveMap(), timestamp);
+});
+
 export function drawZPlaneContent(timestamp) {
     const zCtx = context.zCtx, zDom = context.zDomainColorCanvas;
     synchronizePlanarDomainVisibility();
@@ -286,64 +358,10 @@ export function drawZPlaneContent(timestamp) {
     }
     const map = resolveActiveMap();
     if (state.manifoldTransformationEnabled) return;
-    if (state.domainColoringEnabled && zDom && !zDom.hidden) renderPlanarDomainColoring(zDom, zPlaneParams);
-
-    const flowActive = state.vectorFieldEnabled || state.streamlineFlowEnabled;
-    if (!zCtx || !zPlaneParams) {
-        if (state.navigationModeEnabled) { invalidateCache(zFlowCache); invalidateCache(zPlanarInputCache); drawNavigationLayer(zCtx, zPlaneParams); }
-        else if (flowActive) { invalidateCache(zPlanarInputCache); zFlowCacheKey(map); }
-        else { invalidateCache(zFlowCache); planarCacheKey(false, zPlaneParams, map); }
-        if (state.conformalGridEnabled) getConformalIndicatrixData(map);
-        if (!state.particleAnimationEnabled || state.navigationModeEnabled) runtime.particlesLastUpdateTime = null;
-        return;
-    }
-
-    if (zDom && !zDom.hidden) {
-        if (zDom.style) zDom.style.background = getCanvasBackgroundColor();
-        withSavedContext(zCtx, () => { zCtx.setTransform(1, 0, 0, 1, 0, 0); zCtx.clearRect(0, 0, zPlaneParams.width, zPlaneParams.height); });
-    } else fillBackground(zCtx, zPlaneParams);
-
-    drawAxes(zCtx, zPlaneParams, 'Re(z)', 'Im(z)');
-    drawZetaUndefinedOverlay(zCtx, zPlaneParams);
-    if (!state.domainColoringEnabled && !state.navigationModeEnabled && !flowActive && state.currentInputShape !== 'empty_grid') {
-        drawGrid(zCtx, zPlaneParams, { targetCount: state.gridDensity, ...getCanvasGridColors() });
-    }
-
-    if (state.navigationModeEnabled) {
-        invalidateCache(zFlowCache); invalidateCache(zPlanarInputCache);
-        drawNavigationLayer(zCtx, zPlaneParams);
-    } else if (flowActive) {
-        invalidateCache(zPlanarInputCache);
-        const cacheEnabled = !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled);
-        renderThroughCache(zFlowCache, zCtx, zPlaneParams, zFlowCacheKey(map), cacheEnabled, (ctx, key, _fresh, clear) =>
-            state.streamlineFlowEnabled
-                ? drawStreamlinesOnZPlane(ctx, zPlaneParams, state, map, { cacheKey: key, onReadyClear: clear })
-                : drawZPlaneVectorField(ctx, zPlaneParams, map, { onReadyClear: clear })
-        );
-    } else {
-        cancelComputeChannel('z-flow');
-        invalidateCache(zFlowCache);
-        if (state.currentInputShape !== 'empty_grid') {
-            const cacheEnabled = !state.navigationModeEnabled && !state.vectorFieldEnabled && !(state.manifold3dViewEnabled && state.manifoldTransformationEnabled) && !(isMediaInputShape() && runtime.media.video) && !isPanning(runtime.interaction.panZ);
-            renderThroughCache(zPlanarInputCache, zCtx, zPlaneParams, planarCacheKey(false, zPlaneParams, map), cacheEnabled, (ctx, _k, _f, clear) => { clear?.(); drawPlanarInputShape(ctx, zPlaneParams); return true; });
-        }
-        if (state.radialDiscreteStepsEnabled || baseExpressionHasBranches(state)) drawPlanarInputOverlays(zCtx, zPlaneParams);
-    }
-
-    if (state.dynamicPlotting?.enabled) drawDynamicZPlane(zCtx, zPlaneParams);
-    if (!state.navigationModeEnabled) {
-        if (state.showZerosPoles) drawZerosAndPolesMarkers(zCtx, zPlaneParams);
-        if (state.showCriticalPoints && state.criticalPoints?.length) drawCriticalMarkers(zCtx, zPlaneParams, state.criticalPoints, COLOR_CRITICAL_POINT_Z);
-    }
-    if (state.graphViewEnabled) drawGraphSelectionOverlay(zCtx, zPlaneParams);
-    if (state.conformalGridEnabled) drawConformalIndicatrices(zCtx, zPlaneParams, getConformalIndicatrixData(map), 'source');
-    if (state.taylorSeriesEnabled && !state.navigationModeEnabled) drawTaylorConvergenceOverlay(zCtx, zPlaneParams);
-    if (state.probeActive && !state.chainingEnabled && !state.navigationModeEnabled && !isPanning(runtime.interaction.panZ)) drawPlanarProbe(zCtx, zPlaneParams);
-    if (state.preimageExplorerEnabled && state.preimageRoots.length) drawPreimageMarkers(zCtx, zPlaneParams, state.preimageRoots);
-    if (state.taylorSeriesCanvasClickCenterEnabled || state.canvasClickPickerTarget) drawTaylorPickerReticle(zCtx, zPlaneParams, true);
-
-    if (!state.particleAnimationEnabled || state.navigationModeEnabled) runtime.particlesLastUpdateTime = null;
-    else updateAndDrawParticles(zCtx, zPlaneParams, state, map, timestamp);
+    const domainActive = Boolean(state.domainColoringEnabled && zDom && !zDom.hidden);
+    if (domainActive) renderPlanarDomainColoring(zDom, zPlaneParams, timestamp);
+    const activeZParams = domainActive ? getPresentedDomainPlaneParams(zPlaneParams) : zPlaneParams;
+    drawZPlane2DOverlay(zCtx, zDom, activeZParams, map, timestamp);
 }
 
 function prepareThreeWRenderer(container, params) {

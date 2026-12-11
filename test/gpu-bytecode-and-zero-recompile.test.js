@@ -602,4 +602,106 @@ test('Domain coloring enforces Law 1 single unified BigInt camera (zero threshol
     assert.deepEqual(Array.from(camShifted.centerReQS), Array.from(qsDirect), 'unified BigInt camera must preserve sub-1e-25 shifts');
 });
 
+test('Certified Adaptive-Width Arithmetic (Laws 1 & 3) and Hardware Early-Stencil culling invariants', async () => {
+    const fs = await import('node:fs');
+    const dcSrc = fs.readFileSync(new URL('../js/rendering/domain-coloring.js', import.meta.url), 'utf8');
+    const bendEngine = (await import('../js/rendering/bend_engine.mjs')).default;
+    const {
+        FS_DISPLAY,
+        FS_STENCIL_MARK,
+        computeCertifiedPrecisionTier,
+        computeCertifiedBatchSize,
+        numberToBigFixed
+    } = await import('../js/rendering/domain-coloring.js');
+
+    // 1. Bend 2 formal exports: adequacy, strict cost dominance, zero recompiles, Early-Stencil zero cost
+    for (let bits = 1; bits <= 120; bits++) {
+        const tier = Number(bendEngine.certified_precision_tier(bits));
+        const mantissa = Number(bendEngine.tier_mantissa_bits(tier));
+        const cost = Number(bendEngine.tier_word_cost(tier));
+        assert.ok(mantissa >= Math.min(bits, 96), `tier ${tier} mantissa ${mantissa} < min(${bits}, 96)`);
+        assert.ok(cost <= Number(bendEngine.qs96_unconditional_cost()), `tier ${tier} cost ${cost} > 16`);
+        if (bits <= 24) {
+            assert.equal(tier, 0, `bits=${bits} must select Tier 0 (FP32)`);
+            assert.equal(cost, 1, `Tier 0 word cost must be 1`);
+        } else if (bits <= 48) {
+            assert.equal(tier, 1, `bits=${bits} must select Tier 1 (DF48)`);
+            assert.equal(cost, 4, `Tier 1 word cost must be 4`);
+        } else {
+            assert.equal(tier, 2, `bits=${bits} must select Tier 2 (QS96)`);
+            assert.equal(cost, 16, `Tier 2 word cost must be 16`);
+        }
+    }
+    assert.equal(Number(bendEngine.adaptive_precision_recompiles(0)), 0);
+    assert.equal(Number(bendEngine.adaptive_precision_recompiles(2)), 0);
+    assert.equal(Number(bendEngine.early_stencil_settled_cost()), 0);
+    assert.ok(Number(bendEngine.early_stencil_settled_cost()) < Number(bendEngine.unculled_settled_cost(10)));
+
+    // 2. Tier-scaled certified batch caps monotonically decrease with width
+    assert.equal(computeCertifiedBatchSize(0, 1, 0), 64);
+    assert.equal(computeCertifiedBatchSize(0, 1, 1), 32);
+    assert.equal(computeCertifiedBatchSize(0, 1, 2), 16);
+    assert.ok(computeCertifiedBatchSize(1, 4, 0) > computeCertifiedBatchSize(1, 4, 2));
+
+    // 3. computeCertifiedPrecisionTier selects optimal certified tier across zooms, offsets, and modes
+    const makePlane = (centerRe, centerIm, scaleMant, scaleExp10) => ({
+        width: 800,
+        height: 600,
+        scale: { x: 125, y: 125 },
+        origin: { x: 400, y: 300 },
+        _lastSyncedOriginX: 400,
+        _lastSyncedOriginY: 300,
+        _lastSyncedScaleX: 125,
+        _lastSyncedWidth: 800,
+        _lastSyncedHeight: 600,
+        centerBigX: numberToBigFixed(centerRe),
+        centerBigY: numberToBigFixed(centerIm),
+        scaleMant,
+        scaleExp10
+    });
+    const cosCompiled = compileStateToUnifiedExpression(makeState({ currentFunction: 'cos' }));
+    const cosDerivCompiled = compileStateToUnifiedExpression(makeState({ currentFunction: 'cos', mapPresentation: 'derivative' }));
+    const zetaCompiled = compileStateToUnifiedExpression(makeState({ currentFunction: 'zeta' }));
+
+    // Low-res preview (256px) cos(z) -> Tier 0 (FP32 hardware)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(0, 0, 2.4, 0), cosCompiled, makeState(), 256), 0);
+    // HD / SSAA default zoom cos(z) -> Tier 1 (DF48, eliminates GPU SFU & Jacobian quantization)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(0, 0, 2.4, 0), cosCompiled, makeState(), 1200), 1);
+    // Default zoom Escape / Attractor with 200 steps -> Tier 1 (DF48, protects chaotic orbits)
+    assert.equal(
+        computeCertifiedPrecisionTier(
+            makePlane(0, 0, 2.4, 0),
+            cosCompiled,
+            makeState({ chainingEnabled: true, chainCount: 200, orbitColoringMode: 'escape' }),
+            1200
+        ),
+        1
+    );
+    // Derivative mode at default zoom -> Tier 1 (DF48, protects finite-diff h=2^-16 cancellation)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(0, 0, 2.4, 0), cosDerivCompiled, makeState(), 1200), 1);
+    // Special function (zeta/gamma) at default zoom -> Tier 1 (DF48)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(0, 0, 2.4, 0), zetaCompiled, makeState(), 1200), 1);
+    // Moderate zoom (scale = 7.52e-7 at -1.479725) -> Tier 1 (DF48)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(-1.479725, -7.998e-8, 7.52, -7), cosCompiled, makeState(), 1200), 1);
+    // Far-panned viewport (center = 10000, scale = 2.4) -> Tier 1 (DF48)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(10000, 0, 2.4, 0), cosCompiled, makeState(), 1200), 1);
+    // Deep zoom (scale = 1e-12 and 1e-22) -> Tier 2 (QS96)
+    assert.equal(computeCertifiedPrecisionTier(makePlane(-1.479725, 0, 1.0, -12), cosCompiled, makeState(), 1200), 2);
+    assert.equal(computeCertifiedPrecisionTier(makePlane(0, 0, 1.0, -22), cosCompiled, makeState(), 1200), 2);
+
+    // 4. Shader & Hardware Early-Stencil invariants
+    const vmSrc = buildUniversalComputeShader();
+    assert.match(vmSrc, /uniform\s+int\s+u_precisionTier\s*;/);
+    assert.match(vmSrc, /uniform\s+int\s+u_canMirrorTag\s*;/);
+    assert.equal(/\bdiscard\b/.test(vmSrc), false, 'VM_UNIVERSAL must never use discard (preserves fixed-function hardware Early-Stencil)');
+    assert.equal(/\bgl_FragDepth\b/.test(vmSrc), false, 'VM_UNIVERSAL must never write gl_FragDepth');
+    assert.match(FS_DISPLAY, /uniform\s+int\s+u_precisionTier\s*;/);
+    assert.equal(/==\s*1e30/.test(FS_DISPLAY), false, 'FS_DISPLAY must use >= 1e30 (not == 1e30) so 2e30 mirrored pixels display identically');
+    assert.equal(/!=\s*1e30/.test(FS_DISPLAY), false, 'FS_DISPLAY must use < 1e30 (not != 1e30) so 2e30 mirrored pixels display identically');
+    assert.match(FS_STENCIL_MARK, /1\.5e30/);
+    assert.ok((dcSrc.match(/u_precisionTier:/g) || []).length >= 2, 'u_precisionTier must be uploaded to both compute and display passes');
+    assert.ok(dcSrc.includes('STENCIL_INDEX8') && dcSrc.includes('stencilFbo') && dcSrc.includes('markSettledStencilPass'));
+});
+
+
 

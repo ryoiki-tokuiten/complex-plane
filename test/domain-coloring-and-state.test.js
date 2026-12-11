@@ -7,12 +7,15 @@ import {
     bigFixedToQS,
     compileMathExpression,
     compileStateToUnifiedExpression,
+    computeCertifiedPrecisionTier,
+    computeWorkstationDispatchPlan,
     domainColorForValue,
     evalAstCPU,
     numberToBigFixed,
     qsToNumber,
     stringToBigFixed
 } from '../js/rendering/domain-coloring.js';
+import { BC_OP } from '../js/math/expression/gpu-bytecode.js';
 import { projectNativePrecisePixels, nativeMapOptions } from '../js/native/complex-engine.js';
 import { synchronizePreciseViewport } from '../js/native/precise-viewport.js';
 
@@ -120,4 +123,59 @@ test('observable store scopes notifications, batches transactions, and enforces 
     assert.equal(state.show2DContourPlot, true);
     state.realPlotsEnabled = false;
     assert.equal(state.show2DContourPlot, false);
+});
+
+test('sparse polynomial expressions fold into compact stack ops while dense polynomials keep Horner', () => {
+    resetState();
+    const sparse = compileStateToUnifiedExpression({
+        ...state,
+        currentFunction: 'polynomial',
+        polynomialN: 2,
+        polynomialCoeffs: [{ re: 0, im: 0 }, { re: 0, im: 0 }, { re: 1, im: 0 }],
+        chainingEnabled: true,
+        chainingMode: 'zero_seed'
+    });
+    assert.equal(sparse.evalMode, 1);
+    const sparseOps = Array.from(sparse.bytecode.ops.slice(0, sparse.bytecode.opCount));
+    assert.ok(sparseOps.includes(BC_OP.SQ), 'z^2 folds into BC_OP.SQ');
+    assert.ok(!sparseOps.includes(BC_OP.POLYNOMIAL), 'sparse monomial skips Horner loop');
+
+    const dense = compileStateToUnifiedExpression({
+        ...state,
+        currentFunction: 'polynomial',
+        polynomialN: 3,
+        polynomialCoeffs: [{ re: 1, im: 0 }, { re: -1, im: 0 }, { re: 0.5, im: 0 }, { re: 1, im: 0 }]
+    });
+    const denseOps = Array.from(dense.bytecode.ops.slice(0, dense.bytecode.opCount));
+    assert.ok(denseOps.includes(BC_OP.POLYNOMIAL), 'dense polynomial preserves Horner dispatch');
+});
+
+test('precision tier holds DF48 through moderate deep zoom and dynamic batch controller scales above cold-start cap', () => {
+    resetState();
+    const runtime = { ...state, chainingEnabled: true, chainCount: 600 };
+    const compiled = { isDerivative: false, isHeavy: false, outerChainCount: 1 };
+    const makeSyncedCam = (re, im, scaleMant, scaleExp10) => ({
+        width: 800,
+        height: 600,
+        origin: { x: 400, y: 300 },
+        scale: { x: 100, y: 100 },
+        _lastSyncedOriginX: 400,
+        _lastSyncedOriginY: 300,
+        _lastSyncedScaleX: 100,
+        _lastSyncedWidth: 800,
+        _lastSyncedHeight: 600,
+        centerBigX: numberToBigFixed(re),
+        centerBigY: numberToBigFixed(im),
+        scaleMant,
+        scaleExp10
+    });
+    const camMod = makeSyncedCam(-0.75, 0.1, 1.0, -6);
+    const camDeep = makeSyncedCam(-0.75, 0.1, 1.0, -12);
+    assert.equal(computeCertifiedPrecisionTier(camMod, compiled, runtime, 3840), 1, '4K 600-step at 1e-6 stays in fast DF48');
+    assert.equal(computeCertifiedPrecisionTier(camDeep, compiled, runtime, 3840), 2, '4K 600-step at 1e-12 promotes cleanly to QS96');
+
+    const coldPlan = computeWorkstationDispatchPlan(1440, 900, 2, 1.5, 8192, 0, 1, 1, 1.0);
+    const rampedPlan = computeWorkstationDispatchPlan(1440, 900, 2, 1.5, 8192, 0, 1, 1, 64.0);
+    assert.ok(coldPlan.batchCap <= coldPlan.baseBatch, 'cold-start stays inside Bend safe launch cap');
+    assert.ok(rampedPlan.batchCap > coldPlan.baseBatch && rampedPlan.batchCap <= 128, 'GPU-feedback ramp scales batchCap past cold-start cap');
 });
