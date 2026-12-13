@@ -175,5 +175,4 @@ const DOTS_DEFAULT_MANIFOLDS = new Set(['enneper', 'klein_bottle', 'bonnet', 'ps
 
 export const DEFAULT_MANIFOLD_ID = 'sphere';
 export const getManifold = id => MANIFOLD_INSTANCES.get(id) || MANIFOLD_INSTANCES.get(DEFAULT_MANIFOLD_ID);
-export const getAllManifolds = () => Array.from(MANIFOLD_INSTANCES.values());
 export const getDefaultInputShapeForManifold = id => (DOTS_DEFAULT_MANIFOLDS.has(id) ? 'grid_dots' : 'grid_logcartesian');

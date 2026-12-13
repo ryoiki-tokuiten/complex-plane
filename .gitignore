@@ -1,7 +1,6 @@
 # Dependencies & build outputs
 node_modules/
 dist/
-native/build/
 
 # Caches & temporary files
 .cache/

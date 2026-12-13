@@ -1,11 +1,22 @@
 /** @jsxImportSource preact */
+import { useEffect, useState } from 'preact/hooks';
 import { Ui } from '../ui-element.jsx';
 import { Icon } from './icon.jsx';
 import { animationSpeed, setAnimationSpeed } from '../animation-controller.js';
 import { riemannSurfaceHud, useAppState } from '../ui-state.js';
 import { toggleUploadedVideoPlayback, videoPlaybackUi } from '../../utils/raster-media.js';
+import { isComputeGroupBusy, subscribeComputeActivity } from '../../native/compute-scheduler.js';
+import { getDomainRenderActivity, subscribeDomainActivity } from '../../rendering/domain-coloring.js';
+import { LIMITS } from '../../constants/numerical.js';
 
 const SPEEDS = ['0.01', '0.1', '0.5', '1', '2'];
+const HOST_CHANNELS = {
+    z: ['z-flow', 'tissot', 'features-cp', 'features-zp', 'dynamic-plot', 'image-mesh-z', 'manifolds-3d-z', 'cauchy', 'winding', 'continuation-sheet'],
+    w: ['planar-w', 'preimages', 'fold-3d', 'fold-preimage-markers', 'image-mesh-w', 'manifolds-3d-w', 'manifolds-3d-raster-w', 'manifold-probe-w', 'nav-w'],
+    real: ['real-3d'],
+    contour: ['contour-2d'],
+    graph: ['graph-3d']
+};
 
 export function AnimationSpeedSelect({ id, tooltip }) {
     return (
@@ -113,6 +124,54 @@ export function ZoomControls({ id, inId, outId, ariaLabel, tipTarget, ariaTarget
 export function RiemannSurfaceHud() {
     const hud = riemannSurfaceHud.value;
     return <div class={`riemann-surface-hud${hud.visible ? '' : ' hidden'}`}>{hud.text}</div>;
+}
+
+export function RenderStatusIndicator({ host }) {
+    const [status, setStatus] = useState({ visible: false, label: 'Rendering…' });
+
+    useEffect(() => {
+        const channels = HOST_CHANNELS[host] || [];
+        let timer = null;
+        let shown = false;
+        const getLabel = domain => (domain?.busy && domain.totalSteps > 1 && domain.completedSteps > 0
+            ? `Rendering ${domain.completedSteps}/${domain.totalSteps}`
+            : 'Rendering…');
+        const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+
+        const sync = () => {
+            const domain = host === 'z' ? getDomainRenderActivity() : null;
+            if (!domain?.busy && !isComputeGroupBusy(channels)) {
+                clearTimer();
+                if (shown) { shown = false; setStatus({ visible: false, label: 'Rendering…' }); }
+                return;
+            }
+            const label = getLabel(domain);
+            if (shown) {
+                setStatus(prev => (prev.visible && prev.label === label ? prev : { visible: true, label }));
+                return;
+            }
+            if (timer === null) {
+                timer = setTimeout(() => {
+                    timer = null;
+                    shown = true;
+                    setStatus({ visible: true, label: getLabel(host === 'z' ? getDomainRenderActivity() : null) });
+                }, LIMITS.scheduler.indicatorDelayMs);
+            }
+        };
+
+        const unsubCompute = subscribeComputeActivity(sync);
+        const unsubDomain = host === 'z' ? subscribeDomainActivity(sync) : null;
+        sync();
+        return () => { clearTimer(); unsubCompute(); unsubDomain?.(); };
+    }, [host]);
+
+    if (!status.visible) return null;
+    return (
+        <div class="render-status-indicator" role="status" aria-live="polite">
+            <span class="render-status-dot" aria-hidden="true" />
+            <span>{status.label}</span>
+        </div>
+    );
 }
 
 export function VideoPlaybackButton() {

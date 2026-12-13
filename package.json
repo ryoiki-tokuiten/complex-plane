@@ -4,16 +4,12 @@
   "description": "![Example](./Example1.png)",
   "type": "module",
   "scripts": {
-    "predev": "node scripts/ensure-wasm.mjs",
     "dev": "vite",
-    "prebuild": "node scripts/ensure-wasm.mjs",
     "build": "vite build",
     "lint": "vite build",
     "preview": "vite preview",
-    "test": "node --import ./test/setup.js --test test/*.test.js",
     "verify:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/PROOF.bend && PATH=\"$HOME/.bend/bin:$PATH\" node benchmark_harness.mjs",
-    "build:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/PROOF.bend -o formal-verification/PROOF.bendtt && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/main.bend -o js/rendering/bend_engine.mjs",
-    "build:wasm": "node scripts/ensure-wasm.mjs --force"
+    "build:bend": "bash scripts/setup-bend.sh && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/PROOF.bend -o formal-verification/PROOF.bendtt && PATH=\"$HOME/.bend/bin:$PATH\" bend formal-verification/main.bend -o js/rendering/bend_engine.mjs"
   },
   "repository": {
     "type": "git",
@@ -27,7 +23,6 @@
   },
   "homepage": "https://github.com/ryoiki-tokuiten/Complex-Function-Analysis#readme",
   "devDependencies": {
-    "@playwright/test": "^1.61.1",
     "vite": "^8.0.16"
   },
   "dependencies": {

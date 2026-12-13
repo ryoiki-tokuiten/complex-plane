@@ -5,7 +5,6 @@ import { parseExpression } from '../math/expression/parser.js';
 import {
     BC_OP,
     BC_LIMITS,
-    CPU_COMPLEX_OPS,
     compileAstToBytecode,
     compileStateToBytecode,
     bytecodeSignature,
@@ -2194,99 +2193,6 @@ const FN_MAP = Object.freeze({
     conj: 'cds_conj'
 });
 
-const AST_UNARY_CPU = Object.freeze({
-    sin: CPU_COMPLEX_OPS.sin,
-    cos: CPU_COMPLEX_OPS.cos,
-    tan: CPU_COMPLEX_OPS.tan,
-    sec: CPU_COMPLEX_OPS.sec,
-    sinh: CPU_COMPLEX_OPS.sinh,
-    cosh: CPU_COMPLEX_OPS.cosh,
-    tanh: CPU_COMPLEX_OPS.tanh,
-    exp: CPU_COMPLEX_OPS.exp,
-    ln: CPU_COMPLEX_OPS.ln,
-    log: CPU_COMPLEX_OPS.ln,
-    sqrt: CPU_COMPLEX_OPS.sqrt,
-    asin: CPU_COMPLEX_OPS.asin,
-    atan: CPU_COMPLEX_OPS.atan,
-    gamma: CPU_COMPLEX_OPS.gamma,
-    loggamma: CPU_COMPLEX_OPS.loggamma,
-    zeta: CPU_COMPLEX_OPS.zeta,
-    zeta_ac: CPU_COMPLEX_OPS.zeta,
-    conj: a => ({ re: a.re, im: -a.im }),
-    abs: a => ({ re: Math.hypot(a.re, a.im), im: 0 }),
-    re: a => ({ re: a.re, im: 0 }),
-    im: a => ({ re: a.im, im: 0 }),
-    arg: a => ({ re: Math.atan2(a.im, a.re), im: 0 })
-});
-
-const AST_CONST_VARS = Object.freeze({
-    i: { re: 0, im: 1 },
-    e: { re: Math.E, im: 0 },
-    pi: { re: Math.PI, im: 0 }
-});
-
-export function evalAstCPU(node, z, c = z, stateConfig = null) {
-    const n = unwrapGroup(node);
-    switch (n.type) {
-        case 'literal':
-            return typeof n.value === 'object'
-                ? { re: Number(n.value.re), im: Number(n.value.im) }
-                : { re: Number(n.value), im: 0 };
-        case 'variable':
-            if (n.name === 'z') return z;
-            if (n.name === 'c') return c;
-            return AST_CONST_VARS[n.name] || { re: 0, im: 0 };
-        case 'unary': {
-            const a = evalAstCPU(n.argument, z, c, stateConfig);
-            return n.op === '-' ? { re: -a.re, im: -a.im } : a;
-        }
-        case 'binary': {
-            const L = evalAstCPU(n.left, z, c, stateConfig);
-            const R = evalAstCPU(n.right, z, c, stateConfig);
-            if (n.op === '+') return CPU_COMPLEX_OPS.add(L, R);
-            if (n.op === '-') return CPU_COMPLEX_OPS.sub(L, R);
-            if (n.op === '*') return CPU_COMPLEX_OPS.mul(L, R);
-            if (n.op === '/') return CPU_COMPLEX_OPS.div(L, R);
-            if (n.op === '^') return CPU_COMPLEX_OPS.powComplex(L, R);
-            return { re: 0, im: 0 };
-        }
-        case 'call': {
-            const fnName = getCallName(n);
-            const fn = FN_MAP[fnName];
-            const args = n.args || [];
-            if (fnName === 'bessel') {
-                const orderVal = args.length === 2 ? evalAstCPU(args[0], z, c, stateConfig) : (stateConfig?.besselOrder ?? { re: 0, im: 0 });
-                const argVal = evalAstCPU(args.length === 2 ? args[1] : args[0], z, c, stateConfig);
-                return CPU_COMPLEX_OPS.bessel(argVal, orderVal);
-            }
-            let count = 1;
-            let cur = args[0];
-            while (cur && fn) {
-                cur = unwrapGroup(cur);
-                const curName = getCallName(cur);
-                if (curName && FN_MAP[curName] === fn && cur.args?.length === 1) {
-                    count++;
-                    cur = cur.args[0];
-                } else {
-                    break;
-                }
-            }
-            let w = evalAstCPU(cur, z, c, stateConfig);
-            const evalFn = AST_UNARY_CPU[fnName];
-            if (!evalFn) return w;
-            for (let i = 0; i < count; i++) {
-                if (!Number.isFinite(w.re) || !Number.isFinite(w.im)) break;
-                const wn = evalFn(w);
-                if (wn.re === w.re && wn.im === w.im) { w = wn; break; }
-                w = wn;
-            }
-            return w;
-        }
-        default:
-            return z;
-    }
-}
-
 // Law 1 & Law 3: Tier-scaled formally verified batch cap from Bend 2 proof engine
 export function computeCertifiedBatchSize(opCostClass, avgStepWeight, precisionTier = 2) {
     const cap = Number(bendEngine.live_ui_certified_batch_cap(1, opCostClass, precisionTier));
@@ -3645,6 +3551,30 @@ export function synchronizePlanarDomainVisibility() {
     return visible;
 }
 
+const domainActivityListeners = new Set();
+let lastDomainActivity = { busy: false, completedSteps: 0, totalSteps: 0 };
+
+function emitDomainActivity(busy, w = null) {
+    const completedSteps = busy && w ? (w.completedSteps | 0) : 0;
+    const totalSteps = busy && w ? (w.activeTotalSteps | 0) : 0;
+    if (
+        lastDomainActivity.busy === busy &&
+        lastDomainActivity.completedSteps === completedSteps &&
+        lastDomainActivity.totalSteps === totalSteps
+    ) return;
+    lastDomainActivity = { busy, completedSteps, totalSteps };
+    for (const fn of domainActivityListeners) fn(lastDomainActivity);
+}
+
+export function getDomainRenderActivity() {
+    return lastDomainActivity;
+}
+
+export function subscribeDomainActivity(listener) {
+    domainActivityListeners.add(listener);
+    return () => domainActivityListeners.delete(listener);
+}
+
 export function isPlanarDomainComputing() {
     return Boolean(
         state.domainColoringEnabled &&
@@ -3665,6 +3595,7 @@ function cancelPlanarDomainColoring() {
         ws.presentedPlaneParams = null;
         ws.presentedCamSig = '';
     }
+    emitDomainActivity(false);
 }
 
 subscribeState(() => {
@@ -3814,6 +3745,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams, frameTs = null, fromSchedule
         }
         const readyProg = w.pipeline.poll('VM_UNIVERSAL');
         if (!readyProg) {
+            emitDomainActivity(true, w);
             scheduleWorkstationFrame(w, pP);
             return true;
         }
@@ -4016,6 +3948,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams, frameTs = null, fromSchedule
     }
 
     const stillRunning = w.needSeedPass || w.remainingSteps > 0 || w.pendingCompute || w.dirtyDisplay;
+    emitDomainActivity(stillRunning, w);
     if (stillRunning) {
         scheduleWorkstationFrame(w, pP);
     }

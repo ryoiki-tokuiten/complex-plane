@@ -6,6 +6,7 @@ import {
     generateNativeTransformSignal,
     computeNativeSpectrum
 } from '../native/complex-engine.js';
+import { PI, TWO_PI, LIMITS } from '../constants/numerical.js';
 import { LAPLACE_SURFACE_FRAME } from '../constants/surface-rendering.js';
 import { paletteColor, paletteLutFor } from '../constants/surface-palettes.js';
 import { requireFiniteNumber, requireInteger } from '../utils/numeric-contracts.js';
@@ -15,7 +16,6 @@ const ANALYTICAL_LAPLACE_FUNCTIONS = Object.freeze(new Set([
     'ramp', 'impulse', 'exponential_sine', 'underdamped', 'critically_damped', 'overdamped'
 ]));
 
-const PI = Math.PI;
 let windingCache = null;
 let surfaceGeometryCache = null;
 let laplaceSurfaceRevision = 0;
@@ -58,7 +58,7 @@ export function getLaplaceFrameData(signal = state.laplaceTimeDomainSignal, prog
     return value;
 }
 
-export function generateLaplaceSignal(funcType, frequency, amplitude, timeWindow, samples) {
+function generateLaplaceSignal(funcType, frequency, amplitude, timeWindow, samples) {
     return generateNativeTransformSignal(
         funcType,
         requireFiniteNumber(frequency, 'Laplace frequency'),
@@ -69,7 +69,7 @@ export function generateLaplaceSignal(funcType, frequency, amplitude, timeWindow
     );
 }
 
-export function computeLaplaceSpectrum(signal) {
+function computeLaplaceSpectrum(signal) {
     if (!Array.isArray(signal) || !signal.length) return [];
     return computeNativeSpectrum(signal.map((s, i) => requireFiniteNumber(s?.value, `Laplace sample ${i}`)));
 }
@@ -179,13 +179,13 @@ export function computeCenterOfMassFrequencySweep(signal, options = {}) {
     const wdt = new Float64Array(n);
     for (let i = 0; i < n; i++) {
         const dt = i === 0 ? times[1] - times[0] : i === n - 1 ? times[n - 1] - times[n - 2] : (times[i + 1] - times[i - 1]) * 0.5;
-        const damp = sigma ? Math.exp(Math.max(-700, Math.min(700, -sigma * times[i]))) : 1;
+        const damp = sigma ? Math.exp(Math.max(-LIMITS.eps.expClip, Math.min(LIMITS.eps.expClip, -sigma * times[i]))) : 1;
         wdt[i] = signal[i].value * damp * dt;
     }
     const sweep = new Array(steps + 1);
     for (let s = 0; s <= steps; s++) {
         const freq = minFreq + (s / steps) * (maxFreq - minFreq);
-        const omega = 2 * PI * freq;
+        const omega = TWO_PI * freq;
         let re = 0, im = 0;
         for (let i = 0; i < n; i++) {
             const a = -omega * times[i];
@@ -222,8 +222,8 @@ function buildSampledLaplaceSurface(surface, { mode, clipHeight }) {
             for (let i = 0; i < sig.length - 1; i++) {
                 const a = sig[i], b = sig[i + 1], dt = b.t - a.t;
                 if (!(dt > 0)) continue;
-                const sa = a.value * Math.exp(Math.max(-700, Math.min(700, -sigma * a.t)));
-                const sb = b.value * Math.exp(Math.max(-700, Math.min(700, -sigma * b.t)));
+                const sa = a.value * Math.exp(Math.max(-LIMITS.eps.expClip, Math.min(LIMITS.eps.expClip, -sigma * a.t)));
+                const sb = b.value * Math.exp(Math.max(-LIMITS.eps.expClip, Math.min(LIMITS.eps.expClip, -sigma * b.t)));
                 re += (sa * Math.cos(-omega * a.t) + sb * Math.cos(-omega * b.t)) * dt * 0.5;
                 im += (sa * Math.sin(-omega * a.t) + sb * Math.sin(-omega * b.t)) * dt * 0.5;
             }

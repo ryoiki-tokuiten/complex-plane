@@ -15,7 +15,7 @@ import { getManifold } from '../rendering/manifold-registry.js';
 import { requireFiniteComplex, requireFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { generateTissotIndicatrices, selectStableTissotIndicatrices, getTissotViewportBounds } from '../analysis/tissot.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { queryComputeChannel } from '../native/compute-scheduler.js';
+import { evaluateNativePoints } from '../native/complex-engine.js';
 import { setPlaneViewport } from '../utils/canvas-utils.js';
 import { controlKeyFromId } from './ui-state.js';
 import { animations } from './animation-controller.js';
@@ -376,6 +376,8 @@ function formatProbeNumber(v) {
 
 const formatProbeComplex = (re, im) => `${formatProbeNumber(re)} ${im >= 0 ? '+' : '-'} ${formatProbeNumber(Math.abs(im))}i`;
 
+const probeInfoCache = { key: null, value: null, derivative: null };
+
 function updateProbeInfo() {
     const canRender = state.probeActive
         && !state.chainingEnabled
@@ -389,20 +391,24 @@ function updateProbeInfo() {
         return;
     }
     const activeMap = resolveActiveMap();
-    const mapOptions = nativeOptionsForActiveMap(activeMap);
-    const derivOptions = { ...mapOptions, derivativeOrder: (mapOptions.derivativeOrder || 0) + 1 };
     const probeKey = `${activeMap.signature}|${state.probeZ.re}|${state.probeZ.im}`;
-    const res = queryComputeChannel('probe-info', probeKey, 'evaluateProbeInfoTask', [{
-        mapOptions, derivOptions, point: state.probeZ
-    }]);
+    if (probeInfoCache.key !== probeKey) {
+        const mapOptions = nativeOptionsForActiveMap(activeMap);
+        const valRes = evaluateNativePoints(mapOptions, [state.probeZ]);
+        const value = valRes.valid[0] ? valRes.values[0] : { re: NaN, im: NaN };
+        let derivative = { re: NaN, im: NaN };
+        if (isFiniteComplex(value)) {
+            const derivOptions = { ...mapOptions, derivativeOrder: (mapOptions.derivativeOrder || 0) + 1 };
+            const dRes = evaluateNativePoints(derivOptions, [state.probeZ]);
+            derivative = dRes.valid[0] ? dRes.values[0] : { re: NaN, im: NaN };
+        }
+        probeInfoCache.key = probeKey;
+        probeInfoCache.value = value;
+        probeInfoCache.derivative = derivative;
+    }
     setHtml('zPlaneProbeInfo', `z = ${formatProbeComplex(state.probeZ.re, state.probeZ.im)}`);
     setHidden('zPlaneProbeInfo', false);
-    if (!res.ready || !res.value) {
-        setHtml('wPlaneProbeInfo', 'Computing…');
-        setHidden('wPlaneProbeInfo', false);
-        return;
-    }
-    const { value: pW, derivative: deriv } = res.value;
+    const { value: pW, derivative: deriv } = probeInfoCache;
     let wHtml;
     if (!isFiniteComplex(pW)) {
         wHtml = [

@@ -1,7 +1,6 @@
 import * as engine from './complex-engine.js';
+import { TWO_PI } from '../constants/numerical.js';
 import { isFiniteComplex } from '../utils/numeric-contracts.js';
-
-const TWO_PI = Math.PI * 2;
 
 function buildPlanarFrame(payload) {
     const {
@@ -297,17 +296,6 @@ function computeGraphCurvesTask({ mapOptions, curves, anchors, dims }) {
     };
 }
 
-function evaluateProbeInfoTask({ mapOptions, derivOptions, point }) {
-    const valRes = engine.evaluateNativePoints(mapOptions, [point]);
-    const value = valRes.valid[0] ? valRes.values[0] : { re: NaN, im: NaN };
-    let derivative = { re: NaN, im: NaN };
-    if (isFiniteComplex(value)) {
-        const dRes = engine.evaluateNativePoints(derivOptions, [point]);
-        derivative = dRes.valid[0] ? dRes.values[0] : { re: NaN, im: NaN };
-    }
-    return { value, derivative };
-}
-
 function computeNavFrameTask({
     mapOptions, position, trail, win, scaleX, scaleY, renderLimit,
     jumpThresholdSq, toleranceSq, maxSegmentSq, maxDepth, hasBranchCuts, branchCutAngle
@@ -358,7 +346,6 @@ const WORKER_TASKS = Object.freeze({
     computeZerosAndPolesTask,
     computeCauchyIntegralTask,
     computeGraphCurvesTask,
-    evaluateProbeInfoTask,
     computeNavFrameTask,
     buildRasterManifoldTask
 });

@@ -5,7 +5,14 @@ import {
     computeNativeTaylorCoefficients, evaluateNativeAlgebraic, evaluateNativePoints, nativeMapOptions
 } from './complex-engine.js';
 import { requireFiniteComplex, isFiniteComplex } from '../utils/numeric-contracts.js';
-import { CPU_COMPLEX_OPS, isComplexBaseE } from '../math/expression/gpu-bytecode.js';
+import { isComplexBaseE } from '../math/expression/gpu-bytecode.js';
+import { cDiv, cExp, cLn, cSin, cCos, cSinh, cCosh } from '../math/complex-core.js';
+
+const _sc = new Float64Array(2);
+const _u1 = (fn, z) => (fn(z.re, z.im, _sc), { re: _sc[0], im: _sc[1] });
+const _mul = (a, b) => ({ re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re });
+const _div = (a, b) => (cDiv(a.re, a.im, b.re, b.im, _sc), { re: _sc[0], im: _sc[1] });
+const _ln = (z, cut = Math.PI, custom = false) => (cLn(z.re, z.im, cut, custom, _sc), { re: _sc[0], im: _sc[1] });
 
 const INVALID = Object.freeze({ re: NaN, im: NaN });
 const ENTIRE_FUNCTIONS = new Set(['identity', 'exp', 'sin', 'cos', 'sinh', 'polynomial']);
@@ -152,77 +159,68 @@ function buildTwoTermTaylor(c0, c1, order, sign) {
     return out;
 }
 
-function branchLog(z, cutAngle) {
-    if (z.re === 0 && z.im === 0) return { re: NaN, im: NaN };
-    let arg = Math.atan2(z.im, z.re);
-    const twoPi = 2 * Math.PI;
-    while (arg > cutAngle) arg -= twoPi;
-    while (arg <= cutAngle - twoPi) arg += twoPi;
-    return { re: Math.log(Math.hypot(z.re, z.im)), im: arg };
-}
-
 const ANALYTICAL_TAYLOR_COEFFS = Object.freeze({
     identity: (z0, n) => Array.from({ length: n + 1 }, (_, k) => (k === 0 ? { re: z0.re, im: z0.im } : k === 1 ? { re: 1, im: 0 } : { re: 0, im: 0 })),
-    sin: (z0, n) => buildTwoTermTaylor(CPU_COMPLEX_OPS.sin(z0), CPU_COMPLEX_OPS.cos(z0), n, -1),
+    sin: (z0, n) => buildTwoTermTaylor(_u1(cSin, z0), _u1(cCos, z0), n, -1),
     cos: (z0, n) => {
-        const s = CPU_COMPLEX_OPS.sin(z0);
-        return buildTwoTermTaylor(CPU_COMPLEX_OPS.cos(z0), { re: -s.re, im: -s.im }, n, -1);
+        const s = _u1(cSin, z0);
+        return buildTwoTermTaylor(_u1(cCos, z0), { re: -s.re, im: -s.im }, n, -1);
     },
-    sinh: (z0, n) => buildTwoTermTaylor(CPU_COMPLEX_OPS.sinh(z0), CPU_COMPLEX_OPS.cosh(z0), n, 1),
+    sinh: (z0, n) => buildTwoTermTaylor(_u1(cSinh, z0), _u1(cCosh, z0), n, 1),
     exp: (z0, n) => {
         const base = state.expBase;
         if (!isFiniteComplex(base)) return null;
         const useE = isComplexBaseE(base);
-        const lam = useE ? { re: 1, im: 0 } : CPU_COMPLEX_OPS.ln(base);
+        const lam = useE ? { re: 1, im: 0 } : _ln(base);
         if (!isFiniteComplex(lam)) return null;
-        const c0 = CPU_COMPLEX_OPS.exp(useE ? z0 : CPU_COMPLEX_OPS.mul(z0, lam));
+        const c0 = _u1(cExp, useE ? z0 : _mul(z0, lam));
         const out = [c0];
         for (let k = 1; k <= n; k++) {
-            const p = CPU_COMPLEX_OPS.mul(out[k - 1], lam);
+            const p = _mul(out[k - 1], lam);
             out.push({ re: p.re / k, im: p.im / k });
         }
         return out;
     },
     ln: (z0, n) => {
         if ((z0.re === 0 && z0.im === 0) || !isFiniteComplex(state.logBase)) return null;
-        const logZ0 = branchLog(z0, state.branchCutAngle);
+        const logZ0 = _ln(z0, state.branchCutAngle, true);
         const useE = isComplexBaseE(state.logBase);
-        const invLogBase = useE ? { re: 1, im: 0 } : CPU_COMPLEX_OPS.div({ re: 1, im: 0 }, CPU_COMPLEX_OPS.ln(state.logBase));
+        const invLogBase = useE ? { re: 1, im: 0 } : _div({ re: 1, im: 0 }, _ln(state.logBase));
         if (!isFiniteComplex(invLogBase)) return null;
-        const out = [useE ? logZ0 : CPU_COMPLEX_OPS.mul(logZ0, invLogBase)];
-        const q = CPU_COMPLEX_OPS.div({ re: -1, im: 0 }, z0);
-        let p = CPU_COMPLEX_OPS.div(invLogBase, z0);
+        const out = [useE ? logZ0 : _mul(logZ0, invLogBase)];
+        const q = _div({ re: -1, im: 0 }, z0);
+        let p = _div(invLogBase, z0);
         for (let k = 1; k <= n; k++) {
             out.push({ re: p.re / k, im: p.im / k });
-            if (k < n) p = CPU_COMPLEX_OPS.mul(p, q);
+            if (k < n) p = _mul(p, q);
         }
         return out;
     },
     power: (z0, n) => {
         if (z0.re === 0 && z0.im === 0) return null;
         const alpha = state.fractionalPowerN;
-        const logZ0 = branchLog(z0, state.branchCutAngle);
-        const out = [CPU_COMPLEX_OPS.exp({ re: alpha * logZ0.re, im: alpha * logZ0.im })];
-        const invZ0 = CPU_COMPLEX_OPS.div({ re: 1, im: 0 }, z0);
+        const logZ0 = _ln(z0, state.branchCutAngle, true);
+        const out = [_u1(cExp, { re: alpha * logZ0.re, im: alpha * logZ0.im })];
+        const invZ0 = _div({ re: 1, im: 0 }, z0);
         for (let k = 1; k <= n; k++) {
             const scale = (alpha - (k - 1)) / k;
             const prev = out[k - 1];
-            out.push(CPU_COMPLEX_OPS.mul({ re: prev.re * scale, im: prev.im * scale }, invZ0));
+            out.push(_mul({ re: prev.re * scale, im: prev.im * scale }, invZ0));
         }
         return out;
     },
     mobius: (z0, n) => {
         const { mobiusA: a, mobiusB: b, mobiusC: c, mobiusD: d } = state;
-        const denom = CPU_COMPLEX_OPS.add(CPU_COMPLEX_OPS.mul(c, z0), d);
+        const cz = _mul(c, z0), denom = { re: cz.re + d.re, im: cz.im + d.im };
         if (denom.re === 0 && denom.im === 0) return null;
-        const num = CPU_COMPLEX_OPS.add(CPU_COMPLEX_OPS.mul(a, z0), b);
-        const out = [CPU_COMPLEX_OPS.div(num, denom)];
-        const det = CPU_COMPLEX_OPS.sub(CPU_COMPLEX_OPS.mul(a, d), CPU_COMPLEX_OPS.mul(b, c));
-        let term = CPU_COMPLEX_OPS.div(det, CPU_COMPLEX_OPS.mul(denom, denom));
-        const ratio = CPU_COMPLEX_OPS.div({ re: -c.re, im: -c.im }, denom);
+        const az = _mul(a, z0), num = { re: az.re + b.re, im: az.im + b.im };
+        const out = [_div(num, denom)];
+        const ad = _mul(a, d), bc = _mul(b, c);
+        let term = _div({ re: ad.re - bc.re, im: ad.im - bc.im }, _mul(denom, denom));
+        const ratio = _div({ re: -c.re, im: -c.im }, denom);
         for (let k = 1; k <= n; k++) {
             out.push(term);
-            if (k < n) term = CPU_COMPLEX_OPS.mul(term, ratio);
+            if (k < n) term = _mul(term, ratio);
         }
         return out;
     }

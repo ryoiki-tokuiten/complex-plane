@@ -10,6 +10,23 @@ export function requireInteger(value, label) {
     return number;
 }
 
+export function requireBool(value, label) {
+    if (typeof value !== 'boolean') throw new Error(`${label} must be boolean.`);
+    return value;
+}
+
+export function requireIntIn(value, lo, hi, label) {
+    const n = requireInteger(value, label);
+    if (n < lo || n > hi) throw new Error(`${label} must be an integer in [${lo}, ${hi}].`);
+    return n;
+}
+
+export function requirePosNum(value, label) {
+    const n = requireFiniteNumber(value, label);
+    if (!(n > 0)) throw new Error(`${label} must be positive.`);
+    return n;
+}
+
 export function requireFiniteComplex(value, label) {
     if (!Number.isFinite(value?.re) || !Number.isFinite(value?.im)) {
         throw new Error(`${label} requires finite real and imaginary components.`);

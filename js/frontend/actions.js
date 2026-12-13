@@ -785,11 +785,7 @@ export function createFrontendActions() {
     bindSlider('chainCountSlider', 'chainCount', parseInt10, () => { saveCurrentFunctionCustomState(); redrawDomain(true); });
     on('enableChainingCb', 'change', e => {
         state.chainingEnabled = e.target.checked;
-        if (e.target.checked) {
-            state.probeActive = false;
-            cancelComputeChannel('probe');
-            cancelComputeChannel('probe-info');
-        }
+        if (e.target.checked) state.probeActive = false;
         if (!isInFractal()) state.currentFunctionPreset = null;
         saveCurrentFunctionCustomState();
         redrawDomain(true);

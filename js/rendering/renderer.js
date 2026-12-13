@@ -372,7 +372,7 @@ function prepareThreeWRenderer(container, params) {
     }
     let renderer = wStaticThreeRenderers.get(container);
     if (!renderer) {
-        renderer = new ThreeManifoldsRenderer(container, 'w');
+        renderer = new ThreeManifoldsRenderer(container, 'w', { foldMode: isMediaInputShape(state.currentInputShape) ? 'raster' : 'grid' });
         wStaticThreeRenderers.set(container, renderer);
     }
     renderer.onFoldTargetSelected = target => {
@@ -402,8 +402,10 @@ function prepareThreeWRenderer(container, params) {
 
 function renderFoldSurface(threeContainer, params, map) {
     const three = prepareThreeWRenderer(threeContainer, params);
+    const isMedia = isMediaInputShape(state.currentInputShape);
+    three.setFoldMode(isMedia ? 'raster' : 'grid');
     const outX = params.currentVisXRange, outY = params.currentVisYRange;
-    if (isMediaInputShape(state.currentInputShape)) {
+    if (isMedia) {
         const raster = getActiveMediaRaster();
         if (!raster) throw new Error('Raster fold rendering requires a decoded raster source.');
         const key = [getImageRenderStage(map), map.signature, raster.token, raster.center.re, raster.center.im, raster.size.width, raster.size.height, state.foldSurfaceHeightScale, ...outX, ...outY].join('|');

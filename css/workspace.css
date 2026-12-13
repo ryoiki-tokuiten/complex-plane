@@ -90,6 +90,13 @@ canvas { display: block; flex-grow: 1; min-height: 0; min-width: 0; width: 100%;
 .probe-info-overlay .probe-output-error { color: var(--semantic-negative); font-weight: 500; }
 .cauchy-info-overlay { right: 12px; color: var(--text-color); border: 1px solid var(--semantic-warning); max-width: calc(100% - 64px); text-align: left; }
 
+.render-status-indicator { position: absolute; left: 12px; bottom: 12px; z-index: 105; display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px; border-radius: 8px; background-color: var(--surface-overlay); border: 1px solid var(--border-strong); color: var(--text-secondary-color); font-family: var(--font-mono-stack); font-variant-numeric: tabular-nums; font-size: 11px; line-height: 1.2; box-shadow: var(--shadow-float); pointer-events: none; }
+.render-status-dot { width: 6px; height: 6px; border-radius: 50%; background-color: var(--accent); animation: renderStatusPulse 1.1s ease-in-out infinite; }
+@keyframes renderStatusPulse { 0%, 100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1); } }
+.canvas-layer-host:has(.riemann-surface-hud:not(.hidden)) .render-status-indicator { bottom: 48px; }
+.canvas-layer-host:has(.probe-info-overlay:not(.hidden)) .render-status-indicator { bottom: 76px; }
+.canvas-layer-host:has(.navigation-keyhint-overlay:not(.hidden)) .render-status-indicator { bottom: 114px; }
+
 .navigation-keyhint-overlay { position: absolute; bottom: 12px; left: 12px; z-index: 10; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 8px; background-color: var(--surface-overlay); border: 1px solid var(--border-strong); box-shadow: var(--shadow-float); pointer-events: none; }
 .navigation-keyhint-grid { display: grid; grid-template-columns: repeat(3, 28px); grid-template-rows: repeat(2, 28px); gap: 4px; justify-content: center; }
 .keyhint-key { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 6px; border: 1px solid var(--border-strong); border-bottom-width: 2px; background-color: var(--surface-raised); color: var(--text-secondary-color); transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease); }

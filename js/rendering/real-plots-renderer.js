@@ -3,7 +3,7 @@ import { state, context, zPlaneParams } from '../store/state.js';
 import { resolveActiveMap } from '../math/active-map.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
 import { parseExpression, validateExpression } from '../math/expression/parser.js';
-import { buildNativeRealSurface, compileNativeExpressionProgram, nativeMapOptions, renderNativeRealContour } from '../native/complex-engine.js';
+import { compileNativeExpressionProgram, nativeMapOptions, renderNativeRealContour } from '../native/complex-engine.js';
 import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { MAX_STATE_ZOOM_LEVEL, MIN_STATE_ZOOM_LEVEL, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR } from '../constants/numerical.js';
 import { REAL_SURFACE_FRAME } from '../constants/surface-rendering.js';
@@ -437,18 +437,6 @@ function resolveRealPlotDefinition(options) {
             saturation: options.saturation ?? state.realPlotsSaturation ?? 1.0
         })
     };
-}
-
-export function buildRealPlotSurface(options = {}) {
-    const segments = requireInteger(options.segments ?? 96, 'Real-plot segment count');
-    if (segments < 1) throw new Error('Real-plot segment count must be positive.');
-    const result = buildNativeRealSurface({
-        ...resolveRealPlotDefinition(options), segments,
-        heightScale: options.heightScale ?? state.realPlotsHeightScale,
-        phaseColor: (options.colorMode ?? state.realPlotsColorMode) === 'phase',
-        valuesOnly: options.valuesOnly === true
-    });
-    return result.positions ? { ...result, contourValues: result.rawValues } : result;
 }
 
 export function resolveRealPlotContourOptions(options = {}) {

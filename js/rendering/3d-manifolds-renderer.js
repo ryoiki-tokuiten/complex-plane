@@ -38,7 +38,7 @@ function validateFoldMapping(mapping, label) {
 }
 
 export class ThreeManifoldsRenderer {
-    constructor(containerElement, planeType = 'z') {
+    constructor(containerElement, planeType = 'z', options = null) {
         this.container = containerElement;
         this.planeType = planeType;
         this.isDragging = false;
@@ -53,7 +53,8 @@ export class ThreeManifoldsRenderer {
         this.rasterManifoldMesh = this.rasterManifoldSource = null;
         this.rasterSurfaceMesh = this.rasterSurfaceData = this.rasterSurfaceSource = this.rasterSurfaceKey = null;
         this.rasterSurfaceHeightScale = this.gridFoldHeightScale = 1;
-        this.gridFoldSurfaceData = this.gridFoldSurfaceKey = this.foldSurfaceMode = null;
+        this.gridFoldSurfaceData = this.gridFoldSurfaceKey = null;
+        this.foldSurfaceMode = options?.foldMode ?? null;
 
         this.#initScene();
         this.#initInteraction();
@@ -104,7 +105,7 @@ export class ThreeManifoldsRenderer {
         this.wireframeMesh.renderOrder = 2;
         this.wireframeMesh.visible = false;
         this.scene.add(this.surfaceMesh, this.wireframeMesh);
-        this.rebuildCanonicalManifoldSurface();
+        if (this.foldSurfaceMode === null) this.rebuildCanonicalManifoldSurface();
 
         const addGroup = (renderOrder = 0, visible = true) => {
             const group = new THREE.Group();
@@ -132,6 +133,7 @@ export class ThreeManifoldsRenderer {
     }
 
     updateOpacities(progress = 1.0) {
+        if (this.foldSurfaceMode !== null) return;
         const surfOp = typeof state.manifoldSurfaceOpacity === 'number' ? state.manifoldSurfaceOpacity : 0.35;
         const gridOp = typeof state.manifoldGridOpacity === 'number' ? state.manifoldGridOpacity : 0.25;
         const show = !state.manifoldTransformationEnabled || progress >= 0.995;
@@ -276,6 +278,8 @@ export class ThreeManifoldsRenderer {
     }
 
     setManifoldMode() { return this.#applySurfaceMode(null); }
+
+    setFoldMode(mode) { return this.#applySurfaceMode(mode); }
 
     setRasterSurface(data, source, opacity, heightScale) {
         if (!data || typeof data !== 'object') throw new Error('Raster surface data is required.');

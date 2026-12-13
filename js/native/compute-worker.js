@@ -1,5 +1,5 @@
-function collectTransferables(value, out) {
-    if (!value || typeof value !== 'object') return;
+function collectTransferables(value, out, depth = 0) {
+    if (!value || typeof value !== 'object' || depth > 4) return;
     if (ArrayBuffer.isView(value)) {
         if (value.buffer && value.buffer.byteLength > 0) out.add(value.buffer);
         return;
@@ -9,11 +9,14 @@ function collectTransferables(value, out) {
         return;
     }
     if (Array.isArray(value)) {
-        for (let i = 0; i < value.length; i++) collectTransferables(value[i], out);
+        if (value.length > 0 && typeof value[0] !== 'object') return;
+        for (let i = 0; i < value.length; i++) collectTransferables(value[i], out, depth + 1);
         return;
     }
-    const vals = Object.values(value);
-    for (let i = 0; i < vals.length; i++) collectTransferables(vals[i], out);
+    for (const key in value) {
+        const v = value[key];
+        if (v && typeof v === 'object') collectTransferables(v, out, depth + 1);
+    }
 }
 
 const pendingQueue = [];

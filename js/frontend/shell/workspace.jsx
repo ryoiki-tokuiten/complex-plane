@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import { Ui } from '../ui-element.jsx';
-import { AnimationSpeedSelect, FullscreenButton, RangeControl, RiemannSurfaceHud, ZoomControls } from '../components/ui-controls.jsx';
+import { AnimationSpeedSelect, FullscreenButton, RangeControl, RenderStatusIndicator, RiemannSurfaceHud, ZoomControls } from '../components/ui-controls.jsx';
 import { ProgressiveIterationHud } from '../components/progressive-iteration-hud.jsx';
 import { attachWorkspace, snapIndicator, workspaceExtent } from '../../ui/panel-layout-manager.js';
 
@@ -113,6 +113,7 @@ export function Workspace() {
                             ))}
                         </Ui>
                         <ProgressiveIterationHud host="z" />
+                        <RenderStatusIndicator host="z" />
                         <ZoomControls id="z_plane_zoom_controls" inId="zoom_in_z_btn" outId="zoom_out_z_btn"
                             ariaLabel="Z-plane zoom controls" tipTarget="z-plane" ariaTarget="z-plane" />
                     </Ui>
@@ -144,6 +145,7 @@ export function Workspace() {
                         </Ui>
                         <Ui as="div" id="cauchy_integral_results_info" class="cauchy-info-overlay hidden analysis-copy" />
                         <ProgressiveIterationHud host="w" />
+                        <RenderStatusIndicator host="w" />
                         <ZoomControls id="w_plane_zoom_controls" inId="zoom_in_w_btn" outId="zoom_out_w_btn"
                             ariaLabel="W-plane zoom controls" tipTarget="w-plane" ariaTarget="w-plane" />
                     </Ui>
@@ -214,6 +216,7 @@ export function Workspace() {
                     <Ui as="div" id="graph_container" class="flex-relative-host">
                         <Ui as="div" id="graph_3d_container" class="fill-relative" />
                         <ProgressiveIterationHud host="graph" />
+                        <RenderStatusIndicator host="graph" />
                     </Ui>
                 </Ui>
 
@@ -246,6 +249,7 @@ export function Workspace() {
                         <Ui as="div" id="real_plots_container" class="fill-relative">
                             <Ui as="div" id="real_plots_3d_container" class="fill-container" />
                             <ProgressiveIterationHud host="real" />
+                            <RenderStatusIndicator host="real" />
                             <ZoomControls id="real_plots_zoom_controls" inId="zoom_in_real_plots_btn" outId="zoom_out_real_plots_btn"
                                 ariaLabel="Real plots zoom controls" tipTarget="Real Plot" ariaTarget="real plot" />
                         </Ui>
@@ -257,7 +261,10 @@ export function Workspace() {
                         <h2 class="section-title"><span>2D Contour Plot</span></h2>
                         <div class="canvas-header-controls"><FullscreenButton id="toggle_fullscreen_contour_2d_btn" label="2D Contour Plot" stateKey="isContour2DFullScreen" /></div>
                     </div>
-                    <div class="canvas-fill-host"><Ui as="canvas" id="contour_2d_canvas" /></div>
+                    <div class="canvas-fill-host">
+                        <Ui as="canvas" id="contour_2d_canvas" />
+                        <RenderStatusIndicator host="contour" />
+                    </div>
                 </Ui>
 
                 <div id="panel_snap_indicator" class={`panel-snap-indicator${snapIndicator.value ? ' is-active' : ''}`} style={snapIndicator.value || undefined} />

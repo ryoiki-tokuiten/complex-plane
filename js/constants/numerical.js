@@ -1,13 +1,93 @@
 // js/constants/numerical.js
+import { DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH } from './domain-dynamics.js';
 
-export const TWO_PI = 2 * Math.PI;
-const PI = TWO_PI / 2;
+export const PI = Math.PI;
+export const TWO_PI = 2 * PI;
+export const HALF_PI = PI * 0.5;
+export const INV_TWO_PI = 1 / TWO_PI;
+export const LN2 = Math.LN2;
+export const LN_PI = Math.log(PI);
+export const LN_SQRT_2PI = 0.5 * Math.log(TWO_PI);
 
 export const NUM_POINTS_CURVE = 1600;
 export const MAX_POLY_DEGREE = 10;
 export const ZERO_POLE_GRID_SIZE = 100;
 export const CRITICAL_POINT_FIND_GRID_SIZE = 60;
 export const CRITICAL_POINT_EPSILON = 1e-5;
+
+export const LIMITS = Object.freeze({
+    eps: Object.freeze({
+        zero: 1e-12,
+        tight: 1e-14,
+        poleSq: 1e-28,
+        detScale: 16 * Number.EPSILON,
+        hypotLow: 1e-150,
+        hypotHigh: 1e150,
+        maxAbs: 1e150,
+        trigClamp: 36,
+        expClip: 700
+    }),
+    map: Object.freeze({
+        maxPolyDegree: MAX_POLY_DEGREE,
+        maxChain: DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH,
+        maxDerivOrder: 2,
+        maxTaylorOrder: 128,
+        maxExprStack: 256,
+        exprPoolDepth: 8,
+        maxFactorial: 170,
+        maxSafeInt: Number.MAX_SAFE_INTEGER,
+        besselSeriesIter: 160,
+        hankelIter: 32,
+        zetaMinM: 14,
+        zetaMaxM: 512
+    }),
+    curve: Object.freeze({
+        stackMax: 64,
+        spanSplits: 512,
+        maxBudget: 32768,
+        totalCap: 1_000_000,
+        manifoldCap: 500_000,
+        manifoldBudget: 4096,
+        maxDepth: 20,
+        manifoldDepth: 16,
+        minTolSq: 0.01,
+        minSegSq: 0.25,
+        shapeEps: 1e-9,
+        shapeMinR: 0.1,
+        shapeLogMinR: 0.05
+    }),
+    surface: Object.freeze({
+        size: 6.0,
+        half: 3.0,
+        heightHalf: 1.75,
+        clamp: 8.0,
+        foldRadius: 5.0,
+        foldTolRatio: 0.0004,
+        foldMaxPts: 8192,
+        imageDiscontinuity: 0.2,
+        imageMinSpan: 1e-12,
+        hueLutSize: 4096,
+        maxPixels: 0x3fffffff
+    }),
+    precision: Object.freeze({
+        guardBits: 32,
+        minBits: 128,
+        maxBits: 4096,
+        curveMaxDepth: 14,
+        curveOutCap: 16384
+    }),
+    scheduler: Object.freeze({
+        preemptGraceMs: 280,
+        maxChannelCache: 48,
+        indicatorDelayMs: 110
+    }),
+    solver: Object.freeze({
+        preimageDensityMin: 8,
+        preimageDensityMax: 64,
+        streamlineMaxSteps: 10000,
+        vectorDensityMax: 256
+    })
+});
 
 export const MAX_POINTS_ADAPTIVE_DEFAULT = 10000;
 export const DEFAULT_POINTS_PER_LINE = 2500;

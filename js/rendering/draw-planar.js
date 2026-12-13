@@ -20,7 +20,7 @@ import { generateCurrentInputShapePointSets, generateRadialDiscreteStepPointSets
 import { hslToRgb, withSavedContext, drawCircleMarker } from './canvas-primitives.js';
 import { filterGraphFullGridPointSets } from './transformation-graph.js';
 import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
-import { nativeMapOptions } from '../native/complex-engine.js';
+import { evaluateNativePoints, nativeMapOptions } from '../native/complex-engine.js';
 import { queryComputeChannel } from '../native/compute-scheduler.js';
 
 const EPS = 1e-9;
@@ -447,27 +447,65 @@ export function drawStreamlinesOnZPlane(ctx, planeParams, state, map, options = 
     if (!res.ready || !res.value) return false;
 
     options?.onReadyClear?.();
+    const { points, offsets } = res.value;
+    if (!points?.length || !offsets?.length) return true;
+
     const magRange = Math.max(EPS, STREAMLINE_COLOR_MAX_MAG - STREAMLINE_COLOR_MIN_MAG);
-    const buckets = Array.from({ length: STREAMLINE_COLOR_BUCKETS + 1 }, () => []);
-    for (const path of res.value) {
-        if (!Array.isArray(path) || path.length < 2) continue;
-        for (let k = 0; k < path.length - 1; k++) {
-            const a = mapToCanvasCoords(path[k].x, path[k].y, planeParams);
-            const b = mapToCanvasCoords(path[k + 1].x, path[k + 1].y, planeParams);
-            if (isFinitePt(a) && isFinitePt(b)) {
-                buckets[Math.round(clamp((path[k].magnitude - STREAMLINE_COLOR_MIN_MAG) / magRange, 0, 1) * STREAMLINE_COLOR_BUCKETS)].push(a.x, a.y, b.x, b.y);
+    const invMagRange = STREAMLINE_COLOR_BUCKETS / magRange;
+    const fast = hasFastMap(planeParams);
+    const ox = fast ? planeParams.origin.x : 0, oy = fast ? planeParams.origin.y : 0;
+    const sx = fast ? planeParams.scale.x : 0, sy = fast ? planeParams.scale.y : 0;
+    const PathCtor = getPathCtor(ctx);
+    const paths = new Array(STREAMLINE_COLOR_BUCKETS + 1);
+    const seedCount = offsets.length - 1;
+
+    for (let s = 0; s < seedCount; s++) {
+        const start = offsets[s], end = offsets[s + 1];
+        if (end - start < 2) continue;
+        let prevIdx = start * 3;
+        let ax, ay;
+        if (fast) {
+            ax = ox + points[prevIdx] * sx;
+            ay = oy - points[prevIdx + 1] * sy;
+        } else {
+            const p0 = mapToCanvasCoords(points[prevIdx], points[prevIdx + 1], planeParams);
+            ax = p0.x; ay = p0.y;
+        }
+        let openBucket = -1;
+        for (let k = start + 1; k < end; k++) {
+            const idx = k * 3;
+            let bx, by;
+            if (fast) {
+                bx = ox + points[idx] * sx;
+                by = oy - points[idx + 1] * sy;
+            } else {
+                const p1 = mapToCanvasCoords(points[idx], points[idx + 1], planeParams);
+                bx = p1.x; by = p1.y;
             }
+            if (Number.isFinite(ax) && Number.isFinite(ay) && Number.isFinite(bx) && Number.isFinite(by)) {
+                let b = Math.round((points[prevIdx + 2] - STREAMLINE_COLOR_MIN_MAG) * invMagRange);
+                if (b < 0) b = 0; else if (b > STREAMLINE_COLOR_BUCKETS) b = STREAMLINE_COLOR_BUCKETS;
+                let path = paths[b];
+                if (!path) path = paths[b] = new PathCtor();
+                if (b !== openBucket) {
+                    path.moveTo(ax, ay);
+                    openBucket = b;
+                }
+                path.lineTo(bx, by);
+            } else {
+                openBucket = -1;
+            }
+            ax = bx; ay = by; prevIdx = idx;
         }
     }
     withSavedContext(ctx, () => {
         roundStroke(ctx, undefined, state.streamlineThickness);
-        buckets.forEach((segs, idx) => {
-            if (!segs.length) return;
+        for (let idx = 0; idx <= STREAMLINE_COLOR_BUCKETS; idx++) {
+            const path = paths[idx];
+            if (!path) continue;
             ctx.strokeStyle = getStreamlineColorByMagnitude(STREAMLINE_COLOR_MIN_MAG + (idx / STREAMLINE_COLOR_BUCKETS) * magRange);
-            ctx.beginPath();
-            for (let i = 0; i < segs.length; i += 4) { ctx.moveTo(segs[i], segs[i + 1]); ctx.lineTo(segs[i + 2], segs[i + 3]); }
-            ctx.stroke();
-        });
+            ctx.stroke(path);
+        }
     });
     return true;
 }
@@ -521,11 +559,16 @@ export function updateAndDrawParticles(ctx, planeParams, state, map, timestamp =
         if (res.ready && res.value && particleStepState.lastAppliedGen !== particleStepState.gen) {
             particleStepState.lastAppliedGen = particleStepState.gen;
             particleStepState.gen++;
-            const paths = res.value;
+            const { points, offsets } = res.value;
             particles.forEach((p, i) => {
                 p.lifetime = requireFiniteNumber(p.lifetime, 'Particle lifetime') + dt;
-                const alive = Array.isArray(paths[i]) && paths[i].length >= 2;
-                if (alive) { p.x = paths[i][1].x; p.y = paths[i][1].y; }
+                const start = offsets[i], count = offsets[i + 1] - start;
+                const alive = count >= 2;
+                if (alive) {
+                    const p1 = (start + 1) * 3;
+                    p.x = points[p1];
+                    p.y = points[p1 + 1];
+                }
                 if (!alive || p.lifetime > maxLife || p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
                     p.x = minX + Math.random() * spanX; p.y = minY + Math.random() * spanY; p.lifetime = 0;
                 }
@@ -651,17 +694,23 @@ export function drawPlanarTransformedShape(ctx, planeParams, map, options = {}) 
     return rendered;
 }
 
+const probeTransformCache = { key: null, values: null, valid: null };
+
 export function drawPlanarTransformedProbe(ctx, planeParams, map) {
     if (!isFiniteComplex(appState.probeZ)) return;
-    const nb = probeNeighborhoodCircle(appState.probeZ, appState.probeNeighborhoodSize);
-    const cross = probeCrosshair(appState.probeZ, appState.probeNeighborhoodSize / PROBE_CROSSHAIR_SIZE_FACTOR);
     const probeKey = `${map.signature}|${appState.probeZ.re}|${appState.probeZ.im}|${appState.probeNeighborhoodSize}`;
-    const res = queryComputeChannel('probe', probeKey, 'evaluateNativePoints', [
-        nativeOptionsForActiveMap(map), [appState.probeZ, ...nb, ...cross]
-    ]);
-    const mapped = res.value?.values;
-    const valid = res.value?.valid;
+    if (probeTransformCache.key !== probeKey) {
+        const nb = probeNeighborhoodCircle(appState.probeZ, appState.probeNeighborhoodSize);
+        const cross = probeCrosshair(appState.probeZ, appState.probeNeighborhoodSize / PROBE_CROSSHAIR_SIZE_FACTOR);
+        const ev = evaluateNativePoints(nativeOptionsForActiveMap(map), [appState.probeZ, ...nb, ...cross]);
+        probeTransformCache.key = probeKey;
+        probeTransformCache.values = ev.values;
+        probeTransformCache.valid = ev.valid;
+    }
+    const mapped = probeTransformCache.values;
+    const valid = probeTransformCache.valid;
     if (!mapped || !valid) return;
+    const nbLen = PROBE_SEGMENTS + 1;
     withSavedContext(ctx, () => {
         const limit = getRenderLimit(planeParams);
         if (valid[0] && isFiniteComplex(mapped[0])) drawCircleMarker(ctx, mapToCanvasCoords(mapped[0].re, mapped[0].im, planeParams), 5, COLOR_PROBE_MARKER);
@@ -670,7 +719,7 @@ export function drawPlanarTransformedProbe(ctx, planeParams, map) {
         const fast = hasFastMap(planeParams);
         let open = false, broken = false;
         ctx.beginPath();
-        for (let i = 1; i <= nb.length; i++) {
+        for (let i = 1; i <= nbLen; i++) {
             const w = mapped[i];
             if (!valid[i] || !isFiniteComplex(w) || Math.abs(w.re) > limit || Math.abs(w.im) > limit) {
                 if (open) { ctx.stroke(); ctx.beginPath(); open = false; }
@@ -683,7 +732,7 @@ export function drawPlanarTransformedProbe(ctx, planeParams, map) {
         }
         if (open) { if (!broken) ctx.closePath(); ctx.stroke(); }
 
-        const off = 1 + nb.length;
+        const off = 1 + nbLen;
         roundStroke(ctx, undefined, 2);
         if (valid[off] && valid[off + 1]) drawProbeSegment(ctx, planeParams, mapped[off], mapped[off + 1], COLOR_PROBE_CONFORMAL_LINE_W_H);
         if (valid[off + 2] && valid[off + 3]) drawProbeSegment(ctx, planeParams, mapped[off + 2], mapped[off + 3], COLOR_PROBE_CONFORMAL_LINE_W_V);
@@ -735,18 +784,17 @@ export function drawZPlaneVectorField(ctx, planeParams, map, options = null) {
     if (!res.ready || !res.value) return false;
     options?.onReadyClear?.();
     const vectors = res.value;
-
     withSavedContext(ctx, () => {
         roundStroke(ctx, undefined, thickness);
-        for (const v of vectors) {
-            const mag = Math.hypot(v.re, v.im);
+        for (let i = 0; i < vectors.length; i += 5) {
+            const vx = vectors[i], vy = vectors[i + 1], vre = vectors[i + 2], vim = vectors[i + 3], mag = vectors[i + 4];
             if (!(mag > 0) || !Number.isFinite(mag)) continue;
-            const dx = v.re / mag, dy = -v.im / mag;
-            let hue = (Math.atan2(v.im, v.re) / TWO_PI) % 1;
+            const dx = vre / mag, dy = -vim / mag;
+            let hue = (Math.atan2(vim, vre) / TWO_PI) % 1;
             if (hue < 0) hue += 1;
             const rgb = hslToRgb(hue, 0.85, clamp(0.35 + Math.log(1 + mag) * 0.08 * brightness, 0.2, 0.85));
             const color = `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;
-            const o = toCanvasXY(v.x, v.y, planeParams, fast);
+            const o = toCanvasXY(vx, vy, planeParams, fast);
             const tipX = o.x + dx * len, tipY = o.y + dy * len;
             const bx = tipX - dx * head * 2.5, by = tipY - dy * head * 2.5;
             ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = thickness;
