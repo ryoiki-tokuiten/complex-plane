@@ -4,6 +4,7 @@
   "description": "![Example](./Example1.png)",
   "type": "module",
   "scripts": {
+    "start": "npm run dev -- --open",
     "dev": "vite",
     "build": "vite build",
     "lint": "vite build",
@@ -23,6 +24,7 @@
   },
   "homepage": "https://github.com/ryoiki-tokuiten/Complex-Function-Analysis#readme",
   "devDependencies": {
+    "playwright": "^1.61.1",
     "vite": "^8.0.16"
   },
   "dependencies": {

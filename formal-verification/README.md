@@ -4,7 +4,7 @@ This directory contains the [Bend 2](https://bend-lang.com/) formal specificatio
 
 ## Scope
 
-Formal verification is currently scoped **strictly to the Domain Coloring pipeline** (including its unified $z$-plane camera pan/zoom/readout path). Other visualization modes (2D conformal mappings, streamlines, Cauchy integration, Laplace/Fourier transforms, real plots, discrete sequences) are verified via the unit test suite (`npm test`), though the 3D Riemann Surface renderer shares the same zero-recompile GPU bytecode VM.
+Bend proofs currently cover the **domain coloring pipeline**, including the unified z-plane camera, panning, zooming and coordinate readouts. The 3D Riemann surface renderer shares the GPU bytecode interpreter. The proofs do not cover other visualization modes.
 
 ## Files
 
@@ -27,31 +27,50 @@ Formal verification is currently scoped **strictly to the Domain Coloring pipeli
    - Bounds shader complexity strictly below the GPU driver/LLVM crash ceiling ($\le 24{,}000$ inlined statements).
    - Guarantees non-blocking cold compilation (`0 µs` main-thread compile block) and bounded frame wait ($\le 8{,}333\,\mu\text{s}$).
    - Caps in-flight GPU compute frames to $\le 1$ via non-blocking WebGL2 fence pacing (`0` pan/zoom queue stalls).
-   - Proves 3-FBO atomic presentation (never displays partial chaining depth or blackouts) and immediate preemption with `0` wasted stale steps.
+   - Preserves the committed display state across preemption and replaces it only after the chain finishes. The renderer can stream progress from the working buffers. A preview cannot seed a chain extension or count as a completed frame.
 
 3. **Law 3 — Exact High-Precision Arithmetic & Scale-Invariant Geometry**
    - Proves Knuth `two_sum` error preservation, exact bitwise 12+12 mantissa splitting, non-linear bitwise XOR GPU precision fences (`u_zeroBits`), and cancellation-free denominators.
    - Proves scale-invariant deep-zoom precision (adjacent horizontal, vertical, and diagonal pixels never collapse), exact X/Y pan roundtrips, and complex algebraic symmetries.
 
-4. **Law 4 — Universal Bytecode VM, Compositional Chaining & Rendering Dominance**
-   - Proves stack bytecode compiler soundness, stage-tape/AST composition, output chaining unfolding, multi-pass FBO batch equivalence, and fixed-point orbit shortcuts.
-   - Proves quadtree coverage ($4^{\text{depth}}$), 8192px SSAA sharpness, Cauchy-Riemann differential display efficiency, and strict steady-state throughput dominance over the baseline pipeline.
+4. **Law 4 — Monotonic Non-Regression**
+   - Proves that the acceptance gate preserves the prior profile if any measured dimension regresses. The same ordering applies across a sequence of releases.
+   - The harness supplies measured profiles. A successful proof alone cannot establish a speedup on a particular device.
 
 ## Formal Proofs vs. Software Audits
 
-Bend 2 proves the mathematical and structural invariants over the formal model in `main.bend`. To ensure the actual JavaScript and GLSL implementation matches the specification (and cannot drift from the proofs), `npm run verify:bend` pairs the Bend proof checker with a 9-stage empirical harness (`benchmark_harness.mjs`) and unit tests (`test/gpu-bytecode-and-zero-recompile.test.js`) that inspect the real runtime code:
+Bend checks the model in `main.bend`. Its `fps_120_dispatched_cost_us` charges at most 7,883 µs of GPU time plus 450 µs of overhead. A signalled WebGL fence measures whether the browser actually finished the submitted work. The single `benchmark_harness.mjs` command checks both the model and the application.
 
-- Counts actual inlined GLSL statements in `VM_UNIVERSAL` (`<= 24,000`) and verifies single-call-site dispatch for heavy special functions.
-- Compiles all 20 built-in functions, parameter edits, Taylor expansions, derivatives, AC, OC, AC + OC, and custom expressions and asserts every configuration maps to `VM_UNIVERSAL` in `< 5 ms`.
-- Audits 96-bit quad-single arithmetic against a 132-bit BigInt complex oracle down to $10^{-36}$.
-- Statically bans prohibited regressions in JS/GLSL: dual camera thresholds (`floatSaturated`, `isDeepZoom`, `isDeepZoomViewport`, `scaleExp10 <= -7/-10`), blocking GPU waits (`clientWaitSync`), associative additive fences (`x + u_zero`), and legacy per-function shader codegen.
+- The mathematical and structural checks cover the Bend verdict, shader complexity, compiler behavior, camera and panel budgets. The harness compares raw floating-point GPU samples with a 110-decimal-digit BigInt reference. A separate 72-sample check uses a direct Bessel series for integer orders and checks every intermediate depth of three algebraic orbits at both 48 and 96 bits. It reports each group's minimum precision separately from the elementary function measurements.
+- The Chromium run exercises the actual WebGL renderer. It checks that each resolved tile reaches the canvas, including after camera changes. It requires the requested chain depth, full tile coverage and a signalled GPU fence before counting a finished frame. Intermediate updates and the first shader startup are recorded separately. The motion run counts complete distinct views and checks the final camera against a static render.
+
+The default aggregate runs 68 jobs at 3840×2160 with 3× sampling per axis (74,649,600 samples). Save a reference before changing the renderer, then compare the same suite on the same device. The reference supplies the random seed.
+
+The harness uses the local app's GPU selection and WebGL context options. On hybrid Linux systems it requests the discrete GPU through switcheroo-control. It prints the requested device and the actual WebGL renderer separately. A software renderer, an NVIDIA offload request landing on another vendor, or a different renderer in the paired run invalidates the comparison.
+
+```bash
+npm run verify:bend -- aggregate 3840x2160 > /tmp/reference.log
+npm run verify:bend -- aggregate 3840x2160 --compare /tmp/reference.log
+```
+
+Use `full` for the 349-job sweep, including chains up to depth 1,000 and seeded algebraic products. A full 4K sweep can take hours. Smaller dimensions are useful for checking outputs. Only a paired 4K aggregate or full run can yield a release verdict.
+
+For a breakdown of GPU time, run `npm run verify:bend -- aggregate 3840x2160 903612 --profile`. Replace the seed with the one in your reference. The browser must support `EXT_disjoint_timer_query_webgl2`. Each job records total GPU time and the longest draw for compute, stencil, resolve and blit. The sum excludes CPU work and waiting between draws. The harness rejects disjoint measurements.
+
+Run `npm run verify:bend -- motion 640x360 903612 --headed` to check startup in visible Google Chrome. The `cold` row times the first render in this context. The driver may have cached the shader. During startup, `maxGapMs` tracks a JavaScript timer and `maxRafGapMs` tracks animation callbacks. Both stop at the final GPU fence, before reading back and hashing the image. A browser can keep running timers while the window stops updating. Headed and profiled runs are diagnostic only.
+
+The motion test schedules 240 different views over two seconds. It skips missed input slots and checks completion fences between inputs. Only full views observed by the deadline count. The longest gap includes both ends of the window. The final camera must still settle and match its static image. Paired release checks require matching motion protocols.
+
+Paired runs require identical completed frame hashes. They report both the ratio of summed times and the geometric mean of individual speedups. The compiled Bend comparison uses these two ratios relative to the measured reference and compares completed views per second to six decimal places. Historical instruction ratios in `baseline-metrics.json` are in different units and cannot establish a wall-clock speedup. The precision and structural limits remain enforced. The harness also rejects regressions in the total time of any of AC, OC and AC+OC. The live 120 FPS check is independent and can reject a paired run even when Bend verifies the proofs.
 
 ## Working with Bend 2
 
 ### Installation
-Bend 2 is installed automatically on demand by `scripts/setup-bend.sh` (also invoked by `npm run verify:bend`, `npm run build:bend`, and `scripts/ensure-wasm.mjs` during `npm run dev` / `npm run build`). It installs the official `bend` binary into `$HOME/.bend/bin/bend` (and symlinks `/usr/local/bin/bend` if writable):
+Both `npm run verify:bend` and `npm run build:bend` invoke `scripts/setup-bend.sh`. It installs Bend 2 on demand in `$HOME/.bend/bin`. The GPU harness uses Playwright to drive Chromium. To prepare both tools, run the following commands from the project root.
 
 ```bash
+npm install
+npx playwright install chromium
 bash scripts/setup-bend.sh
 ```
 
@@ -74,14 +93,11 @@ bend formal-verification/PROOF.bend --verdict
 # Recompile main.bend -> js/rendering/bend_engine.mjs (after editing .bend files)
 npm run build:bend
 
-# Run full Bend proof check + 9-stage empirical JS/GLSL verification harness
+# Check the proofs and capture a GPU aggregate
 npm run verify:bend
-
-# Run the unit test suite (including bytecode VM and static invariant tests)
-npm test
 ```
 
-### Workflow for Changes
-1. Edit `main.bend`, `LAWS.bend`, and/or `PROOF.bend` (keep changes general and aligned with the 4 Constitutional Laws).
-2. Run `npm run build:bend` to verify proofs and regenerate `js/rendering/bend_engine.mjs`.
-3. Run `npm run verify:bend && npm test` to confirm formal proofs, empirical benchmarks, static GLSL/camera audits, and unit tests all pass.
+### Workflow for Renderer Changes
+1. Capture the reference using the paired commands above. Keep the Bend specification, laws, proofs, and pinned metrics unchanged.
+2. Change the renderer and run the comparison on the same device. Review individual results alongside the aggregate, including startup and the final camera after motion.
+3. Run `npm run build` to verify the production bundle.

@@ -6,7 +6,7 @@ import { animationSpeed, setAnimationSpeed } from '../animation-controller.js';
 import { riemannSurfaceHud, useAppState } from '../ui-state.js';
 import { toggleUploadedVideoPlayback, videoPlaybackUi } from '../../utils/raster-media.js';
 import { isComputeGroupBusy, subscribeComputeActivity } from '../../native/compute-scheduler.js';
-import { getDomainRenderActivity, subscribeDomainActivity } from '../../rendering/domain-coloring.js';
+import { domainStatus } from '../../rendering/domain-coloring.js';
 import { LIMITS } from '../../constants/numerical.js';
 
 const SPEEDS = ['0.01', '0.1', '0.5', '1', '2'];
@@ -133,19 +133,17 @@ export function RenderStatusIndicator({ host }) {
         const channels = HOST_CHANNELS[host] || [];
         let timer = null;
         let shown = false;
-        const getLabel = domain => (domain?.busy && domain.totalSteps > 1 && domain.completedSteps > 0
-            ? `Rendering ${domain.completedSteps}/${domain.totalSteps}`
-            : 'Rendering…');
+        const domainLabel = () => host === 'z' ? domainStatus.peek() : '';
         const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
 
         const sync = () => {
-            const domain = host === 'z' ? getDomainRenderActivity() : null;
-            if (!domain?.busy && !isComputeGroupBusy(channels)) {
+            const domain = domainLabel();
+            if (!domain && !isComputeGroupBusy(channels)) {
                 clearTimer();
                 if (shown) { shown = false; setStatus({ visible: false, label: 'Rendering…' }); }
                 return;
             }
-            const label = getLabel(domain);
+            const label = domain || 'Rendering…';
             if (shown) {
                 setStatus(prev => (prev.visible && prev.label === label ? prev : { visible: true, label }));
                 return;
@@ -154,14 +152,14 @@ export function RenderStatusIndicator({ host }) {
                 timer = setTimeout(() => {
                     timer = null;
                     shown = true;
-                    setStatus({ visible: true, label: getLabel(host === 'z' ? getDomainRenderActivity() : null) });
+                    setStatus({ visible: true, label: domainLabel() || 'Rendering…' });
                 }, LIMITS.scheduler.indicatorDelayMs);
             }
         };
 
         const unsubCompute = subscribeComputeActivity(sync);
-        const unsubDomain = host === 'z' ? subscribeDomainActivity(sync) : null;
-        sync();
+        const unsubDomain = host === 'z' ? domainStatus.subscribe(sync) : null;
+        if (!unsubDomain) sync();
         return () => { clearTimer(); unsubCompute(); unsubDomain?.(); };
     }, [host]);
 

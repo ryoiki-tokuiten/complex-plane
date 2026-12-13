@@ -3,7 +3,7 @@ import { DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT } from '../constants/render
 import { TAYLOR_CENTER_PRESETS } from '../constants/numerical.js';
 import { updatePlaneViewportRanges } from './canvas-utils.js';
 import { synchronizePreciseViewport } from '../native/precise-viewport.js';
-import { bigFixedToNumber, numberToBigFixed } from '../rendering/domain-coloring.js';
+import { bigFixedToNumber, numberToBigFixed, DOMAIN_TEXTURE_LIMIT } from '../rendering/domain-coloring.js';
 
 const { controls } = context;
 
@@ -33,9 +33,10 @@ export function setupCanvasReferences() {
 function setupCanvasBaseParams(planeParams, canvasElement, isFullscreen = false) {
     const parent = canvasElement.parentElement;
     const hasParent = isFullscreen ? !!parent : !!(parent && parent.clientWidth > 50 && parent.clientHeight > 50);
-    const MAX_CANVAS_DIM = 2560;
-    const w = Math.min(MAX_CANVAS_DIM, Math.max(1, Math.round(hasParent ? parent.clientWidth : DEFAULT_CANVAS_WIDTH)));
-    const h = Math.min(MAX_CANVAS_DIM, Math.max(1, Math.round(hasParent ? parent.clientHeight : DEFAULT_CANVAS_HEIGHT)));
+    // The z overlay and domain-coloring surface must share the full viewport.
+    const maxDimension = planeParams === zPlaneParams ? DOMAIN_TEXTURE_LIMIT : 2560;
+    const w = Math.min(maxDimension, Math.max(1, Math.round(hasParent ? parent.clientWidth : DEFAULT_CANVAS_WIDTH)));
+    const h = Math.min(maxDimension, Math.max(1, Math.round(hasParent ? parent.clientHeight : DEFAULT_CANVAS_HEIGHT)));
     if (canvasElement.width !== w) canvasElement.width = w;
     if (canvasElement.height !== h) canvasElement.height = h;
     planeParams.width = canvasElement.width;

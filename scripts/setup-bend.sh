@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sets up the Bend 2 toolchain required by this repo. Idempotent. Run from repo root.
-# The agent/dev MUST get this passing before running dev/build/test/verify:bend.
+# The agent/dev MUST get this passing before running dev/build/verify:bend.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,4 +19,4 @@ echo "$(bend version)"
 
 # 2. Prove it works: all laws must check
 bend formal-verification/PROOF.bend | tail -3
-echo "Bend OK. Now: npm install && npm run verify:bend && npm test"
+echo "Bend proof check complete."

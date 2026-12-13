@@ -84,22 +84,24 @@ const BRANCH_OPS = new Set([
     BC_OP.LOGGAMMA, BC_OP.BESSEL, BC_OP.BESSEL_2, BC_OP.BESSEL_SERIES
 ]);
 
-function getOpStackEffect(op) {
-    if (!Number.isInteger(op) || op < 0 || op > MAX_BC_OP) return null;
+// Operand count and stack delta depend only on the opcode. Reuse them
+// across all programs, without allocating a pair per instruction.
+const stackEffects = Array.from({ length: MAX_BC_OP + 1 }, (_, op) => {
     if (op === BC_OP.NOP) return [0, 0];
     if (op >= BC_OP.PUSH_Z && op <= BC_OP.DUP) return [op === BC_OP.DUP ? 1 : 0, 1];
     if (op >= BC_OP.ADD && op <= BC_OP.BESSEL_2) return [2, -1];
     if (op === BC_OP.STORE_Z_REG) return [1, -1];
     if (op === BC_OP.SWAP) return [2, 0];
     return [1, 0];
-}
+});
 
 export function preprocessCustomExpression(raw) {
     const s = String(raw ?? '').trim();
     if (!s) throw new Error('GPU bytecode compiler received an empty expression.');
-    let out = s
-        .replace(/zeta-ac/gi, 'zeta_ac')
-        .replace(/\b(sin|cos|tan|sec|sinh|cosh|tanh|ln|log|asin|atan|gamma|loggamma|zeta_ac|zeta)\s*\^\s*([0-9]+)\s*\(/gi, '($1#$2)(');
+    let out = s.includes('-') ? s.replace(/zeta-ac/gi, 'zeta_ac') : s;
+    if (out.includes('^') && out.includes('(')) {
+        out = out.replace(/\b(sin|cos|tan|sec|sinh|cosh|tanh|ln|log|asin|atan|gamma|loggamma|zeta_ac|zeta)\s*\^\s*([0-9]+)\s*\(/gi, '($1#$2)(');
+    }
     while (out.includes('#')) {
         const idx = out.indexOf('#');
         const start = out.lastIndexOf('(', idx);
@@ -176,16 +178,15 @@ class BytecodeBuilder {
         if (this.opCount >= BC_LIMITS.MAX_OPS) {
             throw new Error(`GPU bytecode expression exceeds maximum instruction count (${BC_LIMITS.MAX_OPS}).`);
         }
-        const effect = getOpStackEffect(op);
+        const effect = Number.isInteger(op) && stackEffects[op];
         if (!effect) throw new Error(`Invalid GPU bytecode opcode: ${op}.`);
-        const [need, delta] = effect;
-        if (this.stackDepth < need) {
+        if (this.stackDepth < effect[0]) {
             throw new Error(`GPU bytecode stack underflow emitting opcode ${op}.`);
         }
         this.ops[this.opCount] = op;
         this.args[this.opCount] = arg | 0;
         this.opCount++;
-        this.stackDepth += delta;
+        this.stackDepth += effect[1];
         if (this.stackDepth > this.maxStackDepth) this.maxStackDepth = this.stackDepth;
         if (this.stackDepth > BC_LIMITS.MAX_STACK) {
             throw new Error(`GPU bytecode expression exceeds maximum evaluation stack depth (${BC_LIMITS.MAX_STACK}).`);
@@ -254,14 +255,34 @@ function emitBesselConstOrder(builder, order) {
     let sign = 1;
     let nuRe = Number(order?.re) || 0;
     let nuIm = Number(order?.im) || 0;
-    if (Math.abs(nuIm) < 1e-14 && Math.floor(nuRe) === nuRe && nuRe < 0) {
+    if (nuIm === 0 && Number.isInteger(nuRe) && nuRe < 0) {
         if (Math.abs(nuRe) % 2 !== 0) sign = -1;
         nuRe = -nuRe;
         nuIm = 0;
     }
-    if (nuRe === 0 && nuIm === 0) {
-        builder.emitConst(0, 0);
+    // For integral order the multiplier is a monomial. Emit the same
+    // power instructions as an algebraic term, with the exact factorial
+    // as divisor. 22! is the last factorial representable exactly in f64.
+    if (nuIm === 0 && Number.isInteger(nuRe) && nuRe <= 22) {
+        if (nuRe > 0) {
+            let factorial = 1;
+            for (let k = 2; k <= nuRe; k++) factorial *= k;
+            // Balance the power and divisor without rounding the constant.
+            const shift = Math.floor(Math.log2(factorial) / nuRe);
+            const divisor = factorial * 2 ** (-shift * nuRe);
+            builder.emit(BC_OP.DUP);
+            builder.emitConst(2 ** (-1 - shift), 0);
+            builder.emit(BC_OP.MUL);
+            emitIntegerPowerOps(builder, nuRe);
+            if (divisor !== 1) {
+                builder.emitConst(divisor, 0);
+                builder.emit(BC_OP.DIV);
+            }
+            builder.emit(BC_OP.SWAP);
+        }
+        builder.emitConst(nuRe, 0);
         builder.emit(BC_OP.BESSEL_SERIES);
+        if (nuRe > 0) builder.emit(BC_OP.MUL);
         if (sign === -1) builder.emit(BC_OP.NEG);
         return;
     }
@@ -479,7 +500,9 @@ function compileAstNode(node, builder, runtimeState, options) {
             const left = unwrapGroup(n.left);
             const right = unwrapGroup(n.right);
             if (n.op === '+' || n.op === '*') {
-                if (estimateStackNeed(right) > estimateStackNeed(left)) {
+                // A leaf uses one slot. No need to walk the entire left subtree.
+                if (right.type !== 'literal' && right.type !== 'variable' &&
+                    estimateStackNeed(right) > estimateStackNeed(left)) {
                     compileAstNode(right, builder, runtimeState, options);
                     compileAstNode(left, builder, runtimeState, options);
                 } else {
@@ -520,83 +543,86 @@ function compileAstNode(node, builder, runtimeState, options) {
             }
             throw new Error(`Unsupported binary operator "${n.op}" in GPU expression.`);
         }
-        case 'call': {
-            const fnName = getCallName(n);
-            const args = Array.isArray(n.args) ? n.args : [];
-            const range = FUNCTION_ARITY[fnName];
-            if (!range) throw new Error(`Unknown GPU function "${fnName}".`);
-            if (args.length < range[0] || args.length > range[1]) {
-                throw new Error(`Function "${fnName}" expects ${range[0]}..${range[1]} argument(s), received ${args.length}.`);
-            }
-            if (fnName === 'pow') {
-                compileAstNode({ type: 'binary', op: '^', left: args[0], right: args[1] }, builder, runtimeState, options);
-                return;
-            }
-            if (fnName === 'complex') {
-                compileAstNode(args[0], builder, runtimeState, options);
-                builder.emit(BC_OP.RE);
-                if (args.length === 2) {
-                    compileAstNode(args[1], builder, runtimeState, options);
-                    builder.emit(BC_OP.RE);
-                    builder.emitConst(0, 1);
-                    builder.emit(BC_OP.MUL);
-                    builder.emit(BC_OP.ADD);
-                }
-                return;
-            }
-            if (fnName === 'bessel' && args.length === 2) {
-                if (options.lowerConfiguredOps) {
-                    const nuLit = extractRealLiteral(args[0]);
-                    if (nuLit !== null) {
-                        compileAstNode(args[1], builder, runtimeState, options);
-                        emitBesselConstOrder(builder, { re: nuLit, im: 0 });
-                        return;
-                    }
-                    compileAstNode(args[1], builder, runtimeState, options);
-                    compileAstNode(args[0], builder, runtimeState, options);
-                    builder.emit(BC_OP.BESSEL_SERIES);
-                    compileAstNode(args[1], builder, runtimeState, options);
-                    builder.emitConst(0.5, 0);
-                    builder.emit(BC_OP.MUL);
-                    builder.emit(BC_OP.LN);
-                    compileAstNode(args[0], builder, runtimeState, options);
-                    builder.emit(BC_OP.MUL_POW);
-                    compileAstNode(args[0], builder, runtimeState, options);
-                    builder.emitConst(1, 0);
-                    builder.emit(BC_OP.ADD);
-                    builder.emit(BC_OP.LOGGAMMA);
-                    builder.emit(BC_OP.SUB);
-                    builder.emit(BC_OP.EXP);
-                    builder.emit(BC_OP.MUL);
-                    return;
-                }
-                compileAstNode(args[0], builder, runtimeState, options);
-                compileAstNode(args[1], builder, runtimeState, options);
-                builder.emit(BC_OP.BESSEL_2);
-                return;
-            }
-            if (fnName === 'selected' || fnName === 'selectedfunction' || fnName === 'f') {
-                const selectedFn = runtimeState?.currentFunction || 'cos';
-                if (selectedFn === 'algebraic_chaining' || selectedFn === 'dynamic_aggregate') {
-                    throw new Error(`Function "${fnName}" cannot recursively invoke "${selectedFn}" in GPU bytecode.`);
-                }
-                compileAstNode(args[0], builder, runtimeState, options);
-                emitCoreFunctionOp(builder, selectedFn, runtimeState, {
-                    useConfiguredExpLog: true,
-                    lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
-                });
-                return;
-            }
-            compileAstNode(args[0], builder, runtimeState, options);
-            emitCoreFunctionOp(builder, fnName, runtimeState, {
-                useConfiguredExpLog: Boolean(options.useConfiguredExpLog),
-                lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
-            });
-            return;
-        }
+        case 'call':
+            return compileAstCall(n, builder, runtimeState, options);
         default:
             throw new Error(`Unsupported AST node type "${n.type}" in GPU expression.`);
     }
+}
+
+function compileAstCall(n, builder, runtimeState, options) {
+    const fnName = getCallName(n);
+    const args = Array.isArray(n.args) ? n.args : [];
+    const range = FUNCTION_ARITY[fnName];
+    if (!range) throw new Error(`Unknown GPU function "${fnName}".`);
+    if (args.length < range[0] || args.length > range[1]) {
+        throw new Error(`Function "${fnName}" expects ${range[0]}..${range[1]} argument(s), received ${args.length}.`);
+    }
+    if (fnName === 'pow') {
+        compileAstNode({ type: 'binary', op: '^', left: args[0], right: args[1] }, builder, runtimeState, options);
+        return;
+    }
+    if (fnName === 'complex') {
+        compileAstNode(args[0], builder, runtimeState, options);
+        builder.emit(BC_OP.RE);
+        if (args.length === 2) {
+            compileAstNode(args[1], builder, runtimeState, options);
+            builder.emit(BC_OP.RE);
+            builder.emitConst(0, 1);
+            builder.emit(BC_OP.MUL);
+            builder.emit(BC_OP.ADD);
+        }
+        return;
+    }
+    if (fnName === 'bessel' && args.length === 2) {
+        if (options.lowerConfiguredOps) {
+            const nuLit = extractRealLiteral(args[0]);
+            if (nuLit !== null) {
+                compileAstNode(args[1], builder, runtimeState, options);
+                emitBesselConstOrder(builder, { re: nuLit, im: 0 });
+                return;
+            }
+            compileAstNode(args[1], builder, runtimeState, options);
+            compileAstNode(args[0], builder, runtimeState, options);
+            builder.emit(BC_OP.BESSEL_SERIES);
+            compileAstNode(args[1], builder, runtimeState, options);
+            builder.emitConst(0.5, 0);
+            builder.emit(BC_OP.MUL);
+            builder.emit(BC_OP.LN);
+            compileAstNode(args[0], builder, runtimeState, options);
+            builder.emit(BC_OP.MUL_POW);
+            compileAstNode(args[0], builder, runtimeState, options);
+            builder.emitConst(1, 0);
+            builder.emit(BC_OP.ADD);
+            builder.emit(BC_OP.LOGGAMMA);
+            builder.emit(BC_OP.SUB);
+            builder.emit(BC_OP.EXP);
+            builder.emit(BC_OP.MUL);
+            return;
+        }
+        compileAstNode(args[0], builder, runtimeState, options);
+        compileAstNode(args[1], builder, runtimeState, options);
+        builder.emit(BC_OP.BESSEL_2);
+        return;
+    }
+    if (fnName === 'selected' || fnName === 'selectedfunction' || fnName === 'f') {
+        const selectedFn = runtimeState?.currentFunction || 'cos';
+        if (selectedFn === 'algebraic_chaining' || selectedFn === 'dynamic_aggregate') {
+            throw new Error(`Function "${fnName}" cannot recursively invoke "${selectedFn}" in GPU bytecode.`);
+        }
+        compileAstNode(args[0], builder, runtimeState, options);
+        emitCoreFunctionOp(builder, selectedFn, runtimeState, {
+            useConfiguredExpLog: true,
+            lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
+        });
+        return;
+    }
+    compileAstNode(args[0], builder, runtimeState, options);
+    emitCoreFunctionOp(builder, fnName, runtimeState, {
+        useConfiguredExpLog: Boolean(options.useConfiguredExpLog),
+        lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
+    });
+    return;
 }
 
 export function compileAstToBytecode(astOrSource, runtimeState = null, options = {}) {
@@ -612,32 +638,32 @@ export function compileAstToBytecode(astOrSource, runtimeState = null, options =
     return builder.build();
 }
 
+// Edits to coefficients and parameters leave the input syntax unchanged.
+// Retain only the last parsed input. Always lower it against the current state.
+let lastInputSource, lastInputAst;
 function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOps = false } = {}) {
     const zExprRaw = String(runtimeState?.algebraicChainingZExpr ?? 'z').trim();
     if (!zExprRaw) throw new Error('Algebraic chaining requires a non-empty z expression.');
     const useCustomZ = zExprRaw !== 'z';
+    const options = { zFromReg: false, useConfiguredExpLog: true, lowerConfiguredOps };
     if (useCustomZ) {
-        const zAst = parseExpression(preprocessCustomExpression(zExprRaw));
-        compileAstNode(zAst, builder, runtimeState, { zFromReg: false, useConfiguredExpLog: true, lowerConfiguredOps });
+        if (zExprRaw !== lastInputSource) {
+            lastInputAst = parseExpression(preprocessCustomExpression(zExprRaw));
+            lastInputSource = zExprRaw;
+        }
+        compileAstNode(lastInputAst, builder, runtimeState, options);
         builder.emit(BC_OP.STORE_Z_REG);
     }
 
     const terms = Array.isArray(runtimeState?.algebraicChainingTerms) ? runtimeState.algebraicChainingTerms : [];
-    const nonZeroTerms = terms.filter(t => {
-        const re = Number(t?.coeff?.re ?? 1);
-        const im = Number(t?.coeff?.im ?? 0);
-        if (!Number.isFinite(re) || !Number.isFinite(im)) {
-            throw new Error('Algebraic chaining term coefficient must be finite.');
-        }
-        return re !== 0 || im !== 0;
-    });
-
-    if (nonZeroTerms.length === 0) { builder.emitConst(0, 0); return; }
-
     let emittedTerms = 0;
-    for (const term of nonZeroTerms) {
+    for (const term of terms) {
         const coeffRe = Number(term?.coeff?.re ?? 1);
         const coeffIm = Number(term?.coeff?.im ?? 0);
+        if (!Number.isFinite(coeffRe) || !Number.isFinite(coeffIm)) {
+            throw new Error('Algebraic chaining term coefficient must be finite.');
+        }
+        if (coeffRe === 0 && coeffIm === 0) continue;
         const isCoeffOne = coeffRe === 1 && coeffIm === 0;
         const factors = Array.isArray(term?.factors) ? term.factors : [];
 
@@ -659,10 +685,10 @@ function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOp
                     } else {
                         builder.emit(useCustomZ ? BC_OP.PUSH_Z_REG : BC_OP.PUSH_Z);
                         if (chainedKey && chainedKey !== 'none' && chainedKey !== 'identity') {
-                            emitCoreFunctionOp(builder, chainedKey, runtimeState, { useConfiguredExpLog: true, lowerConfiguredOps });
+                            emitCoreFunctionOp(builder, chainedKey, runtimeState, options);
                         }
                     }
-                    emitCoreFunctionOp(builder, funcKey, runtimeState, { useConfiguredExpLog: true, lowerConfiguredOps });
+                    emitCoreFunctionOp(builder, funcKey, runtimeState, options);
                 }
 
                 const pow = Number(factor?.power ?? 1);
@@ -685,8 +711,8 @@ function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOp
                     }
                 }
                 if (factor?.reciprocal) builder.emit(BC_OP.RCP);
-                if (factor?.log) emitCoreFunctionOp(builder, 'ln', runtimeState, { useConfiguredExpLog: true, lowerConfiguredOps });
-                if (factor?.exp) emitCoreFunctionOp(builder, 'exp', runtimeState, { useConfiguredExpLog: true, lowerConfiguredOps });
+                if (factor?.log) emitCoreFunctionOp(builder, 'ln', runtimeState, options);
+                if (factor?.exp) emitCoreFunctionOp(builder, 'exp', runtimeState, options);
                 if (!isCoeffOne || emittedFactors > 0) builder.emit(BC_OP.MUL);
                 emittedFactors++;
             }
@@ -696,6 +722,7 @@ function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOp
         if (emittedTerms > 0) builder.emit(BC_OP.ADD);
         emittedTerms++;
     }
+    if (emittedTerms === 0) builder.emitConst(0, 0);
 }
 
 export function compileStateToBytecode(runtimeState, { taylorActive = null, lowerConfiguredOps = false } = {}) {

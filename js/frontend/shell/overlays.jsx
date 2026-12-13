@@ -1,6 +1,7 @@
 /** @jsxImportSource preact */
 import { Ui } from '../ui-element.jsx';
 import { CheckboxControl, ContourControls, RangeControl } from '../components/ui-controls.jsx';
+import { domainGpu } from '../../rendering/domain-coloring.js';
 
 const DOMAIN_RANGES = [
     ['domain_brightness_slider', 'Brightness', 'domain_brightness_value_display', '1.00', '0.5', '1.5', '0.01', 'Adjust overall brightness of domain coloring'],
@@ -30,6 +31,12 @@ const RangeControls = ({ controls, labelClass = '' }) => controls.map(([id, labe
 ));
 
 function DomainColoringControls() {
+    const renderer = domainGpu.value;
+    const device = renderer
+        .replace(/^ANGLE \([^,]+, (.*), [^,]+\)$/, '$1')
+        .replace(/^Vulkan [\d.]+ \((.*)\)$/, '$1')
+        .replace(/^([\w]+) \1 /, '$1 ')
+        .replace(/ \(0x[0-9a-f]+\)$/i, '');
     return (
         <Ui as="div" id="domain_coloring_options_div" class="inspector-subpanel hidden">
             <div class="domain-palette-selector-container">
@@ -63,6 +70,9 @@ function DomainColoringControls() {
                     </Ui>
                 </div>
             </div>
+            {renderer && <small class="compact-text" title={renderer} style={{ overflowWrap: 'anywhere' }}>
+                GPU · {device}
+            </small>}
             <div class="inspector-check-stack">
                 <CheckboxControl id="domain_show_modulus_cb" label="|f(z)| modulus rings" checked />
                 <CheckboxControl id="domain_show_phase_cb" label="arg(f) phase rays" />

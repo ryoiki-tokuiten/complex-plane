@@ -24,15 +24,23 @@ Domain coloring renders the $z$-plane continuously by encoding phase (argument) 
 
 - **Single Universal Shader (`VM_UNIVERSAL`):** Every built-in function, parameter change, Taylor expansion, custom expression, Algebraic Chaining expression, Output Chaining depth, and fractal recurrence compiles on the CPU into a compact stack-based bytecode program uploaded to a Uniform Buffer Object in microseconds. Switching functions or parameters requires **zero shader recompiles**.
 - **Single Authoritative Deep-Zoom Camera:** Panning, zooming, GPU upload, and coordinate readouts operate on one BigInt fixed-point camera (~110 decimal digits on the CPU) with zero float64/BigInt threshold switches. Coordinates and pixel steps are split into 4-limb quad-single floats (~96 bits / ~29 decimal digits of mantissa precision) on the GPU, protected from shader-compiler reassociation by Knuth `two_sum` error-free transforms and non-linear bitwise XOR barriers (`uintBitsToFloat(floatBitsToUint(x) ^ u_zeroBits)`).
-- **Fluid Interactive Rendering:** Deep Output Chaining runs in time-budgeted batches across ping-pong floating-point framebuffers (`stateA`/`stateB`) and atomically swaps finished frames into a third `display` FBO to prevent blackouts or partial-depth flicker. A non-blocking WebGL2 fence (`gl.fenceSync` + `gl.getSyncParameter(..., gl.SYNC_STATUS)`) caps in-flight GPU work to at most one frame so panning and zooming remain responsive. Final display shading uses Cauchy-Riemann differential supersampling (SSAA, `1.5×` default, up to `8192px` texture cap).
+- **Streaming domain coloring** uses two floating-point work buffers and a third buffer for completed state. The same shader supplies previews and finished tiles. When you pan or zoom, new tiles appear as they render. The tile and step indicator marks work in progress. The renderer publishes the complete image after the last tile finishes. A non-blocking WebGL2 fence limits pending GPU work. At 4K with 3× Extreme, tiling preserves all 11,520 × 6,480 samples within the 8,192-pixel texture limit.
+
+#### Choosing a GPU
+
+Run `npm start` to open the local app. On Linux laptops with switcheroo-control, Vite requests a discrete GPU before opening the browser. It uses a separate Chrome or Chromium profile when offloading so an existing browser process cannot take over the launch. An explicit `BROWSER` setting takes precedence. The Vite **open** command uses the same launcher.
+
+For an ordinary web link the page requests high performance through WebGL. The browser and OS choose the adapter. Right-click the z-plane and open **Domain coloring** to see which GPU the canvas reports, when the browser exposes its name.
+
+The first time you enable domain coloring, Chrome on NVIDIA can stop repainting for several seconds while preparing the shader. Vite reuses the app profile so later launches can use the cache. Full 4K frames at 3× Extreme currently fall short of the 120 FPS target.
 
 #### Formal Verification in Bend 2 (`formal-verification/`)
-The Domain Coloring pipeline is specified and machine-checked in **Bend 2** (`LAWS.bend`, `PROOF.bend`) via **4 Constitutional Laws**, paired with empirical static and numerical audits (`benchmark_harness.mjs`):
+Bend 2 checks the four laws in the formal model. The [verification harness](formal-verification/README.md) measures the running renderer separately.
 
 1. **Law 1 (Supreme) — Architectural Singularity & Minimal General Laws:** Enforces minimal abstract rules ($\le 4$ overarching laws, no per-case scaffolding), strictly one unified camera path with zero threshold switches or zoom fallbacks at any magnification, and strictly one universal shader with zero switch recompiles across all functions, AC/OC compositions, and fractal recurrences.
-2. **Law 2 — Real-Time Fluidity, Non-Crash & Zero-Flicker Usability:** Bounds compiled shader complexity below the GPU driver/LLVM crash ceiling ($\le 24{,}000$ inlined statements), guarantees non-blocking compilation (`0 µs` main-thread compile stall), caps frame wait within the 120 FPS budget ($\le 8{,}333\,\mu\text{s}$), caps in-flight GPU frames to $\le 1$ via non-blocking fence pacing, and proves atomic 3-FBO presentation with zero wasted steps on preemption.
+2. **Law 2 — Interactive fluidity and display integrity** bounds shader complexity and queue depth, preserves the committed display on preemption, and specifies an 8,333 µs frame budget. The live motion check counts completed views during continuous input.
 3. **Law 3 — Exact High-Precision Arithmetic & Scale Invariance:** Proves Knuth `two_sum` error preservation, exact bitwise 12+12 mantissa splits, bitwise XOR GPU fences, direct pole denominators, non-collapsing adjacent pixels, exact X/Y pan roundtrips, and complex algebraic symmetries across arbitrary zoom exponents.
-4. **Law 4 — Universal Bytecode VM Soundness & Rendering Dominance:** Proves bytecode compiler soundness, stage-tape and AST composition, multi-pass FBO batching equivalence, fixed-point orbit shortcuts, quadtree coverage, Cauchy-Riemann differential SSAA efficiency, and strict steady-state throughput dominance over the unoptimized baseline.
+4. **Law 4 — Monotonic non-regression** proves that the acceptance gate preserves the previous profile if any measured dimension regresses.
 
 ### 2. 2D Conformal Mappings, Shapes & Image Transforms
 - **Dual-Plane Mapping:** Maps Cartesian, polar, and log-Cartesian grids, parametric curves, radial discrete steps, and freehand drawn shapes from the $z$-plane onto the $w$-plane in real time.
@@ -66,15 +74,16 @@ All math, rendering, and formal verification artifacts live in a self-contained 
 
 - **`js/math/` & `js/analysis/`:** Complex evaluator, expression parser, GPU stack bytecode compiler, Cauchy integration, feature detection, streamlines, Tissot indicatrices, discrete sources, and Laplace/Fourier transforms.
 - **`js/rendering/`:** Unified WebGL2 96-bit domain coloring engine, WebGL Riemann surface & image-mesh renderers, Three.js 3D surfaces/manifolds, 2D planar canvas renderer, and the compiled Bend 2 live UI controller (`bend_engine.mjs`).
-- **`native/`:** C++/WebAssembly numerical acceleration kernel (`scripts/ensure-wasm.mjs`).
+- **`js/native/`** connects the JavaScript and BigInt math modules to the UI and compute workers.
 - **`formal-verification/`:** Formal Bend 2 specification (`main.bend`, `LAWS.bend`, `PROOF.bend`).
-- **`test/` & `benchmark_harness.mjs`:** 33 automated unit tests covering every mathematical and rendering module, plus a 9-stage empirical harness (132-bit BigInt oracle precision audit, 1080p/4K throughput benchmarks, static GLSL/camera invariant checks, and multi-config zero-recompile verification).
+- [Bend and GPU verification](formal-verification/README.md) covers compiler and shader limits, high-precision readback, completed 4K frame timing and motion.
 
 ```bash
 npm install
-npm run dev          # Build WASM if needed and start Vite dev server
-npm test             # Run all unit tests
-npm run verify:bend  # Check Bend 2 proofs and run 9-stage empirical harness
+npm start            # Start Vite and open the local app
+npm run dev          # Start the Vite dev server
+npx playwright install chromium  # One-time browser setup for GPU measurements
+npm run verify:bend  # Check Bend 2 proofs and capture a 4K GPU aggregate
 npm run build:bend   # Recompile Bend 2 engine to js/rendering/bend_engine.mjs
 npm run build        # Build production bundle
 ```
