@@ -70,10 +70,23 @@ export const BC_OP = Object.freeze({
     MOBIUS: 45,
     POLYNOMIAL: 46,
     TAYLOR: 47,
-    BESSEL: 48
+    BESSEL: 48,
+    // Extended static profile opcodes (strictly compiled out of PROFILE_DC):
+    PUSH_X: 49,
+    PUSH_Y: 50,
+    PACK_COMPLEX: 51,
+    BRANCH_LN: 52,
+    BRANCH_POW_REAL: 53,
+    BRANCH_SQRT: 54,
+    BRANCH_ASIN: 55,
+    BRANCH_ATAN: 56,
+    PUSH_SEQ_SLOT: 57,
+    PUSH_POINT_REG: 58,
+    STORE_POINT_REG: 59,
+    FACTORIAL_EXACT: 60
 });
 
-const MAX_BC_OP = BC_OP.BESSEL;
+const MAX_BC_OP = BC_OP.FACTORIAL_EXACT;
 const HEAVY_OPS = new Set([
     BC_OP.GAMMA, BC_OP.LOGGAMMA, BC_OP.BESSEL, BC_OP.BESSEL_2,
     BC_OP.BESSEL_SERIES, BC_OP.ZETA, BC_OP.ZETA_AC
@@ -81,7 +94,9 @@ const HEAVY_OPS = new Set([
 const BRANCH_OPS = new Set([
     BC_OP.LN, BC_OP.LN_CONFIG, BC_OP.LN_BRANCH, BC_OP.POW_COMPLEX,
     BC_OP.POW_REAL_PARAM, BC_OP.SQRT, BC_OP.ASIN, BC_OP.ATAN,
-    BC_OP.LOGGAMMA, BC_OP.BESSEL, BC_OP.BESSEL_2, BC_OP.BESSEL_SERIES
+    BC_OP.LOGGAMMA, BC_OP.BESSEL, BC_OP.BESSEL_2, BC_OP.BESSEL_SERIES,
+    BC_OP.BRANCH_LN, BC_OP.BRANCH_POW_REAL, BC_OP.BRANCH_SQRT,
+    BC_OP.BRANCH_ASIN, BC_OP.BRANCH_ATAN
 ]);
 
 // Operand count and stack delta depend only on the opcode. Reuse them
@@ -89,8 +104,10 @@ const BRANCH_OPS = new Set([
 const stackEffects = Array.from({ length: MAX_BC_OP + 1 }, (_, op) => {
     if (op === BC_OP.NOP) return [0, 0];
     if (op >= BC_OP.PUSH_Z && op <= BC_OP.DUP) return [op === BC_OP.DUP ? 1 : 0, 1];
+    if (op === BC_OP.PUSH_X || op === BC_OP.PUSH_Y || op === BC_OP.PUSH_SEQ_SLOT || op === BC_OP.PUSH_POINT_REG) return [0, 1];
     if (op >= BC_OP.ADD && op <= BC_OP.BESSEL_2) return [2, -1];
-    if (op === BC_OP.STORE_Z_REG) return [1, -1];
+    if (op === BC_OP.PACK_COMPLEX) return [2, -1];
+    if (op === BC_OP.STORE_Z_REG || op === BC_OP.STORE_POINT_REG) return [1, -1];
     if (op === BC_OP.SWAP) return [2, 0];
     return [1, 0];
 });
@@ -435,9 +452,43 @@ function emitCoreFunctionOp(
     builder,
     fnKey,
     runtimeState = null,
-    { useConfiguredExpLog = true, lowerConfiguredOps = false } = {}
+    { useConfiguredExpLog = true, lowerConfiguredOps = false, sheetAware = false } = {}
 ) {
     if (fnKey === 'identity' || fnKey === 'none') return;
+    if (sheetAware) {
+        if (fnKey === 'ln' || fnKey === 'log') {
+            builder.emit(BC_OP.BRANCH_LN);
+            if (useConfiguredExpLog && !isComplexBaseE(runtimeState?.logBase)) {
+                const br = Number(runtimeState.logBase?.re) || 0;
+                const bi = Number(runtimeState.logBase?.im) || 0;
+                const lnRe = Math.log(Math.hypot(br, bi));
+                const lnIm = Math.atan2(bi, br);
+                const den = lnRe * lnRe + lnIm * lnIm;
+                if (!Number.isFinite(den) || den === 0) {
+                    builder.emitConst(0, 0); builder.emit(BC_OP.MUL); builder.emit(BC_OP.RCP);
+                    return;
+                }
+                builder.emitConst(lnRe / den, -lnIm / den);
+                builder.emit(BC_OP.MUL);
+            }
+            return;
+        }
+        if (fnKey === 'sqrt') { builder.emit(BC_OP.BRANCH_SQRT); return; }
+        if (fnKey === 'asin') { builder.emit(BC_OP.BRANCH_ASIN); return; }
+        if (fnKey === 'atan') { builder.emit(BC_OP.BRANCH_ATAN); return; }
+        if (fnKey === 'power') {
+            const p = Number(runtimeState?.fractionalPowerN ?? 1);
+            if (Number.isInteger(p) && p >= -BC_LIMITS.MAX_INT_POW && p <= BC_LIMITS.MAX_INT_POW) {
+                emitIntegerPowerOps(builder, p);
+                return;
+            }
+            builder.emit(BC_OP.BRANCH_LN);
+            builder.emitConst(p, 0);
+            builder.emit(BC_OP.MUL_POW);
+            builder.emit(BC_OP.EXP);
+            return;
+        }
+    }
     const simpleOp = SIMPLE_UNARY_OP[fnKey];
     if (simpleOp !== undefined) { builder.emit(simpleOp); return; }
     const emitter = CONFIGURED_CORE_EMITTERS[fnKey === 'log' ? 'ln' : fnKey];
@@ -484,8 +535,18 @@ function compileAstNode(node, builder, runtimeState, options) {
         }
         case 'variable': {
             const name = String(n.name || '');
+            const symMap = options.symbolBindings;
+            if (symMap && Object.hasOwn(symMap, name)) {
+                const entry = symMap[name];
+                builder.emit(entry.op, entry.arg ?? 0);
+                return;
+            }
             if (name === 'z') { builder.emit(options.zFromReg ? BC_OP.PUSH_Z_REG : BC_OP.PUSH_Z); return; }
             if (name === 'c') { builder.emit(BC_OP.PUSH_C); return; }
+            if (options.allowXY) {
+                if (name === 'x') { builder.emit(BC_OP.PUSH_X); return; }
+                if (name === 'y') { builder.emit(BC_OP.PUSH_Y); return; }
+            }
             const cVal = CONST_SYMBOLS[name];
             if (cVal) { builder.emitConst(cVal[0], cVal[1]); return; }
             throw new Error(`Unsupported symbol "${name}" in GPU expression.`);
@@ -494,7 +555,13 @@ function compileAstNode(node, builder, runtimeState, options) {
             compileAstNode(n.argument, builder, runtimeState, options);
             if (n.op === '+') return;
             if (n.op === '-') { builder.emit(BC_OP.NEG); return; }
+            if (n.op === '!') { builder.emit(BC_OP.FACTORIAL_EXACT); return; }
             throw new Error(`Unsupported unary operator "${n.op}" in GPU expression.`);
+        }
+        case 'postfix': {
+            compileAstNode(n.argument, builder, runtimeState, options);
+            if (n.op === '!') { builder.emit(BC_OP.FACTORIAL_EXACT); return; }
+            throw new Error(`Unsupported postfix operator "${n.op}" in GPU expression.`);
         }
         case 'binary': {
             const left = unwrapGroup(n.left);
@@ -531,7 +598,7 @@ function compileAstNode(node, builder, runtimeState, options) {
                     return;
                 }
                 if (options.lowerConfiguredOps) {
-                    builder.emit(hasCustomBranchCut(runtimeState) ? BC_OP.LN_BRANCH : BC_OP.LN);
+                    builder.emit(options.sheetAware ? BC_OP.BRANCH_LN : (hasCustomBranchCut(runtimeState) ? BC_OP.LN_BRANCH : BC_OP.LN));
                     compileAstNode(right, builder, runtimeState, options);
                     builder.emit(BC_OP.MUL_POW);
                     builder.emit(BC_OP.EXP);
@@ -605,22 +672,29 @@ function compileAstCall(n, builder, runtimeState, options) {
         builder.emit(BC_OP.BESSEL_2);
         return;
     }
+    if (fnName === 'factorial') {
+        compileAstNode(args[0], builder, runtimeState, options);
+        builder.emit(BC_OP.FACTORIAL_EXACT);
+        return;
+    }
     if (fnName === 'selected' || fnName === 'selectedfunction' || fnName === 'f') {
-        const selectedFn = runtimeState?.currentFunction || 'cos';
+        const selectedFn = options.selectedFunction || runtimeState?.currentFunction || 'cos';
         if (selectedFn === 'algebraic_chaining' || selectedFn === 'dynamic_aggregate') {
             throw new Error(`Function "${fnName}" cannot recursively invoke "${selectedFn}" in GPU bytecode.`);
         }
         compileAstNode(args[0], builder, runtimeState, options);
         emitCoreFunctionOp(builder, selectedFn, runtimeState, {
             useConfiguredExpLog: true,
-            lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
+            lowerConfiguredOps: Boolean(options.lowerConfiguredOps),
+            sheetAware: Boolean(options.sheetAware)
         });
         return;
     }
     compileAstNode(args[0], builder, runtimeState, options);
     emitCoreFunctionOp(builder, fnName, runtimeState, {
         useConfiguredExpLog: Boolean(options.useConfiguredExpLog),
-        lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
+        lowerConfiguredOps: Boolean(options.lowerConfiguredOps),
+        sheetAware: Boolean(options.sheetAware)
     });
     return;
 }
@@ -633,7 +707,11 @@ export function compileAstToBytecode(astOrSource, runtimeState = null, options =
     compileAstNode(ast, builder, runtimeState, {
         zFromReg: false,
         useConfiguredExpLog: Boolean(options.useConfiguredExpLog),
-        lowerConfiguredOps: Boolean(options.lowerConfiguredOps)
+        lowerConfiguredOps: Boolean(options.lowerConfiguredOps),
+        sheetAware: Boolean(options.sheetAware),
+        allowXY: Boolean(options.allowXY),
+        symbolBindings: options.symbolBindings || null,
+        selectedFunction: options.selectedFunction || null
     });
     return builder.build();
 }
@@ -641,11 +719,11 @@ export function compileAstToBytecode(astOrSource, runtimeState = null, options =
 // Edits to coefficients and parameters leave the input syntax unchanged.
 // Retain only the last parsed input. Always lower it against the current state.
 let lastInputSource, lastInputAst;
-function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOps = false } = {}) {
+function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOps = false, sheetAware = false } = {}) {
     const zExprRaw = String(runtimeState?.algebraicChainingZExpr ?? 'z').trim();
     if (!zExprRaw) throw new Error('Algebraic chaining requires a non-empty z expression.');
     const useCustomZ = zExprRaw !== 'z';
-    const options = { zFromReg: false, useConfiguredExpLog: true, lowerConfiguredOps };
+    const options = { zFromReg: false, useConfiguredExpLog: true, lowerConfiguredOps, sheetAware };
     if (useCustomZ) {
         if (zExprRaw !== lastInputSource) {
             lastInputAst = parseExpression(preprocessCustomExpression(zExprRaw));
@@ -725,7 +803,7 @@ function compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOp
     if (emittedTerms === 0) builder.emitConst(0, 0);
 }
 
-export function compileStateToBytecode(runtimeState, { taylorActive = null, lowerConfiguredOps = false } = {}) {
+export function compileStateToBytecode(runtimeState, { taylorActive = null, lowerConfiguredOps = false, sheetAware = false } = {}) {
     if (!runtimeState || typeof runtimeState !== 'object') {
         throw new Error('compileStateToBytecode requires a runtime state object.');
     }
@@ -739,7 +817,7 @@ export function compileStateToBytecode(runtimeState, { taylorActive = null, lowe
         return builder.build();
     }
     if (fnKey === 'algebraic_chaining') {
-        compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOps });
+        compileAlgebraicChainingInto(builder, runtimeState, { lowerConfiguredOps, sheetAware });
         return builder.build();
     }
     if (fnKey === 'c') {
@@ -747,8 +825,116 @@ export function compileStateToBytecode(runtimeState, { taylorActive = null, lowe
         return builder.build();
     }
     builder.emit(BC_OP.PUSH_Z);
-    emitCoreFunctionOp(builder, fnKey, runtimeState, { useConfiguredExpLog: true, lowerConfiguredOps });
+    emitCoreFunctionOp(builder, fnKey, runtimeState, { useConfiguredExpLog: true, lowerConfiguredOps, sheetAware });
     return builder.build();
+}
+
+// Compile Real Plots 3D/2D pullback u(x,y) + i*v(x,y) -> f(u + i*v) into a single static bytecode program.
+// Executes inside PROFILE_FIELD with 0 dynamic GLSL recompilation.
+export function compileRealPullbackToBytecode(uSource, vSource = null, runtimeState = null, { includeActiveFunction = true, lowerConfiguredOps = true } = {}) {
+    const builder = new BytecodeBuilder();
+    const uAst = typeof uSource === 'string' ? parseExpression(preprocessCustomExpression(uSource)) : uSource;
+    const opts = { zFromReg: false, useConfiguredExpLog: true, lowerConfiguredOps, allowXY: true };
+    compileAstNode(uAst, builder, runtimeState, opts);
+    if (vSource !== null && vSource !== undefined && String(vSource).trim() !== '') {
+        const vAst = typeof vSource === 'string' ? parseExpression(preprocessCustomExpression(vSource)) : vSource;
+        compileAstNode(vAst, builder, runtimeState, opts);
+        builder.emit(BC_OP.PACK_COMPLEX);
+    } else {
+        builder.emit(BC_OP.RE);
+    }
+
+    if (includeActiveFunction && runtimeState && typeof runtimeState === 'object') {
+        const fnKey = runtimeState.currentFunction || 'cos';
+        const useTaylor = Boolean(runtimeState.taylorSeriesEnabled);
+        if (useTaylor) {
+            builder.emit(BC_OP.TAYLOR);
+        } else if (fnKey === 'identity') {
+            // Pullback u(x,y)+i*v(x,y) is already on top of stack
+        } else if (fnKey === 'c') {
+            builder.emit(BC_OP.STORE_Z_REG);
+            builder.emit(BC_OP.PUSH_C);
+        } else if (fnKey === 'custom') {
+            builder.emit(BC_OP.STORE_Z_REG);
+            const customSrc = preprocessCustomExpression(runtimeState.customFunctionText || 'z');
+            const customAst = parseExpression(customSrc);
+            compileAstNode(customAst, builder, runtimeState, {
+                zFromReg: true,
+                useConfiguredExpLog: true,
+                lowerConfiguredOps,
+                allowXY: false
+            });
+        } else if (fnKey === 'algebraic_chaining') {
+            builder.emit(BC_OP.STORE_Z_REG);
+            compileAlgebraicChainingInto(builder, runtimeState, {
+                useCustomZ: true,
+                lowerConfiguredOps,
+                sheetAware: false
+            });
+        } else {
+            emitCoreFunctionOp(builder, fnKey, runtimeState, {
+                useConfiguredExpLog: true,
+                lowerConfiguredOps,
+                sheetAware: false
+            });
+        }
+    }
+    return builder.build();
+}
+
+// Compile Dynamic Plotting aggregate (sum/product over discrete sequence) into a single static
+// bytecode program reading sequence entries from u_seqTex via PUSH_SEQ_SLOT (0 shader recompiles).
+export function compileDynamicAggregateToBytecode(aggSpec, runtimeState = null, { sheetAware = false } = {}) {
+    const builder = new BytecodeBuilder();
+    const pointSrc = String(aggSpec?.pointExpression ?? 'd').trim() || 'd';
+    const termKind = aggSpec?.term?.kind === 'selected-function' ? 'selected-function' : 'expression';
+    const termSrc = termKind === 'selected-function' ? 'selected(z)' : (String(aggSpec?.term?.expression ?? 'z').trim() || 'z');
+    const bindings = Array.isArray(aggSpec?.bindings) ? aggSpec.bindings : [];
+
+    // Row 0 of u_seqTex is always `d` (domainValue[idx]); rows 1..K are non-parameter sequence bindings.
+    const symbolBindings = {
+        d: { op: BC_OP.PUSH_SEQ_SLOT, arg: 0 },
+        s: { op: BC_OP.PUSH_Z, arg: 0 },
+        c: { op: BC_OP.PUSH_C, arg: 0 }
+    };
+    const sequenceRows = ['d'];
+    for (const b of bindings) {
+        if (!b?.symbol) continue;
+        if (b.kind === 'parameter') {
+            symbolBindings[b.symbol] = { op: BC_OP.PUSH_Z, arg: 0 };
+        } else if (b.kind === 'parameter_real') {
+            symbolBindings[b.symbol] = { op: BC_OP.PUSH_X, arg: 0 };
+        } else {
+            const slot = sequenceRows.length;
+            sequenceRows.push(b.symbol);
+            symbolBindings[b.symbol] = { op: BC_OP.PUSH_SEQ_SLOT, arg: slot };
+        }
+    }
+
+    const commonOpts = {
+        useConfiguredExpLog: true,
+        lowerConfiguredOps: true,
+        sheetAware: Boolean(sheetAware),
+        allowXY: false,
+        symbolBindings,
+        selectedFunction: aggSpec?.selectedFunction || runtimeState?.currentFunction || 'cos'
+    };
+
+    // Evaluate pointExpression -> store into zReg so termExpression's `z` reads zReg
+    const ptAst = parseExpression(preprocessCustomExpression(pointSrc));
+    compileAstNode(ptAst, builder, runtimeState, { ...commonOpts, zFromReg: false });
+    builder.emit(BC_OP.STORE_Z_REG);
+
+    const tmAst = parseExpression(preprocessCustomExpression(termSrc));
+    compileAstNode(tmAst, builder, runtimeState, { ...commonOpts, zFromReg: true });
+
+    const program = builder.build();
+    return {
+        ...program,
+        sequenceRows,
+        reductionKind: aggSpec?.reduction?.kind === 'product' ? 'product' : 'sum',
+        skipInvalid: aggSpec?.reduction?.invalidPolicy === 'skip'
+    };
 }
 
 export function bytecodeSignature(program) {

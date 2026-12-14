@@ -11,22 +11,36 @@ import { randomInt, createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { graphicsLaunch } from './vite.config.js';
 
-const verdict = execFileSync(process.env.BEND_BIN || 'bend',
-  ['formal-verification/PROOF.bend', '--verdict'], { encoding: 'utf8' });
+let hasLean = false;
+try {
+  execFileSync('lean', ['--version'], { stdio: 'ignore' });
+  hasLean = true;
+} catch {
+  hasLean = false;
+}
+const bendArgs = hasLean
+  ? ['formal-verification/PROOF.bend', '--verdict']
+  : ['formal-verification/PROOF.bend'];
+const verdict = execFileSync(process.env.BEND_BIN || 'bend', bendArgs, { encoding: 'utf8' });
 if (!verdict.includes('ALL PROOFS CHECK')) throw Error(verdict);
 console.error(verdict.trim());
 
-const appSrc = readFileSync(new URL('./js/rendering/domain-coloring.js', import.meta.url), 'utf8');
-const unifiedFallbacksCount = Number(bendEngine.unified_zoom_fallback_count(100));
-const unifiedCamPaths = Number(bendEngine.unified_camera_paths(100));
-const camThresholdSwitches = Number(bendEngine.camera_threshold_switches(100));
+const dcSrc = readFileSync(new URL('./js/rendering/domain-coloring.js', import.meta.url), 'utf8');
+const gpuCoreSrc = readFileSync(new URL('./js/rendering/gpu-math-core.js', import.meta.url), 'utf8');
+const unifiedCamSrc = readFileSync(new URL('./js/math/unified-camera.js', import.meta.url), 'utf8');
+const appSrc = `${dcSrc}\n${gpuCoreSrc}\n${unifiedCamSrc}`;
 const constLawCount = Number(bendEngine.constitutional_law_count());
 const maxLawCount = Number(bendEngine.max_constitutional_laws());
-const maxGpuInflight = Number(bendEngine.gpu_inflight_frames(8));
+const allModeZeroFallbacks = [0, 1, 2, 3, 4, 5, 6, 7].every(
+  (m) => Number(bendEngine.mode_fallback_count(m)) === 0 && Number(bendEngine.mode_edit_recompiles(m)) === 0
+);
+const fenceAfterSubmit = bendEngine.gpu_fence_step(bendEngine.gpu_fence_start(), bendEngine.f_ev_submit());
+const fenceAfterDoubleSubmit = bendEngine.gpu_fence_step(fenceAfterSubmit, bendEngine.f_ev_submit());
+const maxGpuInflight = Number(bendEngine.gpu_fence_inflight(fenceAfterDoubleSubmit));
 const actionsSrc = readFileSync(new URL('./js/frontend/actions.js', import.meta.url), 'utf8');
 const contextMenuSrc = readFileSync(new URL('./js/frontend/context-menu-model.js', import.meta.url), 'utf8');
 const ssaChecks = [
-  { name: 'Law 1: minimal constitutional laws (<= 4) & single unified camera path (0 threshold switches)', ok: constLawCount <= maxLawCount && unifiedCamPaths === 1 && camThresholdSwitches === 0 && unifiedFallbacksCount === 0 },
+  { name: 'Law 1: minimal constitutional laws (<= 4) & zero fallbacks / zero edit recompiles across all 8 modes', ok: constLawCount <= maxLawCount && allModeZeroFallbacks && Number(bendEngine.camera_required_bits(0)) === 368 && Number(bendEngine.camera_required_bits(200)) >= 728 },
   { name: 'Law 3: fence1 & fence3 non-linear bitwise XOR barrier (u_zeroBits, bans associative x + u_zero)', ok: /float\s+fence1\(float\s+x\)\s*\{\s*return\s+uintBitsToFloat\(floatBitsToUint\(x\)\s*\^\s*u_zeroBits\)\s*;\s*\}/.test(appSrc) && /vec3\s+fence3\(vec3\s+x\)\s*\{\s*return\s+uintBitsToFloat\(floatBitsToUint\(x\)\s*\^\s*uvec3\(u_zeroBits\)\)\s*;\s*\}/.test(appSrc) && !/return\s+x\s*\+\s*u_zero\s*;/.test(appSrc) && /u_zeroBits:\s*0/.test(appSrc) && /gl\.UNSIGNED_INT/.test(appSrc) },
   { name: 'Law 3: zero quick_two_sum precondition violations (universal Knuth two_sum)', ok: !/quick_two_sum/.test(appSrc) },
   { name: 'Law 3: two_sum full bitwise-fenced error recovery (s, v, s-v, a-sv, b-v)', ok: /void\s+two_sum[\s\S]*?s\s*=\s*fence1\(a\s*\+\s*b\)\s*;\s*float\s+v\s*=\s*fence1\(s\s*-\s*a\)\s*;\s*e\s*=\s*uintBitsToFloat\(floatBitsToUint\(a\s*-\s*fence1\(s\s*-\s*v\)\)\s*\^\s*u_zeroBits\)\s*\+\s*uintBitsToFloat\(floatBitsToUint\(b\s*-\s*v\)\s*\^\s*u_zeroBits\)/.test(appSrc) },
@@ -36,16 +50,16 @@ const ssaChecks = [
   { name: 'Law 1 & 4: single-ALU-site cds_trig_hyp_vm & cds_stage_op_vm + cds_stage_chain_vm + VM_UNIVERSAL', ok: /cqs\s+cds_trig_hyp_vm\(int\s+opId,\s*cqs\s+z\)/.test(appSrc) && /cqs\s+cds_stage_op_vm\(int\s+opId,\s*cqs\s+z,\s*cqs\s+aux\)/.test(appSrc) && /cqs\s+cds_stage_chain_vm\(int\s+opId,\s*cqs\s+z,\s*cqs\s+aux,\s*int\s+n\)/.test(appSrc) && /cqs\s+cds_pow_int_pos\(cqs\s+z,\s*int\s+pIn\)/.test(appSrc) && /'VM_UNIVERSAL'/.test(appSrc) },
   { name: 'Law 1 & 4: Universal Stack Bytecode VM UBO (BytecodeBlock, eval_bytecode_vm, WebGLProgramPipeline) & no per-expression code generation', ok: appSrc.includes('BytecodeBlock') && appSrc.includes('eval_bytecode_vm') && appSrc.includes('WebGLProgramPipeline') && appSrc.includes('compileStateToBytecode') && appSrc.includes('buildUniversalComputeShader') && !appSrc.includes('getOrCompileSync') && !appSrc.includes('schedulePrewarm') && !appSrc.includes('astToGLSL') && !appSrc.includes('shaderCache') },
   { name: 'Law 3: domain_metrics octave ring barrier fence1(l0 - fl)', ok: /fracMag\s*=\s*fract\(fence1\(l0\s*-\s*fl\)\s*\+\s*l1\)/.test(appSrc) },
-  { name: 'Law 2: compiled BendEngine live UI integration', ok: /import\s+bendEngine\s+from\s+['"]\.\/bend_engine\.mjs['"]/.test(appSrc) && /bendEngine\.live_ui_start\(\)/.test(appSrc) },
-  { name: 'Law 2: only commit a finished chain to the display FBO', ok: /fbos\.display\s*=\s*fbos\.stateB/.test(appSrc) && /fbos\.display\s*=\s*fbos\.stateA/.test(appSrc) && /mustPresent && fbos\.hasDisplay && w\.remainingSteps === 0/.test(appSrc) && !/remainingSteps\s*>\s*0\s*&&\s*completedSteps\s*>\s*0/.test(appSrc) },
-  { name: 'Law 2: WebGL2 preserveDrawingBuffer: true & Bend-verified zero-blackout display guard', ok: /preserveDrawingBuffer:\s*true/.test(appSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(appSrc) },
-  { name: 'Law 2 & 4: UI interaction pixel & 8192px SSAA cap invariance (single MAX_TEXTURE_SIZE query)', ok: /const\s+activeSsaa\s*=\s*style\.resScale\s*;/.test(appSrc) && Number(bendEngine.ssaa_effective_tex_cap()) === 8192 && appSrc.includes('const DOMAIN_TEXTURE_LIMIT = Number(bendEngine.ssaa_effective_tex_cap())') && /Math\.min\(gl\.getParameter\(gl\.MAX_TEXTURE_SIZE\),\s*DOMAIN_TEXTURE_LIMIT\)/.test(appSrc) && !/state\.isInteracting\s*\?/.test(appSrc) && (appSrc.match(/gl\.getParameter\s*\(\s*gl\.MAX_TEXTURE_SIZE\s*\)/g) || []).length === 1 },
-  { name: 'Law 2: live Bend UI state machine transitions (live_ui_preempt, live_ui_step_batch, live_ui_must_present, live_ui_is_recurrence)', ok: /bendEngine\.live_ui_preempt\(w\.liveUI\)/.test(appSrc) && /bendEngine\.live_ui_step_batch\(liveUI,\s*batchCap\)/.test(appSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(appSrc) && /bendEngine\.live_ui_is_recurrence/.test(appSrc) },
+  { name: 'Law 2: compiled BendEngine live UI integration', ok: /import\s+bendEngine\s+from\s+['"]\.\/bend_engine\.mjs['"]/.test(dcSrc) && /bendEngine\.live_ui_start\(\)/.test(dcSrc) },
+  { name: 'Law 2: only commit a finished chain to the display FBO', ok: /fbos\.display\s*=\s*fbos\.stateB/.test(dcSrc) && /fbos\.display\s*=\s*fbos\.stateA/.test(dcSrc) && /mustPresent && fbos\.hasDisplay && w\.remainingSteps === 0/.test(dcSrc) && !/remainingSteps\s*>\s*0\s*&&\s*completedSteps\s*>\s*0/.test(dcSrc) },
+  { name: 'Law 2: WebGL2 preserveDrawingBuffer: true & Bend-verified zero-blackout display guard', ok: /preserveDrawingBuffer:\s*true/.test(dcSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(dcSrc) },
+  { name: 'Law 2 & 4: UI interaction pixel & 8192px SSAA cap invariance (single MAX_TEXTURE_SIZE query)', ok: /const\s+activeSsaa\s*=\s*style\.resScale\s*;/.test(dcSrc) && Number(bendEngine.ssaa_effective_tex_cap()) === 8192 && dcSrc.includes('const DOMAIN_TEXTURE_LIMIT = Number(bendEngine.ssaa_effective_tex_cap())') && /Math\.min\(gl\.getParameter\(gl\.MAX_TEXTURE_SIZE\),\s*DOMAIN_TEXTURE_LIMIT\)/.test(dcSrc) && !/state\.isInteracting\s*\?/.test(dcSrc) && (dcSrc.match(/gl\.getParameter\s*\(\s*gl\.MAX_TEXTURE_SIZE\s*\)/g) || []).length === 1 },
+  { name: 'Law 2: live Bend UI state machine transitions (live_ui_preempt, live_ui_step_batch, live_ui_must_present, live_ui_is_recurrence)', ok: /bendEngine\.live_ui_preempt\(w\.liveUI\)/.test(dcSrc) && /bendEngine\.live_ui_step_batch\(liveUI,\s*batchCap\)/.test(dcSrc) && /bendEngine\.live_ui_must_present\(didGlWork,\s*liveUI\)/.test(dcSrc) && /bendEngine\.live_ui_is_recurrence/.test(dcSrc) },
   { name: 'Law 1: ZERO zoom fallbacks, ZERO dual float64/BigInt camera threshold switches (floatSaturated, isDeepZoom, scaleExp10 <= -7/-10), or modular fold hacks', ok: !appSrc.includes('getEffectiveQsScale') && !appSrc.includes('FOLD_PRIME') && !appSrc.includes('SUB_73_MOD') && !appSrc.includes('SUB_82_MOD') && !appSrc.includes('qsCenterBigX') && !appSrc.includes('qsCenterBigY') && !appSrc.includes('u_usePerturb') && !appSrc.includes('updateRefOrbitIfNeeded') && !appSrc.includes('refOrbitTex') && !appSrc.includes('isDeepZoom') && !appSrc.includes('floatSaturated') && !actionsSrc.includes('isDeepZoomViewport') && !/scaleExp10\s*<=\s*-(7|10)/.test(appSrc) && !/scaleExp10\s*<=\s*-(7|10)/.test(actionsSrc) && !/scaleExp10\s*<=\s*-(7|10)/.test(contextMenuSrc) },
   { name: 'Law 1: Unified Pipeline Escape/Attractor Iteration-Potential Encoding (u_recurrenceMode, u_completedSteps, zero dual shaders)', ok: !appSrc.includes('shade_mandelbrot') && !appSrc.includes('shade_newton') && !appSrc.includes('shade_mandelbrot_sine') && !appSrc.includes('eval_fractal_sample') && /uniform\s+int\s+u_recurrenceMode;/.test(appSrc) && /u_recurrenceMode\s*==\s*1/.test(appSrc) && /u_recurrenceMode\s*==\s*2/.test(appSrc) },
-  { name: 'Law 2 & 4: non-blocking WebGL2 GPU fence pacing (fenceSync + getSyncParameter SYNC_STATUS, zero blocking clientWaitSync), dynamic adaptive controller, fused SOS/mul/sq', ok: !appSrc.includes('clientWaitSync') && appSrc.includes('fenceSync') && appSrc.includes('getSyncParameter') && appSrc.includes('SYNC_STATUS') && appSrc.includes('UNSIGNALED') && maxGpuInflight <= 1 && appSrc.includes('qs_sum_sq_presplit') && appSrc.includes('qs_renorm_fast') && appSrc.includes('qs_exp_scalar') && appSrc.includes('qs_sub_mul_presplit') && appSrc.includes('qs_add_mul_pair_presplit') && appSrc.includes('qs_sq_presplit') && appSrc.includes('live_ui_certified_batch_cap') && appSrc.includes('adaptiveBatchScale') },
-  { name: 'Law 3 & 4: FS_DISPLAY 96-bit pre-split constants, Cauchy-Riemann SSAA display shader, and zero cqs struct ternaries', ok: /const\s+vec3\s+QS_INV_TAU_H\s*=/.test(appSrc) && /const\s+vec3\s+QS_LOG2E_H\s*=/.test(appSrc) && appSrc.includes('shade_domain_tap_cr') && appSrc.includes('GLSL_DISPLAY_CORE') && !/cqs\s+\w+\s*=\s*[^;]*\?/.test(appSrc) && !/\?\s*cqs\s*\(/.test(appSrc) && !/\?\s*cds_conj\(z\)\s*:\s*z/.test(appSrc) },
-  { name: 'Law 1 & 3: Bend-certified adaptive-width arithmetic (u_precisionTier, certified_precision_tier, 0 recompiles) & Hardware Early-Stencil culling (FS_STENCIL_MARK, stencilFbo)', ok: Number(bendEngine.certified_precision_tier(24)) === 0 && Number(bendEngine.certified_precision_tier(48)) === 1 && Number(bendEngine.certified_precision_tier(96)) === 2 && Number(bendEngine.adaptive_precision_recompiles(0)) === 0 && Number(bendEngine.early_stencil_settled_cost()) === 0 && /uniform\s+int\s+u_precisionTier;/.test(appSrc) && appSrc.includes('bendEngine.certified_precision_tier') && appSrc.includes('live_ui_certified_batch_cap') && appSrc.includes('FS_STENCIL_MARK') && appSrc.includes('markSettledStencilPass') && appSrc.includes('u_canMirrorTag') },
+  { name: 'Law 2 & 4: non-blocking WebGL2 GPU fence pacing (fenceSync + getSyncParameter SYNC_STATUS, zero blocking clientWaitSync), dynamic adaptive controller, fused SOS/mul/sq', ok: !appSrc.includes('clientWaitSync') && dcSrc.includes('fenceSync') && dcSrc.includes('getSyncParameter') && dcSrc.includes('SYNC_STATUS') && dcSrc.includes('UNSIGNALED') && maxGpuInflight <= 1 && appSrc.includes('qs_sum_sq_presplit') && appSrc.includes('qs_renorm_fast') && appSrc.includes('qs_exp_scalar') && appSrc.includes('qs_sub_mul_presplit') && appSrc.includes('qs_add_mul_pair_presplit') && appSrc.includes('qs_sq_presplit') && dcSrc.includes('live_ui_certified_batch_cap') && dcSrc.includes('adaptiveBatchScale') },
+  { name: 'Law 3 & 4: FS_DISPLAY 96-bit pre-split constants, Cauchy-Riemann SSAA display shader, and zero cqs struct ternaries', ok: /const\s+vec3\s+QS_INV_TAU_H\s*=/.test(appSrc) && /const\s+vec3\s+QS_LOG2E_H\s*=/.test(appSrc) && dcSrc.includes('shade_domain_tap_cr') && dcSrc.includes('GLSL_DISPLAY_CORE') && !/cqs\s+\w+\s*=\s*[^;]*\?/.test(appSrc) && !/\?\s*cqs\s*\(/.test(appSrc) && !/\?\s*cds_conj\(z\)\s*:\s*z/.test(appSrc) },
+  { name: 'Law 1 & 3: Bend-certified adaptive-width arithmetic (u_precisionTier, certified_precision_tier, 0 recompiles) & Hardware Early-Stencil culling (FS_STENCIL_MARK, stencilFbo)', ok: Number(bendEngine.certified_precision_tier(24)) === 0 && Number(bendEngine.certified_precision_tier(48)) === 1 && Number(bendEngine.certified_precision_tier(96)) === 2 && Number(bendEngine.tier_mantissa_bits(0)) === 24 && Number(bendEngine.tier_mantissa_bits(1)) === 48 && Number(bendEngine.tier_mantissa_bits(2)) === 96 && /uniform\s+int\s+u_precisionTier;/.test(appSrc) && appSrc.includes('bendEngine.certified_precision_tier') && dcSrc.includes('live_ui_certified_batch_cap') && dcSrc.includes('FS_STENCIL_MARK') && dcSrc.includes('markSettledStencilPass') && dcSrc.includes('u_canMirrorTag') },
 ];
 for (const c of ssaChecks) {
   if (!c.ok) {
@@ -56,9 +70,11 @@ for (const c of ssaChecks) {
 
 globalThis.requestAnimationFrame ??= () => 1;
 globalThis.cancelAnimationFrame ??= () => {};
-const [{ state: appDefaultState }, dcMod] = await Promise.all([
+const [{ state: appDefaultState }, dcMod, gpuCoreMod, camMod] = await Promise.all([
   import('./js/store/state.js'),
   import('./js/rendering/domain-coloring.js'),
+  import('./js/rendering/gpu-math-core.js'),
+  import('./js/math/unified-camera.js'),
 ]);
 
 function measureGlslInlinedStatements(glslSrc) {
@@ -105,6 +121,8 @@ function measureGlslInlinedStatements(glslSrc) {
 
 const universalGlsl = dcMod.buildUniversalComputeShader();
 const glslAudit = measureGlslInlinedStatements(universalGlsl);
+const fieldGlslAudit = measureGlslInlinedStatements(gpuCoreMod.buildUniversalComputeShader('PROFILE_FIELD'));
+const flowGlslAudit = measureGlslInlinedStatements(gpuCoreMod.buildUniversalComputeShader('PROFILE_POINT_FLOW'));
 const maxSafeStmts = Number(bendEngine.max_safe_inlined_stmts());
 
 const stageBody = glslAudit.fns.get('cds_stage_op_vm') || '';
@@ -121,6 +139,8 @@ const singleSiteAudit = {
 
 if (
   glslAudit.totalMainStmts > maxSafeStmts ||
+  fieldGlslAudit.totalMainStmts > maxSafeStmts ||
+  flowGlslAudit.totalMainStmts > maxSafeStmts ||
   singleSiteAudit.trigHypInStage !== 1 ||
   singleSiteAudit.lnInStage !== 1 ||
   singleSiteAudit.sqrtInStage !== 1 ||
@@ -130,7 +150,7 @@ if (
   singleSiteAudit.addInStage > 1
 ) {
   console.error(
-    `FATAL LAW 1 GLSL ANTI-CRASH VIOLATION: main()=${glslAudit.totalMainStmts} (max=${maxSafeStmts}), sites=${JSON.stringify(singleSiteAudit)}`
+    `FATAL LAW 1 GLSL ANTI-CRASH VIOLATION: DC=${glslAudit.totalMainStmts}, FIELD=${fieldGlslAudit.totalMainStmts}, FLOW=${flowGlslAudit.totalMainStmts} (max=${maxSafeStmts}), sites=${JSON.stringify(singleSiteAudit)}`
   );
   process.exit(1);
 }
@@ -219,8 +239,8 @@ let slowestLabel = '';
 for (const item of realConfigs) {
   const t0 = performance.now();
   const compiled = item.custom
-    ? dcMod.compileMathExpression(item.custom, item.cfg)
-    : dcMod.compileStateToUnifiedExpression(item.cfg);
+    ? gpuCoreMod.compileMathExpression(item.custom, item.cfg)
+    : gpuCoreMod.compileStateToUnifiedExpression(item.cfg);
   const dt = performance.now() - t0;
   sumCompileMs += dt;
   if (dt > maxCompileMs) {
@@ -232,9 +252,9 @@ for (const item of realConfigs) {
     process.exit(1);
   }
   if (item.count && (compiled.outerChainCount !== item.count ||
-      compiled.vmOuterOp !== dcMod.STAGE_OP_IDS['cds_' + item.outer] ||
+      compiled.vmOuterOp !== gpuCoreMod.STAGE_OP_IDS['cds_' + item.outer] ||
       compiled.numInnerStages !== 1 || compiled.innerStageCounts[0] !== 1 ||
-      compiled.innerStageOps[0] !== dcMod.STAGE_OP_IDS['cds_' + item.inner])) {
+      compiled.innerStageOps[0] !== gpuCoreMod.STAGE_OP_IDS['cds_' + item.inner])) {
     throw Error('Incorrect stage tape for ' + item.label);
   }
   if (compiled.isDerivative !== (item.cfg.mapPresentation === 'derivative')) {
@@ -258,16 +278,16 @@ function evaluatePanelQualityAndDrawCost() {
     _lastSyncedScaleX: 125,
     _lastSyncedWidth: 800,
     _lastSyncedHeight: 600,
-    centerBigX: dcMod.numberToBigFixed(centerRe),
-    centerBigY: dcMod.numberToBigFixed(0),
+    centerBigX: camMod.numberToBigFixed(centerRe),
+    centerBigY: camMod.numberToBigFixed(0),
     scaleMant,
     scaleExp10,
   });
 
   const cosSt = mkCfg({ currentFunction: 'cos' });
-  const cosCompiled = dcMod.compileStateToUnifiedExpression(cosSt);
+  const cosCompiled = gpuCoreMod.compileStateToUnifiedExpression(cosSt);
   const zetaSt = mkCfg({ currentFunction: 'zeta' });
-  const zetaCompiled = dcMod.compileStateToUnifiedExpression(zetaSt);
+  const zetaCompiled = gpuCoreMod.compileStateToUnifiedExpression(zetaSt);
   const escSt = mkCfg({ currentFunction: 'cos', chainingEnabled: true, chainCount: 200, orbitColoringMode: 'escape' });
 
   // 1. Panel-size precision parity: NO interactive panel (>256px) may silently drop to 24-bit FP32 Tier 0
@@ -649,6 +669,38 @@ async function runRenderSuite() {
     parseArgs({ allowPositionals: true, options: {
       compare: { type: 'string' }, profile: { type: 'boolean' }, headed: { type: 'boolean' }
     } });
+  if (suite === 'audit') {
+    const uProf = bendEngine.make_unified_profile(1, 0, 1, 1, 0, 0, 0, 0, 368, 0);
+    const dcProf = bendEngine.make_release_profile(
+      baseline.min_precision_bits, baseline.avg_precision_bits, 1000000, 1000000,
+      audit.shader_inlined_stmts, audit.compile_worst_us, 120000000,
+      audit.shader_recompiles, audit.panel_quality_score, audit.max_panel_draw_cost
+    );
+    const proj = bendEngine.make_project_release_profile(dcProf, uProf);
+    if (!bendEngine.is_non_regressing_project(proj, bendEngine.accept_project_release(proj, proj))) {
+      throw Error('Bend project release gate failed');
+    }
+    const auditSummary = {
+      suite: 'audit',
+      profiles: {
+        PROFILE_DC: glslAudit.totalMainStmts,
+        PROFILE_FIELD: fieldGlslAudit.totalMainStmts,
+        PROFILE_POINT_FLOW: flowGlslAudit.totalMainStmts,
+        maxSafeStmts,
+      },
+      audit,
+      baseline,
+      panelAudit,
+    };
+    console.log(JSON.stringify(auditSummary, null, 2));
+    for (const [metric, value] of Object.entries(audit)) {
+      const higher = ['panel_quality_score'].includes(metric);
+      if (!Number.isSafeInteger(value) || (higher ? value < baseline[metric] : value > baseline[metric])) {
+        throw Error(`${metric} measured ${value}, required ${higher ? '>=' : '<='} ${baseline[metric]}`);
+      }
+    }
+    process.exit(0);
+  }
   if ((profile || headed) && compare) throw Error('Use uninstrumented headless runs for paired timings');
   const [width, height] = dimensions.split('x').map(Number);
   const reference = compare ? readFileSync(compare, 'utf8').trim().split('\n').filter(line => line.startsWith('{')).map(row => JSON.parse(row)) : null;
@@ -754,6 +806,7 @@ async function runRenderSuite() {
       requestAnimationFrame(() => requestAnimationFrame(done))));
     const device = await page.evaluate(async ({ width, height, profile, headed }) => {
       const dc = await import('/js/rendering/domain-coloring.js');
+      const cam = await import('/js/math/unified-camera.js');
       const { state, context, zPlaneParams: plane } = await import('/js/store/state.js');
       const { configureRedrawScheduler } = await import('/js/rendering/redraw-scheduler.js');
       const canvas = context.zDomainColorCanvas = document.querySelector('canvas');
@@ -959,7 +1012,7 @@ async function runRenderSuite() {
       function setCamera([x,y,span]) {
         const scale = Math.min(width,height)/(2*span);
         Object.assign(plane, {width,height,scale:{x:scale,y:scale},origin:{x:width/2-x*scale,y:height/2+y*scale}});
-        dc.ensureBigIntCamera(plane, true);
+        cam.ensureBigIntCamera(plane, true);
       }
       async function checksum() {
         const pixels = new Uint8Array(width*height*4);

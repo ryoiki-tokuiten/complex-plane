@@ -1,21 +1,181 @@
 import * as THREE from 'three';
 import { state, context, zPlaneParams } from '../store/state.js';
 import { resolveActiveMap } from '../math/active-map.js';
-import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { parseExpression, validateExpression } from '../math/expression/parser.js';
-import { compileNativeExpressionProgram, nativeMapOptions, renderNativeRealContour } from '../native/complex-engine.js';
-import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
-import { MAX_STATE_ZOOM_LEVEL, MIN_STATE_ZOOM_LEVEL, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR } from '../constants/numerical.js';
+import { validateExpression } from '../math/expression/parser.js';
+import { compileRealPullbackToBytecode } from '../math/expression/gpu-bytecode.js';
+import { GpuFieldEvaluator, evaluateRealPullbackField } from './gpu-math-core.js';
+import { MAX_STATE_ZOOM_LEVEL, MIN_STATE_ZOOM_LEVEL, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR, LIMITS } from '../constants/numerical.js';
 import { REAL_SURFACE_FRAME } from '../constants/surface-rendering.js';
 import { paletteLutFor } from '../constants/surface-palettes.js';
 import { setupVisualParameters } from '../utils/dom-utils.js';
 import { requestUiRedraw } from './redraw-scheduler.js';
 import { clearThreeGroup, createCanvasTextSprite, createThreeSceneHost } from './three-utils.js';
-import { requireVisibleViewport, requireFiniteNumber, requireInteger } from '../utils/numeric-contracts.js';
+import { requireVisibleViewport, requireFiniteNumber } from '../utils/numeric-contracts.js';
 
 const DEFAULT_CAMERA = Object.freeze({ x: 6.0, y: 5.0, z: 8.0 });
 const DEFAULT_FRAME = Object.freeze({ width: 6, depth: 6, yMin: -1.75, yMax: 1.75, floorY: -1.75 });
+const SURF = LIMITS.surface;
+const GPU_REAL_SEGMENTS = 192;
+const GPU_REAL_STRIDE = GPU_REAL_SEGMENTS + 1;
 const rendererByContainer = new WeakMap();
+
+const GPU_SURFACE_VS = `
+in vec2 a_gridIJ;
+
+uniform sampler2D u_fieldReTex;
+uniform sampler2D u_fieldImTex;
+uniform ivec2 u_gridSize;
+uniform int u_component;
+uniform float u_heightMul;
+uniform float u_gridStep;
+uniform float u_halfSize;
+uniform float u_wireOffset;
+
+out vec2 v_complexVal;
+out float v_scalarVal;
+out float v_heightY;
+out float v_valid;
+out vec3 v_viewNormal;
+out vec3 v_worldPos;
+
+float extractScalar(vec2 w, int comp) {
+    if (comp == 0) return w.x;
+    if (comp == 1) return w.y;
+    return length(w);
+}
+
+bool isFiniteVec2(vec2 w) {
+    return !isnan(w.x) && !isnan(w.y) && !isinf(w.x) && !isinf(w.y);
+}
+
+void main() {
+    ivec2 ij = ivec2(a_gridIJ + 0.5);
+    vec2 w = vec2(
+        texelFetch(u_fieldReTex, ij, 0).x,
+        texelFetch(u_fieldImTex, ij, 0).x
+    );
+    bool ok = isFiniteVec2(w);
+    float val = ok ? extractScalar(w, u_component) : 0.0;
+    ok = ok && !isnan(val) && !isinf(val);
+
+    float y = ok ? clamp(val * u_heightMul, -18.0, 18.0) : 0.0;
+    float x = a_gridIJ.x * u_gridStep - u_halfSize;
+    float z = a_gridIJ.y * u_gridStep - u_halfSize;
+
+    // Central-difference smooth normal directly on GPU
+    ivec2 maxIJ = u_gridSize - ivec2(1);
+    ivec2 ijL = ivec2(max(ij.x - 1, 0), ij.y);
+    ivec2 ijR = ivec2(min(ij.x + 1, maxIJ.x), ij.y);
+    ivec2 ijD = ivec2(ij.x, max(ij.y - 1, 0));
+    ivec2 ijU = ivec2(ij.x, min(ij.y + 1, maxIJ.y));
+
+    vec2 wL = vec2(texelFetch(u_fieldReTex, ijL, 0).x, texelFetch(u_fieldImTex, ijL, 0).x);
+    vec2 wR = vec2(texelFetch(u_fieldReTex, ijR, 0).x, texelFetch(u_fieldImTex, ijR, 0).x);
+    vec2 wD = vec2(texelFetch(u_fieldReTex, ijD, 0).x, texelFetch(u_fieldImTex, ijD, 0).x);
+    vec2 wU = vec2(texelFetch(u_fieldReTex, ijU, 0).x, texelFetch(u_fieldImTex, ijU, 0).x);
+
+    bool okL = isFiniteVec2(wL), okR = isFiniteVec2(wR), okD = isFiniteVec2(wD), okU = isFiniteVec2(wU);
+    float yL = okL ? clamp(extractScalar(wL, u_component) * u_heightMul, -18.0, 18.0) : y;
+    float yR = okR ? clamp(extractScalar(wR, u_component) * u_heightMul, -18.0, 18.0) : y;
+    float yD = okD ? clamp(extractScalar(wD, u_component) * u_heightMul, -18.0, 18.0) : y;
+    float yU = okU ? clamp(extractScalar(wU, u_component) * u_heightMul, -18.0, 18.0) : y;
+
+    float dxSpan = float((okR ? ijR.x : ij.x) - (okL ? ijL.x : ij.x)) * u_gridStep;
+    float dzSpan = float((okU ? ijU.y : ij.y) - (okD ? ijD.y : ij.y)) * u_gridStep;
+    float nx = dxSpan > 1e-6 ? -(yR - yL) / dxSpan : 0.0;
+    float nz = dzSpan > 1e-6 ? -(yU - yD) / dzSpan : 0.0;
+    vec3 objNormal = normalize(vec3(nx, 1.0, nz));
+
+    // Cut extreme vertical spikes/poles cleanly
+    float maxJump = max(max(abs(yR - y), abs(yL - y)), max(abs(yU - y), abs(yD - y)));
+    v_valid = (ok && maxJump < 12.0) ? 1.0 : 0.0;
+    v_complexVal = w;
+    v_scalarVal = val;
+    v_heightY = y;
+    v_viewNormal = normalize(normalMatrix * objNormal);
+
+    vec3 displaced = vec3(x, y + u_wireOffset, z);
+    vec4 worldPos = modelMatrix * vec4(displaced, 1.0);
+    v_worldPos = worldPos.xyz;
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+}
+`;
+
+const GPU_SURFACE_FS = `
+uniform sampler2D u_paletteLutTex;
+uniform int u_phaseColor;
+uniform int u_component;
+uniform float u_contoursEnabled;
+uniform float u_contourInterval;
+uniform float u_contourThickness;
+uniform int u_isWireframe;
+
+in vec2 v_complexVal;
+in float v_scalarVal;
+in float v_heightY;
+in float v_valid;
+in vec3 v_viewNormal;
+in vec3 v_worldPos;
+
+out vec4 fragColor;
+
+void main() {
+    if (v_valid < 0.5) discard;
+    if (u_isWireframe == 1) {
+        fragColor = vec4(0.957, 0.973, 1.0, 0.05);
+        return;
+    }
+
+    float ratio;
+    if (u_phaseColor == 1) {
+        ratio = fract((atan(v_complexVal.y, v_complexVal.x) + 3.141592653589793) / 6.283185307179586);
+    } else if (u_component == 2) {
+        ratio = clamp(v_heightY / (1.75 + abs(v_heightY) * 0.35), 0.0, 1.0);
+    } else {
+        ratio = clamp(0.5 + 0.5 * (v_heightY / (1.75 + abs(v_heightY) * 0.35)), 0.0, 1.0);
+    }
+    vec3 baseCol = texture(u_paletteLutTex, vec2(ratio, 0.5)).rgb;
+
+    vec3 N = normalize(v_viewNormal);
+    if (!gl_FrontFacing) N = -N;
+    vec3 V = vec3(0.0, 0.0, 1.0);
+
+    vec3 Lkey = normalize(vec3(0.42, 0.80, 0.44));
+    vec3 Lfill = normalize(vec3(-0.62, 0.55, 0.55));
+    vec3 Lrim = normalize(vec3(-0.60, 0.40, -0.68));
+
+    float diffKey = max(dot(N, Lkey), 0.0);
+    float diffFill = max(dot(N, Lfill), 0.0);
+    float diffRim = max(dot(N, Lrim), 0.0);
+    float hemi = 0.5 + 0.5 * N.y;
+
+    vec3 Hkey = normalize(Lkey + V);
+    float specBase = pow(max(dot(N, Hkey), 0.0), 42.0);
+    float specClearcoat = pow(max(dot(N, Hkey), 0.0), 128.0);
+    float fresnel = pow(1.0 - clamp(abs(N.z), 0.0, 1.0), 2.6);
+
+    vec3 lit = baseCol * (0.28 + 0.34 * hemi + 0.72 * diffKey + 0.22 * diffFill)
+        + vec3(0.95, 0.97, 1.0) * (0.24 * specBase + 0.32 * specClearcoat)
+        + vec3(0.38, 0.65, 0.98) * (0.18 * diffRim)
+        + vec3(0.08, 0.13, 0.20) * fresnel;
+
+    if (u_contoursEnabled > 0.5) {
+        float valDeriv = length(vec2(dFdx(v_scalarVal), dFdy(v_scalarVal)));
+        if (valDeriv > 1.0e-6) {
+            float safeInterval = max(u_contourInterval, 1.0e-6);
+            float contourCoord = v_scalarVal / safeInterval;
+            float distToContour = abs(contourCoord - floor(contourCoord + 0.5)) * safeInterval;
+            float pixelDist = distToContour / valDeriv;
+            float lineIntensity = 1.0 - smoothstep(max(0.0, u_contourThickness - 0.5), u_contourThickness + 0.5, pixelDist);
+            float contourLum = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+            vec3 contourInk = contourLum < 0.45 ? vec3(0.965, 0.976, 1.0) : vec3(0.025, 0.030, 0.055);
+            lit = mix(lit, contourInk, lineIntensity * 0.88);
+        }
+    }
+
+    fragColor = vec4(lit, 0.975);
+}
+`;
 
 export function applySurfaceCoordinateZoom(event, currentZoom, updateZoom) {
     event.preventDefault();
@@ -43,6 +203,42 @@ function assertTyped(value, Type, label) {
     return value;
 }
 
+function createStaticGridGeometry(segments) {
+    const stride = segments + 1;
+    const vCount = stride * stride;
+    const positions = new Float32Array(vCount * 3);
+    const gridIJ = new Float32Array(vCount * 2);
+    const step = SURF.size / segments;
+    for (let row = 0; row < stride; row++) {
+        for (let col = 0; col < stride; col++) {
+            const idx = row * stride + col;
+            positions[idx * 3] = col * step - SURF.half;
+            positions[idx * 3 + 1] = 0;
+            positions[idx * 3 + 2] = row * step - SURF.half;
+            gridIJ[idx * 2] = col;
+            gridIJ[idx * 2 + 1] = row;
+        }
+    }
+    const indices = new Uint32Array(segments * segments * 6);
+    let ptr = 0;
+    for (let row = 0; row < segments; row++) {
+        for (let col = 0; col < segments; col++) {
+            const a = row * stride + col;
+            const b = a + 1;
+            const c = a + stride;
+            const d = c + 1;
+            indices[ptr++] = a; indices[ptr++] = c; indices[ptr++] = b;
+            indices[ptr++] = b; indices[ptr++] = c; indices[ptr++] = d;
+        }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('a_gridIJ', new THREE.BufferAttribute(gridIJ, 2));
+    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 24);
+    return geometry;
+}
+
 class SurfaceMeshStore {
     constructor() {
         this.contourUniforms = {
@@ -58,6 +254,74 @@ class SurfaceMeshStore {
         this.mesh.castShadow = true;
         this.mesh.receiveShadow = true;
         this.wireframe.renderOrder = 2;
+
+        // GPU-field surface path (for Real Plots 3D via GpuFieldEvaluator)
+        this.reExtTex = new THREE.ExternalTexture(null);
+        this.reExtTex.minFilter = THREE.NearestFilter;
+        this.reExtTex.magFilter = THREE.NearestFilter;
+        this.reExtTex.generateMipmaps = false;
+        this.imExtTex = new THREE.ExternalTexture(null);
+        this.imExtTex.minFilter = THREE.NearestFilter;
+        this.imExtTex.magFilter = THREE.NearestFilter;
+        this.imExtTex.generateMipmaps = false;
+
+        this.paletteData = new Uint8Array(256 * 4);
+        this.paletteTex = new THREE.DataTexture(this.paletteData, 256, 1, THREE.RGBAFormat);
+        this.paletteTex.minFilter = THREE.LinearFilter;
+        this.paletteTex.magFilter = THREE.LinearFilter;
+        this.paletteTex.wrapS = THREE.ClampToEdgeWrapping;
+        this.paletteTex.wrapT = THREE.ClampToEdgeWrapping;
+        this.paletteTex.colorSpace = THREE.NoColorSpace;
+        this.lastPaletteKey = '';
+
+        this.gpuUniforms = {
+            u_fieldReTex: { value: this.reExtTex },
+            u_fieldImTex: { value: this.imExtTex },
+            u_paletteLutTex: { value: this.paletteTex },
+            u_gridSize: { value: new THREE.Vector2(GPU_REAL_STRIDE, GPU_REAL_STRIDE) },
+            u_component: { value: 0 },
+            u_heightMul: { value: SURF.heightHalf / SURF.clamp },
+            u_gridStep: { value: SURF.size / GPU_REAL_SEGMENTS },
+            u_halfSize: { value: SURF.half },
+            u_wireOffset: { value: 0.0 },
+            u_phaseColor: { value: 0 },
+            u_contoursEnabled: { value: 0.0 },
+            u_contourInterval: { value: 2.0 },
+            u_contourThickness: { value: 0.5 },
+            u_isWireframe: { value: 0 }
+        };
+        this.gpuGeometry = createStaticGridGeometry(GPU_REAL_SEGMENTS);
+        this.gpuMaterial = new THREE.ShaderMaterial({
+            glslVersion: THREE.GLSL3,
+            vertexShader: GPU_SURFACE_VS,
+            fragmentShader: GPU_SURFACE_FS,
+            uniforms: this.gpuUniforms,
+            side: THREE.DoubleSide,
+            transparent: true,
+            depthWrite: true
+        });
+        this.gpuWireUniforms = {
+            ...this.gpuUniforms,
+            u_wireOffset: { value: 0.002 },
+            u_isWireframe: { value: 1 }
+        };
+        this.gpuWireMaterial = new THREE.ShaderMaterial({
+            glslVersion: THREE.GLSL3,
+            vertexShader: GPU_SURFACE_VS,
+            fragmentShader: GPU_SURFACE_FS,
+            uniforms: this.gpuWireUniforms,
+            side: THREE.DoubleSide,
+            transparent: true,
+            depthWrite: false,
+            wireframe: true
+        });
+        this.gpuMesh = new THREE.Mesh(this.gpuGeometry, this.gpuMaterial);
+        this.gpuMesh.frustumCulled = false;
+        this.gpuMesh.visible = false;
+        this.gpuWireframe = new THREE.Mesh(this.gpuGeometry, this.gpuWireMaterial);
+        this.gpuWireframe.frustumCulled = false;
+        this.gpuWireframe.renderOrder = 2;
+        this.gpuWireframe.visible = false;
     }
 
     #createSurfaceMaterial() {
@@ -94,7 +358,15 @@ class SurfaceMeshStore {
         return material;
     }
 
+    setMode(isGpu) {
+        this.mesh.visible = !isGpu;
+        this.wireframe.visible = !isGpu;
+        this.gpuMesh.visible = isGpu;
+        this.gpuWireframe.visible = isGpu;
+    }
+
     setData(data) {
+        this.setMode(false);
         const positions = assertTyped(data.positions, Float32Array, 'Surface positions');
         const normals = assertTyped(data.normals, Float32Array, 'Surface normals');
         const colors = assertTyped(data.colors, Float32Array, 'Surface colors');
@@ -117,19 +389,53 @@ class SurfaceMeshStore {
         this.wireframe.geometry = geometry;
     }
 
+    setGpuField({ reTex, imTex, component, heightScale, phaseColor, paletteName, brightness, contrast, saturation }) {
+        this.setMode(true);
+        this.reExtTex.sourceTexture = reTex;
+        this.imExtTex.sourceTexture = imTex;
+
+        const palKey = `${paletteName}|${brightness}|${contrast}|${saturation}`;
+        if (this.lastPaletteKey !== palKey) {
+            const lut = paletteLutFor(paletteName, { brightness, contrast, saturation });
+            for (let i = 0; i < 256; i++) {
+                this.paletteData[i * 4] = Math.round(Math.max(0, Math.min(1, lut[i * 3] ?? 0)) * 255);
+                this.paletteData[i * 4 + 1] = Math.round(Math.max(0, Math.min(1, lut[i * 3 + 1] ?? 0)) * 255);
+                this.paletteData[i * 4 + 2] = Math.round(Math.max(0, Math.min(1, lut[i * 3 + 2] ?? 0)) * 255);
+                this.paletteData[i * 4 + 3] = 255;
+            }
+            this.paletteTex.needsUpdate = true;
+            this.lastPaletteKey = palKey;
+        }
+
+        const hMul = (SURF.heightHalf * Math.max(0.05, Number(heightScale) || 1)) / SURF.clamp;
+        this.gpuUniforms.u_component.value = component;
+        this.gpuUniforms.u_heightMul.value = hMul;
+        this.gpuUniforms.u_phaseColor.value = phaseColor ? 1 : 0;
+    }
+
     setContours({ enabled, interval, thickness }) {
         const iv = requireFiniteNumber(interval, 'Surface contour interval');
         const th = requireFiniteNumber(thickness, 'Surface contour thickness');
         if (iv <= 0 || th <= 0) throw new Error('Surface contour interval and thickness must be positive.');
-        this.contourUniforms.uContoursEnabled.value = enabled ? 1.0 : 0.0;
+        const en = enabled ? 1.0 : 0.0;
+        this.contourUniforms.uContoursEnabled.value = en;
         this.contourUniforms.uContourInterval.value = iv;
         this.contourUniforms.uContourThickness.value = th;
+        this.gpuUniforms.u_contoursEnabled.value = en;
+        this.gpuUniforms.u_contourInterval.value = iv;
+        this.gpuUniforms.u_contourThickness.value = th;
     }
 
     dispose() {
         this.geometry?.dispose?.();
         this.material.dispose?.();
         this.wireMaterial.dispose?.();
+        this.gpuGeometry?.dispose?.();
+        this.gpuMaterial?.dispose?.();
+        this.gpuWireMaterial?.dispose?.();
+        this.paletteTex?.dispose?.();
+        this.reExtTex?.dispose?.();
+        this.imExtTex?.dispose?.();
     }
 }
 
@@ -163,7 +469,15 @@ class ScalarSurfaceRenderer {
         this.overlayGroup = new THREE.Group();
         this.scene.add(this.surfaceGroup, this.frameGroup, this.overlayGroup);
         this.surfaceStore = new SurfaceMeshStore();
-        this.surfaceGroup.add(this.surfaceStore.mesh, this.surfaceStore.wireframe);
+        this.surfaceGroup.add(
+            this.surfaceStore.mesh,
+            this.surfaceStore.wireframe,
+            this.surfaceStore.gpuMesh,
+            this.surfaceStore.gpuWireframe
+        );
+        this.fieldEvaluator = null;
+        this.lastFieldEvalKey = '';
+        this.lastFieldResult = null;
         this.frameKey = '';
         this.overlayKey = '';
         this.geometryKey = null;
@@ -171,6 +485,13 @@ class ScalarSurfaceRenderer {
         this.#addLights();
         this.resize();
         this.render();
+    }
+
+    #getFieldEvaluator() {
+        if (!this.fieldEvaluator) {
+            this.fieldEvaluator = new GpuFieldEvaluator(this.renderer.getContext());
+        }
+        return this.fieldEvaluator;
     }
 
     #addLights() {
@@ -320,14 +641,47 @@ class ScalarSurfaceRenderer {
     }
 
     update(view) {
-        if (!view || typeof view.buildGeometry !== 'function') throw new Error('Scalar surface views require a geometry builder.');
-        if (view.geometryKey !== this.geometryKey) {
+        if (!view || (!view.gpuField && typeof view.buildGeometry !== 'function')) {
+            throw new Error('Scalar surface views require either a GPU field descriptor or a geometry builder.');
+        }
+
+        if (view.gpuField) {
+            const gf = view.gpuField;
+            if (gf.fieldKey !== this.lastFieldEvalKey || !this.lastFieldResult) {
+                const evaluator = this.#getFieldEvaluator();
+                this.lastFieldResult = evaluateRealPullbackField(evaluator, {
+                    width: GPU_REAL_STRIDE,
+                    height: GPU_REAL_STRIDE,
+                    uExpr: gf.uExpr,
+                    vExpr: gf.vExpr,
+                    runtimeState: gf.runtimeState,
+                    planeParams: gf.planeParams,
+                    gridMode: 1,
+                    allowFastTier0: true
+                });
+                this.renderer.resetState();
+                this.lastFieldEvalKey = gf.fieldKey;
+            }
+            this.surfaceStore.setGpuField({
+                reTex: this.lastFieldResult.reTex,
+                imTex: this.lastFieldResult.imTex,
+                component: gf.component,
+                heightScale: gf.heightScale,
+                phaseColor: gf.phaseColor,
+                paletteName: gf.paletteName,
+                brightness: gf.brightness,
+                contrast: gf.contrast,
+                saturation: gf.saturation
+            });
+            this.geometryKey = view.geometryKey;
+        } else if (view.geometryKey !== this.geometryKey) {
             const geom = view.buildGeometry();
             if (geom) {
                 this.surfaceStore.setData(geom);
                 this.geometryKey = view.geometryKey;
             }
         }
+
         if (view.frameKey !== this.frameKey) {
             this.#buildFrame(view.frame);
             this.frameKey = view.frameKey;
@@ -356,6 +710,8 @@ class ScalarSurfaceRenderer {
 
     dispose() {
         if (this.coordinateWheelHandler) this.renderer.domElement.removeEventListener('wheel', this.coordinateWheelHandler);
+        this.fieldEvaluator?.dispose?.();
+        this.fieldEvaluator = null;
         this.surfaceStore.dispose();
         this.disposeSceneHost();
     }
@@ -399,86 +755,68 @@ export function validateRealPlotExpression(expression) {
         for (const fn of dependencies.functions) {
             if (DISALLOWED_REAL_FUNCS.has(fn)) return `Function "${fn}" is not allowed`;
         }
-        compileNativeExpressionProgram(ast, ['x', 'y']);
+        compileRealPullbackToBytecode(ast, null, null, { includeActiveFunction: false });
         return null;
     } catch (error) {
         return error instanceof Error ? error.message : 'Invalid expression';
     }
 }
 
-function realPlotSurfaceKey() {
+function realPlotFieldKey() {
     requireVisibleViewport(zPlaneParams, 'Real-plot viewport');
+    const p = zPlaneParams.preciseViewport;
     return [
-        resolveActiveMap().signature, state.realPlotsInputExpr, state.realPlotsImagExpr,
-        state.realPlotsOutputComponent, state.surfacePalette, state.realPlotsBrightness ?? 0.5,
-        state.realPlotsContrast ?? 1.0, state.realPlotsSaturation ?? 1.0, state.realPlotsColorMode,
-        state.realPlotsHeightScale, ...zPlaneParams.currentVisXRange, ...zPlaneParams.currentVisYRange
+        resolveActiveMap().signature,
+        state.realPlotsInputExpr,
+        state.realPlotsImagExpr,
+        p?.centerRe ?? zPlaneParams.currentVisXRange[0],
+        p?.centerIm ?? zPlaneParams.currentVisYRange[0],
+        p?.zoomPower ?? zPlaneParams.currentVisXRange[1],
+        p?.precisionBits ?? zPlaneParams.currentVisYRange[1],
+        zPlaneParams.width,
+        zPlaneParams.height
     ].join('|');
 }
 
-function resolveRealPlotDefinition(options) {
-    const inputExpr = options.inputExpr ?? state.realPlotsInputExpr;
-    const imagExpr = options.imagExpr ?? state.realPlotsImagExpr;
-    const baseMapOptions = options.mapOptions?.functionKey
-        ? nativeMapOptions(state, options.mapOptions)
-        : nativeOptionsForActiveMap(resolveActiveMap());
-    return {
-        mapOptions: options.mapOptions && !options.mapOptions.functionKey
-            ? { ...baseMapOptions, ...options.mapOptions }
-            : baseMapOptions,
-        xRange: options.xRange ?? zPlaneParams.currentVisXRange,
-        yRange: options.yRange ?? zPlaneParams.currentVisYRange,
-        inputUProgram: compileNativeExpressionProgram(parseExpression(String(inputExpr)), ['x', 'y']),
-        inputVProgram: compileNativeExpressionProgram(parseExpression(String(imagExpr)), ['x', 'y']),
-        component: componentMeta(options.outputComponent ?? state.realPlotsOutputComponent).mode,
-        palette: paletteLutFor(options.palette ?? state.surfacePalette, {
-            brightness: options.brightness ?? state.realPlotsBrightness ?? 0.5,
-            contrast: options.contrast ?? state.realPlotsContrast ?? 1.0,
-            saturation: options.saturation ?? state.realPlotsSaturation ?? 1.0
-        })
-    };
-}
-
-export function resolveRealPlotContourOptions(options = {}) {
-    const contourInterval = requireFiniteNumber(options.contourInterval ?? state.contourInterval, 'Real-plot contour interval');
-    const contourThickness = requireFiniteNumber(options.contourThickness ?? state.contourThickness, 'Real-plot contour thickness');
-    if (contourInterval <= 0 || contourThickness <= 0) throw new Error('Real-plot contour interval and thickness must be positive.');
-    const width = requireInteger(options.width, 'Real-plot contour width');
-    const height = requireInteger(options.height, 'Real-plot contour height');
-    const contoursEnabled = options.contoursEnabled ?? state.contoursEnabled;
-    const args = {
-        ...(options.scalarGrid ? {} : resolveRealPlotDefinition(options)),
-        scalarGrid: options.scalarGrid,
-        width, height, contoursEnabled, contourInterval, contourThickness
-    };
-    const key = `real|${realPlotSurfaceKey()}|${width}x${height}|${contoursEnabled}|${contourInterval}|${contourThickness}`;
-    return { key, args };
-}
-
-export function renderRealPlotContour(options = {}) {
-    return renderNativeRealContour(resolveRealPlotContourOptions(options).args);
+function realPlotSurfaceKey(fieldKey) {
+    return [
+        fieldKey,
+        state.realPlotsOutputComponent,
+        state.surfacePalette,
+        state.realPlotsBrightness ?? 0.5,
+        state.realPlotsContrast ?? 1.0,
+        state.realPlotsSaturation ?? 1.0,
+        state.realPlotsColorMode,
+        state.realPlotsHeightScale
+    ].join('|');
 }
 
 export function drawRealPlot() {
     const container = context.controls.realPlots3DContainer;
     if (!container) return;
     const xRange = [...zPlaneParams.currentVisXRange], yRange = [...zPlaneParams.currentVisYRange];
-    const yLabel = componentMeta(state.realPlotsOutputComponent).label;
-    const geomKey = realPlotSurfaceKey();
+    const meta = componentMeta(state.realPlotsOutputComponent);
+    const fieldKey = realPlotFieldKey();
+    const geomKey = realPlotSurfaceKey(fieldKey);
+
     drawScalarSurface(container, {
         geometryKey: geomKey,
-        buildGeometry: () => {
-            const res = queryComputeChannel('real-3d', geomKey, 'buildNativeRealSurface', [{
-                ...resolveRealPlotDefinition({}), segments: 192,
-                heightScale: state.realPlotsHeightScale,
-                phaseColor: state.realPlotsColorMode === 'phase',
-                valuesOnly: false
-            }]);
-            if (!res.ready || !res.value) return null;
-            return res.value.positions ? { ...res.value, contourValues: res.value.rawValues } : res.value;
+        gpuField: {
+            fieldKey,
+            uExpr: state.realPlotsInputExpr ?? 'x',
+            vExpr: state.realPlotsImagExpr ?? 'y',
+            runtimeState: state,
+            planeParams: zPlaneParams,
+            component: meta.mode,
+            heightScale: state.realPlotsHeightScale,
+            phaseColor: state.realPlotsColorMode === 'phase',
+            paletteName: state.surfacePalette,
+            brightness: state.realPlotsBrightness ?? 0.5,
+            contrast: state.realPlotsContrast ?? 1.0,
+            saturation: state.realPlotsSaturation ?? 1.0
         },
-        frameKey: [yLabel, ...xRange, ...yRange].join('|'),
-        frame: { ...REAL_SURFACE_FRAME, axisLabels: { x: 'x', z: 'y', y: yLabel }, coordinateBounds: { xRange, zRange: yRange } },
+        frameKey: [meta.label, ...xRange, ...yRange].join('|'),
+        frame: { ...REAL_SURFACE_FRAME, axisLabels: { x: 'x', z: 'y', y: meta.label }, coordinateBounds: { xRange, zRange: yRange } },
         overlaysKey: '', overlays: [],
         contours: { enabled: state.contoursEnabled, interval: state.contourInterval, thickness: state.contourThickness }
     }, {
@@ -491,6 +829,5 @@ export function drawRealPlot() {
 }
 
 export function disposeRealPlotsRenderer() {
-    cancelComputeChannel('real-3d');
     disposeScalarSurface(context.controls.realPlots3DContainer);
 }

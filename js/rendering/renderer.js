@@ -289,7 +289,6 @@ function drawZPlane2DOverlay(zCtx, zDom, activeZParams, map, timestamp) {
         else if (flowActive) { invalidateCache(zPlanarInputCache); zFlowCacheKey(map); }
         else { invalidateCache(zFlowCache); planarCacheKey(false, activeZParams, map); }
         if (state.conformalGridEnabled) getConformalIndicatrixData(map);
-        if (!state.particleAnimationEnabled || state.navigationModeEnabled) runtime.particlesLastUpdateTime = null;
         return;
     }
 
@@ -337,8 +336,9 @@ function drawZPlane2DOverlay(zCtx, zDom, activeZParams, map, timestamp) {
     if (state.preimageExplorerEnabled && state.preimageRoots.length) drawPreimageMarkers(zCtx, activeZParams, state.preimageRoots);
     if (state.taylorSeriesCanvasClickCenterEnabled || state.canvasClickPickerTarget) drawTaylorPickerReticle(zCtx, activeZParams, true);
 
-    if (!state.particleAnimationEnabled || state.navigationModeEnabled) runtime.particlesLastUpdateTime = null;
-    else updateAndDrawParticles(zCtx, activeZParams, state, map, timestamp);
+    if (state.particleAnimationEnabled && !state.navigationModeEnabled) {
+        updateAndDrawParticles(zCtx, activeZParams, state, map, timestamp);
+    }
 }
 
 setDomainPresentedListener(timestamp => {
@@ -459,15 +459,6 @@ export function drawWPlaneContent(options = {}) {
 
         if (state.riemannSurfaceEnabled) {
             stopThree();
-            if (params.preciseViewport) {
-                hideRiemannSurface(canvas);
-                fillBackground(ctx, params);
-                withSavedContext(ctx, () => {
-                    ctx.fillStyle = getCanvasTextColor(); ctx.font = '13px sans-serif'; ctx.textAlign = 'center';
-                    ctx.fillText('Riemann surface is unavailable beyond GPU precision.', params.width * 0.5, 28);
-                });
-                return;
-            }
             if (options.renderRiemannSurface !== false) {
                 const stage = state.chainingEnabled ? effectiveCount : 1;
                 context.riemannSurfaceContourPipeline = { stage, map };

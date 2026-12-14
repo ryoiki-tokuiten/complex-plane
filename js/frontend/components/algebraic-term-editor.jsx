@@ -22,7 +22,7 @@ const SYMBOLS = new Map([
 let builderChangeListener = null;
 export function setBuilderChangeListener(fn) { builderChangeListener = typeof fn === 'function' ? fn : null; }
 
-export const createAlgebraicFactor = (func = 'cos') => ({
+const createAlgebraicFactor = (func = 'cos') => ({
     func, chainedFunc: 'none', power: 1, reciprocal: false, log: false, exp: false
 });
 

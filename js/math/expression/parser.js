@@ -1,7 +1,7 @@
 const TOKEN = Object.freeze({ NUMBER: 'number', IDENTIFIER: 'identifier', OPERATOR: 'operator', PUNCTUATION: 'punctuation', EOF: 'eof' });
 
 export const EXPRESSION_LIMITS = Object.freeze({
-    sourceLength: 2048, tokenCount: 768, nodeCount: 512, depth: 64, identifierLength: 64, functionArguments: 32
+    sourceLength: 8192, tokenCount: 4096, nodeCount: 4096, depth: 1024, identifierLength: 64, functionArguments: 32
 });
 
 export const FUNCTION_ARITY = Object.freeze({

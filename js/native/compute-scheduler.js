@@ -1,6 +1,7 @@
 import { runNativeTask } from './worker-tasks.js';
 import { requestUiRedraw } from '../rendering/redraw-scheduler.js';
 import { LIMITS } from '../constants/numerical.js';
+import bendEngine from '../rendering/bend_engine.mjs';
 
 const { preemptGraceMs: PREEMPT_GRACE_MS, maxChannelCache: MAX_CHANNEL_CACHE } = LIMITS.scheduler;
 const channels = new Map();
@@ -24,12 +25,19 @@ class ComputeChannel {
         this.inFlightKey = null;
         this.inFlightGen = 0;
         this.inFlightOnReady = null;
-        this.generation = 0;
+        this.bendState = bendEngine.worker_ch_start();
+        this.generation = Number(this.bendState.gen);
         this.consecutiveErrors = 0;
         this.pending = null;
         this.preemptTimer = null;
         this.busy = false;
         this.workerReady = false;
+    }
+
+    #stepBend(ev) {
+        this.bendState = bendEngine.worker_ch_step(this.bendState, ev);
+        this.generation = Number(this.bendState.gen);
+        return this.bendState;
     }
 
     #syncBusy() {
@@ -67,6 +75,8 @@ class ComputeChannel {
             const completedKey = this.inFlightKey;
             const completedGen = this.inFlightGen;
             const onReady = this.inFlightOnReady;
+            const accepted = Boolean(bendEngine.worker_ch_accepts_completion(this.bendState, completedGen));
+            this.#stepBend(bendEngine.w_ev_complete(completedGen));
             this.inFlightId = 0;
             this.inFlightKey = null;
             this.inFlightOnReady = null;
@@ -74,7 +84,7 @@ class ComputeChannel {
 
             if (error) {
                 console.error(`[compute:${this.name}]`, error);
-            } else if (completedGen === this.generation) {
+            } else if (accepted) {
                 this.consecutiveErrors = 0;
                 this.#remember(completedKey, result);
                 if (typeof onReady === 'function') onReady(result, completedKey);
@@ -87,6 +97,7 @@ class ComputeChannel {
             console.error(`[compute:${this.name}] worker error:`, err?.message || err);
             this.consecutiveErrors++;
             this.#terminateWorker();
+            this.#stepBend(bendEngine.w_ev_preempt());
             if (this.pending && this.consecutiveErrors < 3) this.#dispatchNext();
             else this.pending = null;
             this.#syncBusy();
@@ -116,7 +127,7 @@ class ComputeChannel {
         const id = nextJobId++;
         this.inFlightId = id;
         this.inFlightKey = job.key;
-        this.inFlightGen = this.generation;
+        this.inFlightGen = job.gen;
         this.inFlightOnReady = job.onReady;
         worker.postMessage({ id, method: job.method, args: job.args });
     }
@@ -127,6 +138,7 @@ class ComputeChannel {
             this.preemptTimer = null;
             if (this.pending && this.inFlightId && this.pending.key !== this.inFlightKey) {
                 this.#terminateWorker();
+                this.#stepBend(bendEngine.w_ev_preempt());
                 this.#dispatchNext();
                 this.#syncBusy();
             }
@@ -135,6 +147,7 @@ class ComputeChannel {
 
     query(key, method, args, onReady = requestUiRedraw) {
         if (this.cache.has(key)) {
+            this.#stepBend(bendEngine.w_ev_cache_hit());
             const cached = this.cache.get(key);
             this.#remember(key, cached);
             this.pending = null;
@@ -143,18 +156,21 @@ class ComputeChannel {
             return { ready: true, value: cached, stale: false, pending: false };
         }
         if (!hasWorkers()) {
+            this.#stepBend(bendEngine.w_ev_cache_hit());
             const value = runNativeTask(method, args);
             this.#remember(key, value);
             return { ready: true, value, stale: false, pending: false };
         }
-        if (this.inFlightKey === key) {
+        if (this.inFlightKey === key && this.inFlightGen === this.generation) {
             this.pending = null;
             this.#clearPreempt();
             this.inFlightOnReady = onReady;
             this.#syncBusy();
             return { ready: false, value: this.lastValue, stale: true, pending: true };
         }
-        this.pending = { key, method, args, onReady };
+        this.#stepBend(bendEngine.w_ev_query_new());
+        const gen = this.generation;
+        this.pending = { key, method, args, onReady, gen };
         if (!this.inFlightId) this.#dispatchNext();
         else this.#schedulePreempt();
         this.#syncBusy();
@@ -162,6 +178,7 @@ class ComputeChannel {
     }
 
     cancel() {
+        this.#stepBend(bendEngine.w_ev_cancel());
         this.pending = null;
         this.#terminateWorker();
         this.#syncBusy();

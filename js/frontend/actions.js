@@ -13,7 +13,7 @@ import {
 import { updatePlaneViewportRanges, mapCanvasToWorldCoords, setPlaneViewport } from '../utils/canvas-utils.js';
 import { requireFiniteComplex, requireFiniteNumber } from '../utils/numeric-contracts.js';
 import { requestDomainRedraw as scheduleDomainRedraw, requestUiRedraw } from '../rendering/redraw-scheduler.js';
-import { bigFixedToNumber, ensureBigIntCamera, numberToBigFixed } from '../rendering/domain-coloring.js';
+import { bigFixedToNumber, ensureBigIntCamera, numberToBigFixed } from '../math/unified-camera.js';
 import { setLaplaceSurfaceViewport, updateLaplaceEvaluationPoint, updateLaplaceTransform } from '../analysis/laplace-transform.js';
 import { ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR, MIN_STATE_ZOOM_LEVEL, MAX_STATE_ZOOM_LEVEL } from '../constants/numerical.js';
 import { ORBIT_COLORING_MODES, normalizeOrbitColoringMode } from '../constants/rendering.js';
@@ -478,7 +478,7 @@ function getBaseBranchArg(pt, cutAngle) {
 function evalSheetAsync(fnKey, pt, sheet, onDone) {
     const count = getEffectiveChainCount(state);
     const map = nativeMapOptions(state, { functionKey: fnKey, chainingEnabled: state.chainingEnabled, chainCount: count });
-    const key = `${fnKey}|${state.chainingEnabled}|${count}|${pt.re}|${pt.im}|${sheet}`;
+    const key = `${JSON.stringify(map)}|${pt.re}|${pt.im}|${sheet}`;
     const res = queryComputeChannel('continuation-sheet', key, 'evaluateNativeSheets', [map, [pt], [sheet]], {
         onReady: val => onDone(val?.valid?.[0] ? val.values[0] : { re: NaN, im: NaN })
     });
@@ -838,7 +838,7 @@ export function createFrontendActions() {
     document.addEventListener('keyup', e => setNavigationKey(e, false));
     window.addEventListener('blur', () => { runtime.navigation.keys = {}; stopNavigationLoop(); });
 
-    bindSlider('particleDensitySlider', 'particleDensity', parseInt10, () => { runtime.particles.length = 0; requestUiRedraw(); });
+    bindSlider('particleDensitySlider', 'particleDensity', parseInt10, () => { requestUiRedraw(); });
     on('pickTaylorCenterCanvasBtn', 'click', e => {
         e.stopPropagation();
         state.taylorSeriesCanvasClickCenterEnabled = !state.taylorSeriesCanvasClickCenterEnabled;

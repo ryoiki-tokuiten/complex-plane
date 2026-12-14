@@ -229,6 +229,9 @@ function adaptiveGraphSamples(inputSamples, mapOptions, { inputHalf, outputHalf,
         if (open) { out.push({ input: { ...input }, output: { re: NaN, im: NaN }, t }); open = false; }
     };
 
+    const evalPt = engine.compileMapEvaluator(mapOptions);
+    const midOut = new Float64Array(2);
+
     for (let i = 1; i < seeds.length; i++) {
         const stack = [{ a: seeds[i - 1], b: seeds[i], depth: 0 }];
         let spanSplits = 0;
@@ -237,8 +240,8 @@ function adaptiveGraphSamples(inputSamples, mapOptions, { inputHalf, outputHalf,
             const pa = proj(a), pb = proj(b);
             const canSplit = depth < maxDepth && out.length < 4096 && spanSplits < 256;
             const zm = { re: (a.input.re + b.input.re) * 0.5, im: (a.input.im + b.input.im) * 0.5 };
-            const me = engine.evaluateNativePoints(mapOptions, [zm]);
-            const m = { input: zm, output: me.valid[0] ? me.values[0] : { re: NaN, im: NaN }, t: (a.t + b.t) * 0.5 };
+            const okM = evalPt(zm.re, zm.im, midOut);
+            const m = { input: zm, output: okM ? { re: midOut[0], im: midOut[1] } : { re: NaN, im: NaN }, t: (a.t + b.t) * 0.5 };
             const pm = proj(m);
             if (!pa || !pb || !pm) {
                 if ((pa || pb || pm) && canSplit) {
@@ -315,30 +318,6 @@ function computeNavFrameTask({
     return { mappedPosition, mappedTrail, anchorRe: win?.anchorRe ?? 0, anchorIm: win?.anchorIm ?? 0 };
 }
 
-function buildRasterManifoldTask({ mapOptions, xMin, yMin, width, height, res, edgeSegs }) {
-    const stride = res + 1;
-    const gridInputs = [];
-    for (let j = 0; j <= res; j++) {
-        const y = yMin + (j / res) * height;
-        for (let i = 0; i <= res; i++) gridInputs.push({ re: xMin + (i / res) * width, im: y });
-    }
-    const edges = [
-        Array.from({ length: edgeSegs + 1 }, (_, k) => ({ re: xMin + (k / edgeSegs) * width, im: yMin })),
-        Array.from({ length: edgeSegs + 1 }, (_, k) => ({ re: xMin + width, im: yMin + (k / edgeSegs) * height })),
-        Array.from({ length: edgeSegs + 1 }, (_, k) => ({ re: xMin + width - (k / edgeSegs) * width, im: yMin + height })),
-        Array.from({ length: edgeSegs + 1 }, (_, k) => ({ re: xMin, im: yMin + height - (k / edgeSegs) * height }))
-    ];
-    const gridEv = engine.evaluateNativePoints(mapOptions, gridInputs);
-    const edgeEv = edges.map(pts => engine.evaluateNativePoints(mapOptions, pts));
-    return {
-        gridValues: gridEv.values,
-        gridValid: gridEv.valid,
-        edgeValues: edgeEv.map(e => e.values),
-        edgeValid: edgeEv.map(e => e.valid),
-        stride
-    };
-}
-
 const WORKER_TASKS = Object.freeze({
     buildPlanarFrame,
     buildManifoldFrame,
@@ -346,8 +325,7 @@ const WORKER_TASKS = Object.freeze({
     computeZerosAndPolesTask,
     computeCauchyIntegralTask,
     computeGraphCurvesTask,
-    computeNavFrameTask,
-    buildRasterManifoldTask
+    computeNavFrameTask
 });
 
 export function runNativeTask(method, args) {

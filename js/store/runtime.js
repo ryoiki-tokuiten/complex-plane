@@ -29,7 +29,5 @@ export const runtime = {
     rendering: {
         wOriginGlowTime: 0,
         previousWindingNumber: null
-    },
-    particles: [],
-    particlesLastUpdateTime: null
+    }
 };

@@ -2,15 +2,319 @@ import * as THREE from 'three';
 import { state, subscribeState } from '../store/state.js';
 import { requestUiRedraw } from './redraw-scheduler.js';
 import { clearThreeGroup, createMediaTexture, createThreeSceneHost } from './three-utils.js';
-import { requireFiniteComplex, requireFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
+import { requireFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { getManifold, DEFAULT_MANIFOLD_ID } from './manifold-registry.js';
 import { nativeMapOptions } from '../native/complex-engine.js';
 import { queryComputeChannel } from '../native/compute-scheduler.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
 import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
 import { getMediaDisplayDimensions } from '../utils/raster-media.js';
+import { GpuFieldEvaluator, compileStateToUnifiedExpression } from './gpu-math-core.js';
 
 const CANONICAL_SURFACE_RES = 48;
+const RASTER_GPU_RES = 128;
+const RASTER_GPU_STRIDE = RASTER_GPU_RES + 1;
+
+const MANIFOLD_IDS = Object.freeze({
+    sphere: 0,
+    cylinder: 1,
+    torus: 2,
+    helicoid: 3,
+    catenoid: 4,
+    enneper: 5,
+    bonnet: 6,
+    klein_bottle: 7,
+    pseudosphere: 8,
+    scherk: 9
+});
+
+const MANIFOLD_MORPH_GLSL = `
+const float M_PI = 3.14159265358979323846;
+
+vec3 evalBonnetPos(float u, float v, float thetaB) {
+    float us = u * 0.35;
+    float vs = clamp(v * 0.35, -3.0, 3.0);
+    float cb = cos(thetaB), sb = sin(thetaB);
+    float sh = sinh(vs), ch = cosh(vs), su = sin(us), cu = cos(us);
+    return vec3(
+        (cb * sh * su + sb * ch * cu) * 2.4,
+        (us * cb + vs * sb) * 2.4,
+        (-cb * sh * cu + sb * ch * su) * 2.4
+    );
+}
+
+vec3 manifoldProject(float u, float v, int id) {
+    if (id == 0) {
+        float r2 = u * u + v * v;
+        float d = r2 + 1.0;
+        return vec3((10.0 * u) / d, (10.0 * r2) / d, (10.0 * v) / d);
+    }
+    if (id == 1) {
+        return vec3(u, 2.8 * (1.0 - cos(v / 2.8)), 2.8 * sin(v / 2.8));
+    }
+    if (id == 2) {
+        float th = u / 1.8, ph = v / 4.5;
+        float rho = 4.5 + 1.8 * cos(th);
+        return vec3(rho * cos(ph), 1.8 * sin(th), rho * sin(ph));
+    }
+    if (id == 3) {
+        return vec3(u, 1.3 * atan(v, u), v);
+    }
+    if (id == 4) {
+        float vc = clamp(v * 0.5, -3.5, 3.5);
+        float ch = cosh(vc), ua = u * 0.5;
+        return vec3(2.0 * ch * cos(ua), vc * 2.0, 2.0 * ch * sin(ua));
+    }
+    if (id == 5) {
+        float us = u * 0.32, vs = v * 0.32;
+        return vec3(
+            (us - (us * us * us) / 3.0 + us * vs * vs) * 2.0,
+            (us * us - vs * vs) * 2.0,
+            (vs - (vs * vs * vs) / 3.0 + us * us * vs) * 2.0
+        );
+    }
+    if (id == 6) {
+        return evalBonnetPos(u, v, M_PI * 0.5);
+    }
+    if (id == 7) {
+        float h = u * 0.5, ch = cos(h), sh = sin(h), sv = sin(v), s2 = sin(2.0 * v);
+        float r = 4.0 + 1.6 * ch * sv - 1.6 * sh * s2;
+        return vec3(r * cos(u), 1.6 * sh * sv + 1.6 * ch * s2, r * sin(u));
+    }
+    if (id == 8) {
+        float vc = clamp(v * 0.6, -3.5, 3.5);
+        float sech = 1.0 / cosh(vc);
+        return vec3(3.0 * sech * cos(u), 3.0 * (vc - tanh(vc)), 3.0 * sech * sin(u));
+    }
+    // 9: scherk
+    float ratio = max(1e-4, abs(cos(0.5 * u))) / max(1e-4, abs(cos(0.5 * v)));
+    return vec3(u, clamp(2.0 * log(ratio), -6.5, 6.5), v);
+}
+
+vec3 manifoldMorph(float u, float v, int id, float t) {
+    if (t <= 0.0001) return vec3(u, 0.0, v);
+    if (t >= 0.9999) return manifoldProject(u, v, id);
+    float eased = 0.5 * (1.0 - cos(M_PI * t));
+    if (id == 0) {
+        float r = length(vec2(u, v));
+        float alpha = 2.0 * atan(r);
+        if (alpha < 0.0001) return vec3(u, 0.0, v);
+        float theta = atan(v, u);
+        float cur = eased * alpha;
+        float rt = (r / cur) * (1.0 - eased) + 5.0 * eased;
+        return vec3(rt * sin(cur) * cos(theta), rt * (1.0 - cos(cur)), rt * sin(cur) * sin(theta));
+    }
+    if (id == 1) {
+        float R = 2.8 / eased;
+        float a = v / R;
+        return vec3(u, R * (1.0 - cos(a)), R * sin(a));
+    }
+    if (id == 2) {
+        float r1 = min(eased * 1.8, 1.0);
+        float r2 = max((eased - 0.4) / 0.6, 0.0);
+        float R1 = 1.8 / max(0.001, r1);
+        float a1 = u / R1;
+        vec3 p1 = vec3(R1 * sin(a1), R1 * (1.0 - cos(a1)), v);
+        if (r2 <= 0.0001) return p1;
+        return mix(p1, manifoldProject(u, v, 2), r2);
+    }
+    if (id == 3) {
+        return vec3(u, eased * 1.3 * atan(v, u), v);
+    }
+    if (id == 6) {
+        vec3 p = evalBonnetPos(u, v, eased * (M_PI * 0.5));
+        return vec3(mix(u, p.x, eased), eased * p.y, mix(v, p.z, eased));
+    }
+    if (id == 9) {
+        return vec3(u, eased * manifoldProject(u, v, 9).y, v);
+    }
+    vec3 target = manifoldProject(u, v, id);
+    return vec3(mix(u, target.x, eased), eased * target.y, mix(v, target.z, eased));
+}
+`;
+
+const RASTER_MANIFOLD_VS = `
+in vec2 a_gridIJ;
+
+uniform sampler2D u_fieldReTex;
+uniform sampler2D u_fieldImTex;
+uniform ivec2 u_gridSize;
+uniform int u_manifoldId;
+uniform float u_progress;
+uniform float u_maxComplexJump;
+
+out vec2 v_uv;
+out vec3 v_viewNormal;
+out float v_valid;
+
+bool isFiniteVec2(vec2 w) {
+    return !isnan(w.x) && !isnan(w.y) && !isinf(w.x) && !isinf(w.y) && abs(w.x) < 1e6 && abs(w.y) < 1e6;
+}
+
+vec2 fetchW(ivec2 ij) {
+    return vec2(texelFetch(u_fieldReTex, ij, 0).x, texelFetch(u_fieldImTex, ij, 0).x);
+}
+
+${MANIFOLD_MORPH_GLSL}
+
+void main() {
+    ivec2 ij = ivec2(a_gridIJ + 0.5);
+    ivec2 maxIJ = u_gridSize - ivec2(1);
+    vec2 w = fetchW(ij);
+    bool ok = isFiniteVec2(w);
+
+    ivec2 ijL = ivec2(max(ij.x - 1, 0), ij.y);
+    ivec2 ijR = ivec2(min(ij.x + 1, maxIJ.x), ij.y);
+    ivec2 ijD = ivec2(ij.x, max(ij.y - 1, 0));
+    ivec2 ijU = ivec2(ij.x, min(ij.y + 1, maxIJ.y));
+
+    vec2 wL = fetchW(ijL);
+    vec2 wR = fetchW(ijR);
+    vec2 wD = fetchW(ijD);
+    vec2 wU = fetchW(ijU);
+
+    if (ok && u_maxComplexJump > 0.0) {
+        float dMax = max(
+            max(isFiniteVec2(wL) ? length(w - wL) : 1e9, isFiniteVec2(wR) ? length(w - wR) : 1e9),
+            max(isFiniteVec2(wD) ? length(w - wD) : 1e9, isFiniteVec2(wU) ? length(w - wU) : 1e9)
+        );
+        if (dMax > u_maxComplexJump) ok = false;
+    }
+
+    vec3 p = ok ? manifoldMorph(w.x, w.y, u_manifoldId, u_progress) : vec3(0.0);
+    vec3 pL = (ok && isFiniteVec2(wL)) ? manifoldMorph(wL.x, wL.y, u_manifoldId, u_progress) : p;
+    vec3 pR = (ok && isFiniteVec2(wR)) ? manifoldMorph(wR.x, wR.y, u_manifoldId, u_progress) : p;
+    vec3 pD = (ok && isFiniteVec2(wD)) ? manifoldMorph(wD.x, wD.y, u_manifoldId, u_progress) : p;
+    vec3 pU = (ok && isFiniteVec2(wU)) ? manifoldMorph(wU.x, wU.y, u_manifoldId, u_progress) : p;
+
+    vec3 dX = pR - pL;
+    vec3 dY = pU - pD;
+    vec3 nObj = cross(dY, dX);
+    float nLen = length(nObj);
+    nObj = nLen > 1e-6 ? (nObj / nLen) : vec3(0.0, 1.0, 0.0);
+
+    v_uv = uv;
+    v_viewNormal = normalize(normalMatrix * nObj);
+    v_valid = ok ? 1.0 : 0.0;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}
+`;
+
+const RASTER_MANIFOLD_FS = `
+uniform sampler2D u_mediaTex;
+uniform float u_opacity;
+
+in vec2 v_uv;
+in vec3 v_viewNormal;
+in float v_valid;
+
+out vec4 fragColor;
+
+void main() {
+    if (v_valid < 0.5) discard;
+    vec4 tex = texture(u_mediaTex, v_uv);
+    if (tex.a < 0.02) discard;
+
+    vec3 N = normalize(v_viewNormal);
+    if (!gl_FrontFacing) N = -N;
+    vec3 L1 = normalize(vec3(0.45, 0.78, 0.43));
+    vec3 L2 = normalize(vec3(-0.62, 0.42, -0.66));
+    float light = 0.62 + 0.34 * max(dot(N, L1), 0.0) + 0.16 * max(dot(N, L2), 0.0);
+    fragColor = vec4(tex.rgb * light, tex.a * u_opacity);
+}
+`;
+
+const RASTER_BORDER_VS = `
+in vec2 a_gridIJ;
+
+uniform sampler2D u_fieldReTex;
+uniform sampler2D u_fieldImTex;
+uniform int u_manifoldId;
+uniform float u_progress;
+
+out float v_valid;
+
+bool isFiniteVec2(vec2 w) {
+    return !isnan(w.x) && !isnan(w.y) && !isinf(w.x) && !isinf(w.y) && abs(w.x) < 1e6 && abs(w.y) < 1e6;
+}
+
+${MANIFOLD_MORPH_GLSL}
+
+void main() {
+    ivec2 ij = ivec2(a_gridIJ + 0.5);
+    vec2 w = vec2(texelFetch(u_fieldReTex, ij, 0).x, texelFetch(u_fieldImTex, ij, 0).x);
+    bool ok = isFiniteVec2(w);
+    vec3 p = ok ? manifoldMorph(w.x, w.y, u_manifoldId, u_progress) : vec3(0.0);
+    v_valid = ok ? 1.0 : 0.0;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}
+`;
+
+const RASTER_BORDER_FS = `
+in float v_valid;
+out vec4 fragColor;
+void main() {
+    if (v_valid < 0.5) discard;
+    fragColor = vec4(0.220, 0.741, 0.973, 0.9);
+}
+`;
+
+function createRasterGridGeometry(res) {
+    const stride = res + 1;
+    const vCount = stride * stride;
+    const positions = new Float32Array(vCount * 3);
+    const gridIJ = new Float32Array(vCount * 2);
+    const uvs = new Float32Array(vCount * 2);
+    for (let j = 0; j <= res; j++) {
+        const vTex = j / res;
+        for (let i = 0; i <= res; i++) {
+            const uTex = i / res;
+            const idx = j * stride + i;
+            gridIJ[idx * 2] = i;
+            gridIJ[idx * 2 + 1] = j;
+            uvs[idx * 2] = uTex;
+            uvs[idx * 2 + 1] = vTex;
+        }
+    }
+    const indices = new Uint32Array(res * res * 6);
+    let ptr = 0;
+    for (let j = 0; j < res; j++) {
+        for (let i = 0; i < res; i++) {
+            const i0 = j * stride + i, i1 = i0 + 1, i2 = i0 + stride, i3 = i2 + 1;
+            indices[ptr++] = i0; indices[ptr++] = i1; indices[ptr++] = i2;
+            indices[ptr++] = i1; indices[ptr++] = i3; indices[ptr++] = i2;
+        }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('a_gridIJ', new THREE.BufferAttribute(gridIJ, 2));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
+    return geometry;
+}
+
+function createRasterBorderGeometry(res) {
+    // 4 perimeter edges as pairs of consecutive grid coordinates for LineSegments
+    const segCount = res * 4;
+    const positions = new Float32Array(segCount * 2 * 3);
+    const gridIJ = new Float32Array(segCount * 2 * 2);
+    let ptr = 0;
+    const pushSeg = (i0, j0, i1, j1) => {
+        gridIJ[ptr++] = i0; gridIJ[ptr++] = j0;
+        gridIJ[ptr++] = i1; gridIJ[ptr++] = j1;
+    };
+    for (let k = 0; k < res; k++) pushSeg(k, 0, k + 1, 0);
+    for (let k = 0; k < res; k++) pushSeg(res, k, res, k + 1);
+    for (let k = 0; k < res; k++) pushSeg(res - k, res, res - k - 1, res);
+    for (let k = 0; k < res; k++) pushSeg(0, res - k, 0, res - k - 1);
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('a_gridIJ', new THREE.BufferAttribute(gridIJ, 2));
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
+    return geometry;
+}
 
 function writePoint3(out, idx, pt) {
     out[idx * 3] = Number.isFinite(pt.X) ? pt.X : 0;
@@ -51,6 +355,16 @@ export class ThreeManifoldsRenderer {
         this.currentManifoldId = state.selectedManifold || DEFAULT_MANIFOLD_ID;
         this.manifold = getManifold(this.currentManifoldId);
         this.rasterManifoldMesh = this.rasterManifoldSource = null;
+        this.rasterBorderLines = null;
+        this.rasterManifoldUniforms = null;
+        this.rasterBorderUniforms = null;
+        this.rasterFieldKey = '';
+        this.fieldEvaluator = null;
+        this.rasterReExtTex = null;
+        this.rasterImExtTex = null;
+        this.rasterGridGeom = null;
+        this.rasterBorderGeom = null;
+
         this.rasterSurfaceMesh = this.rasterSurfaceData = this.rasterSurfaceSource = this.rasterSurfaceKey = null;
         this.rasterSurfaceHeightScale = this.gridFoldHeightScale = 1;
         this.gridFoldSurfaceData = this.gridFoldSurfaceKey = null;
@@ -65,6 +379,13 @@ export class ThreeManifoldsRenderer {
             this.renderDirty = true;
             this.render();
         }, ['manifoldSurfaceOpacity', 'manifoldGridOpacity']);
+    }
+
+    #getFieldEvaluator() {
+        if (!this.fieldEvaluator) {
+            this.fieldEvaluator = new GpuFieldEvaluator(this.renderer.getContext());
+        }
+        return this.fieldEvaluator;
     }
 
     #initScene() {
@@ -144,7 +465,9 @@ export class ThreeManifoldsRenderer {
         this.surfaceMesh.visible = show && surfOp > 0.001;
         this.wireframeMaterial.opacity = gridOp;
         this.wireframeMesh.visible = show && gridOp > 0.001;
-        if (this.rasterManifoldMesh?.material) this.rasterManifoldMesh.material.opacity = Math.max(0.05, state.mediaOpacity);
+        if (this.rasterManifoldUniforms) {
+            this.rasterManifoldUniforms.u_opacity.value = Math.max(0.05, state.mediaOpacity);
+        }
         this.renderDirty = true;
     }
 
@@ -238,8 +561,8 @@ export class ThreeManifoldsRenderer {
 
     clearManifoldGeometry() {
         clearThreeGroup(this.linesGroup);
-        clearThreeGroup(this.rasterManifoldGroup);
-        this.rasterManifoldMesh = this.rasterManifoldSource = null;
+        if (this.rasterManifoldMesh) this.rasterManifoldMesh.visible = false;
+        if (this.rasterBorderLines) this.rasterBorderLines.visible = false;
     }
 
     setManifold(manifoldId) {
@@ -247,6 +570,9 @@ export class ThreeManifoldsRenderer {
         if (this.currentManifoldId === manifoldId && this.manifold) return false;
         this.currentManifoldId = manifoldId;
         this.manifold = getManifold(manifoldId);
+        const mId = MANIFOLD_IDS[manifoldId] ?? 0;
+        if (this.rasterManifoldUniforms) this.rasterManifoldUniforms.u_manifoldId.value = mId;
+        if (this.rasterBorderUniforms) this.rasterBorderUniforms.u_manifoldId.value = mId;
         this.rebuildCanonicalManifoldSurface();
         this.renderDirty = true;
         return true;
@@ -439,112 +765,123 @@ export class ThreeManifoldsRenderer {
         this.render();
     }
 
+    #ensureRasterManifoldObjects(source) {
+        if (!this.rasterManifoldMesh) {
+            this.rasterReExtTex = new THREE.ExternalTexture(null);
+            this.rasterReExtTex.minFilter = THREE.NearestFilter;
+            this.rasterReExtTex.magFilter = THREE.NearestFilter;
+            this.rasterReExtTex.generateMipmaps = false;
+
+            this.rasterImExtTex = new THREE.ExternalTexture(null);
+            this.rasterImExtTex.minFilter = THREE.NearestFilter;
+            this.rasterImExtTex.magFilter = THREE.NearestFilter;
+            this.rasterImExtTex.generateMipmaps = false;
+
+            this.rasterGridGeom = createRasterGridGeometry(RASTER_GPU_RES);
+            this.rasterBorderGeom = createRasterBorderGeometry(RASTER_GPU_RES);
+
+            const mediaTex = createMediaTexture(THREE, source, true);
+            this.rasterManifoldUniforms = {
+                u_fieldReTex: { value: this.rasterReExtTex },
+                u_fieldImTex: { value: this.rasterImExtTex },
+                u_mediaTex: { value: mediaTex },
+                u_gridSize: { value: new THREE.Vector2(RASTER_GPU_STRIDE, RASTER_GPU_STRIDE) },
+                u_manifoldId: { value: MANIFOLD_IDS[this.currentManifoldId] ?? 0 },
+                u_progress: { value: 0.0 },
+                u_opacity: { value: Math.max(0.05, state.mediaOpacity) },
+                u_maxComplexJump: { value: 0.0 }
+            };
+            this.rasterManifoldMesh = new THREE.Mesh(
+                this.rasterGridGeom,
+                new THREE.ShaderMaterial({
+                    glslVersion: THREE.GLSL3,
+                    vertexShader: RASTER_MANIFOLD_VS,
+                    fragmentShader: RASTER_MANIFOLD_FS,
+                    uniforms: this.rasterManifoldUniforms,
+                    side: THREE.DoubleSide,
+                    transparent: true,
+                    depthWrite: true,
+                    polygonOffset: true,
+                    polygonOffsetFactor: -1.0,
+                    polygonOffsetUnits: -1.0
+                })
+            );
+            this.rasterManifoldMesh.frustumCulled = false;
+            this.rasterManifoldMesh.renderOrder = 3;
+            this.rasterManifoldGroup.add(this.rasterManifoldMesh);
+
+            this.rasterBorderUniforms = {
+                u_fieldReTex: { value: this.rasterReExtTex },
+                u_fieldImTex: { value: this.rasterImExtTex },
+                u_manifoldId: { value: MANIFOLD_IDS[this.currentManifoldId] ?? 0 },
+                u_progress: { value: 0.0 }
+            };
+            this.rasterBorderLines = new THREE.LineSegments(
+                this.rasterBorderGeom,
+                new THREE.ShaderMaterial({
+                    glslVersion: THREE.GLSL3,
+                    vertexShader: RASTER_BORDER_VS,
+                    fragmentShader: RASTER_BORDER_FS,
+                    uniforms: this.rasterBorderUniforms,
+                    transparent: true,
+                    depthWrite: false
+                })
+            );
+            this.rasterBorderLines.frustumCulled = false;
+            this.rasterBorderLines.renderOrder = 5;
+            this.rasterManifoldGroup.add(this.rasterBorderLines);
+            this.rasterManifoldSource = source;
+        } else if (this.rasterManifoldSource !== source) {
+            this.rasterManifoldUniforms.u_mediaTex.value?.dispose?.();
+            this.rasterManifoldUniforms.u_mediaTex.value = createMediaTexture(THREE, source, true);
+            this.rasterManifoldSource = source;
+        }
+    }
+
     buildRasterManifold(source, progressOverride = undefined) {
         if (!source) throw new Error('Raster manifold rendering requires a media source.');
         const { width, height } = getMediaDisplayDimensions();
         const w = Math.max(0.1, width), h = Math.max(0.1, height);
         const a0 = Number.isFinite(state.a0) ? state.a0 : 0, b0 = Number.isFinite(state.b0) ? state.b0 : 0;
         const xMin = a0 - w / 2, xMax = a0 + w / 2, yMin = b0 - h / 2, yMax = b0 + h / 2;
-        const res = 64, stride = res + 1, numVerts = stride * stride, segs = 40;
         const mapW = this.planeType === 'w' && Boolean(this.activeMap);
 
-        let mappedData = null;
-        if (mapW) {
-            const key = `${this.activeMap.signature}|${this.currentManifoldId}|${xMin}|${yMin}|${w}|${h}`;
-            this._pendingRasterKey = key;
-            const r = queryComputeChannel('manifolds-3d-raster-w', key, 'buildRasterManifoldTask', [{
-                mapOptions: nativeOptionsForActiveMap(this.activeMap), xMin, yMin, width: w, height: h, res, edgeSegs: segs
-            }], {
-                onReady: () => { if (this._pendingRasterKey === key) this.buildRasterManifold(source, progressOverride); }
-            });
-            if (!r.ready || !r.value) return;
-            mappedData = r.value;
-        }
-
         const progress = this.#prepareManifoldBuild(progressOverride, 'Raster manifold progress');
-        const positions = new Float32Array(numVerts * 3), uvs = new Float32Array(numVerts * 2), gridData = new Array(numVerts);
+        this.#ensureRasterManifoldObjects(source);
 
-        for (let j = 0; j <= res; j++) {
-            const vTex = j / res, y = yMin + vTex * h;
-            for (let i = 0; i <= res; i++) {
-                const uTex = i / res, x = xMin + uTex * w, idx = j * stride + i;
-                let u = x, v = y, valid = true;
-                if (mappedData) {
-                    const m = mappedData.gridValues[idx];
-                    if (mappedData.gridValid[idx] && isFiniteComplex(m)) { u = m.re; v = m.im; }
-                    else valid = false;
-                }
-                gridData[idx] = { u, v, x, y, uTex, vTex, valid };
-                uvs[idx * 2] = uTex; uvs[idx * 2 + 1] = vTex;
-                if (valid) writePoint3(positions, idx, this.manifold.morph(u, v, progress));
-            }
-        }
-
-        const dSq = (a, b) => (a.u - b.u) ** 2 + (a.v - b.v) ** 2;
-        let maxEdgeSq = Infinity;
-        if (this.planeType === 'w') {
-            const edgeSamples = [];
-            for (let j = 0; j < res; j++) {
-                for (let i = 0; i < res; i++) {
-                    const i0 = j * stride + i, i1 = i0 + 1, i2 = i0 + stride, i3 = i2 + 1;
-                    const g0 = gridData[i0], g1 = gridData[i1], g2 = gridData[i2], g3 = gridData[i3];
-                    if (!g0.valid || !g1.valid || !g2.valid || !g3.valid) continue;
-                    edgeSamples.push(Math.max(dSq(g0, g1), dSq(g0, g2), dSq(g1, g3), dSq(g2, g3)));
-                }
-            }
-            if (edgeSamples.length > 0) {
-                edgeSamples.sort((a, b) => a - b);
-                const medianSq = edgeSamples[Math.floor(edgeSamples.length * 0.5)];
-                maxEdgeSq = Math.max(400, medianSq * 256);
-            }
-        }
-        const indices = [];
-        for (let j = 0; j < res; j++) {
-            for (let i = 0; i < res; i++) {
-                const i0 = j * stride + i, i1 = i0 + 1, i2 = i0 + stride, i3 = i2 + 1;
-                const g0 = gridData[i0], g1 = gridData[i1], g2 = gridData[i2], g3 = gridData[i3];
-                if (!g0.valid || !g1.valid || !g2.valid || !g3.valid) continue;
-                if (this.planeType === 'w') {
-                    if (dSq(g0, g1) > maxEdgeSq || dSq(g0, g2) > maxEdgeSq || dSq(g1, g3) > maxEdgeSq || dSq(g2, g3) > maxEdgeSq) continue;
-                }
-                indices.push(i0, i1, i2, i1, i3, i2);
-            }
-        }
-
-        const geometry = createPosGeometry(positions, { gridData, isRaster: true });
-        geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-        geometry.setIndex(indices);
-        geometry.computeVertexNormals();
-
-        this.rasterManifoldMesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-            map: createMediaTexture(THREE, source, true),
-            side: THREE.DoubleSide, transparent: true, opacity: Math.max(0.05, state.mediaOpacity),
-            roughness: 0.7, metalness: 0.1, depthWrite: true,
-            polygonOffset: true, polygonOffsetFactor: -1.0, polygonOffsetUnits: -1.0
-        }));
-        this.rasterManifoldMesh.renderOrder = 3;
-        this.rasterManifoldGroup.add(this.rasterManifoldMesh);
-        this.rasterManifoldSource = source;
-
-        const rawEdges = [
-            Array.from({ length: segs + 1 }, (_, k) => ({ re: xMin + (k / segs) * w, im: yMin })),
-            Array.from({ length: segs + 1 }, (_, k) => ({ re: xMax, im: yMin + (k / segs) * h })),
-            Array.from({ length: segs + 1 }, (_, k) => ({ re: xMax - (k / segs) * w, im: yMax })),
-            Array.from({ length: segs + 1 }, (_, k) => ({ re: xMin, im: yMax - (k / segs) * h }))
-        ];
-        rawEdges.forEach((edgePoints, edgeIdx) => {
-            const edgePositions = new Float32Array(edgePoints.length * 3);
-            const pointsData = edgePoints.map((pt, k) => {
-                let uv = { u: pt.re, v: pt.im };
-                if (mappedData) {
-                    const m = mappedData.edgeValues[edgeIdx][k];
-                    if (mappedData.edgeValid[edgeIdx][k] && isFiniteComplex(m)) uv = { u: m.re, v: m.im };
-                }
-                writePoint3(edgePositions, k, this.manifold.morph(uv.u, uv.v, progress));
-                return uv;
+        const fieldKey = `${mapW ? this.activeMap.signature : 'identity'}|${xMin}|${yMin}|${xMax}|${yMax}`;
+        if (this.rasterFieldKey !== fieldKey) {
+            const evalState = mapW
+                ? state
+                : { ...state, currentFunction: 'identity', chainingEnabled: false, taylorSeriesEnabled: false, mapPresentation: 'value', dynamicPlotting: { enabled: false } };
+            const compiled = compileStateToUnifiedExpression(evalState, { allowDynamic: mapW });
+            const evaluator = this.#getFieldEvaluator();
+            const fieldRes = evaluator.evaluate({
+                width: RASTER_GPU_STRIDE,
+                height: RASTER_GPU_STRIDE,
+                compiled,
+                runtimeState: evalState,
+                bounds: [xMin, yMin, xMax, yMax],
+                gridMode: 1,
+                chainCount: mapW ? null : 1,
+                recurrenceMode: 0,
+                allowFastTier0: true
             });
-            this.linesGroup.add(makeLine(edgePositions, { color: 0x38bdf8, transparent: true, opacity: 0.9, depthWrite: false }, { pointsData }));
-        });
+            this.renderer.resetState();
+            this.rasterReExtTex.sourceTexture = fieldRes.reTex;
+            this.rasterImExtTex.sourceTexture = fieldRes.imTex;
+            this.rasterFieldKey = fieldKey;
+        }
+
+        const mId = MANIFOLD_IDS[this.currentManifoldId] ?? 0;
+        this.rasterManifoldUniforms.u_manifoldId.value = mId;
+        this.rasterManifoldUniforms.u_progress.value = progress;
+        this.rasterManifoldUniforms.u_opacity.value = Math.max(0.05, state.mediaOpacity);
+        this.rasterManifoldUniforms.u_maxComplexJump.value = mapW ? Math.max(6.0, Math.hypot(w, h) * 1.5) : 0.0;
+        this.rasterBorderUniforms.u_manifoldId.value = mId;
+        this.rasterBorderUniforms.u_progress.value = progress;
+        this.rasterManifoldMesh.visible = true;
+        this.rasterBorderLines.visible = true;
 
         this.#finishManifoldBuild(progress);
     }
@@ -692,16 +1029,9 @@ export class ThreeManifoldsRenderer {
                 pts.forEach((pt, k) => writePoint3(pos, k, this.manifold.morph(pt.u, pt.v, progress)));
                 obj.geometry.attributes.position.needsUpdate = true;
             });
-            const gridData = this.rasterManifoldMesh?.geometry?.userData?.gridData;
-            if (gridData) {
-                const pos = this.rasterManifoldMesh.geometry.attributes.position.array;
-                gridData.forEach((pt, k) => {
-                    if (pt.valid) writePoint3(pos, k, this.manifold.morph(pt.u, pt.v, progress));
-                    else { pos[k * 3] = 0; pos[k * 3 + 1] = 0; pos[k * 3 + 2] = 0; }
-                });
-                this.rasterManifoldMesh.geometry.attributes.position.needsUpdate = true;
-                this.rasterManifoldMesh.geometry.computeVertexNormals();
-            }
+            // 0ms GPU uniform morph for raster manifolds (zero CPU vertex loop / computeVertexNormals)
+            if (this.rasterManifoldUniforms) this.rasterManifoldUniforms.u_progress.value = progress;
+            if (this.rasterBorderUniforms) this.rasterBorderUniforms.u_progress.value = progress;
             this.updateProbeGeometry();
             this.updateOpacities(progress);
             this.renderDirty = true;
@@ -736,7 +1066,17 @@ export class ThreeManifoldsRenderer {
         this.unsubscribeOpacities?.();
         this.unsubscribeOpacities = null;
         if (this.onPointerUpClean) { window.removeEventListener('pointerup', this.onPointerUpClean); this.onPointerUpClean = null; }
+        this.fieldEvaluator?.dispose?.();
+        this.fieldEvaluator = null;
+        this.rasterGridGeom?.dispose?.();
+        this.rasterBorderGeom?.dispose?.();
+        this.rasterManifoldUniforms?.u_mediaTex?.value?.dispose?.();
+        this.rasterManifoldMesh?.material?.dispose?.();
+        this.rasterBorderLines?.material?.dispose?.();
+        this.rasterReExtTex?.dispose?.();
+        this.rasterImExtTex?.dispose?.();
         this.rasterManifoldMesh = null;
+        this.rasterBorderLines = null;
         this.disposeSceneHost?.();
         this.renderer = this.controls = null;
     }

@@ -100,7 +100,7 @@ let criticalKey = null;
 let zerosPolesKey = null;
 
 export function findCriticalPoints() {
-    if (!state.showCriticalPoints || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) || zPlaneParams.preciseViewport) {
+    if (!state.showCriticalPoints || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled)) {
         cancelComputeChannel('features-cp');
         state.criticalPoints = []; state.criticalValues = []; criticalKey = null; return;
     }
@@ -147,7 +147,7 @@ export function findCriticalPoints() {
 }
 
 export function findZerosAndPoles() {
-    if (!state.showZerosPoles || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) || zPlaneParams.preciseViewport) {
+    if (!state.showZerosPoles || (state.manifold3dViewEnabled && state.manifoldTransformationEnabled)) {
         cancelComputeChannel('features-zp');
         state.zeros = []; state.poles = []; zerosPolesKey = null; return;
     }

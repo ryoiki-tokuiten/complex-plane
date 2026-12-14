@@ -1,5 +1,6 @@
 import { parseExpression, walkExpression } from '../math/expression/parser.js';
 import { requireFiniteComplex, requireFiniteNumber, requireInteger } from '../utils/numeric-contracts.js';
+import bendEngine from '../rendering/bend_engine.mjs';
 
 const MULTIVALUED_FUNCTIONS = new Set(['ln', 'power', 'asin', 'atan', 'loggamma', 'bessel']);
 
@@ -117,9 +118,8 @@ export function getVisibleBranchIndices(sheetCount, branchCenter = 0, hasBranche
     if (normalizedCount < 1 || normalizedCount > 9) {
         throw new Error('Riemann sheet count must be between 1 and 9.');
     }
-    const oddCount = normalizedCount % 2 === 0 ? normalizedCount - 1 : normalizedCount;
     const center = requireInteger(branchCenter, 'Riemann branch center');
-    const radius = Math.floor(oddCount / 2);
+    const radius = Number(bendEngine.sheet_window_radius(Boolean(hasBranches), normalizedCount));
     const indices = [];
     for (let k = center - radius; k <= center + radius; k++) {
         indices.push(k);

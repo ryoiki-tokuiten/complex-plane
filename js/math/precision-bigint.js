@@ -5,7 +5,8 @@
 
 import { LIMITS } from '../constants/numerical.js';
 import { requireFiniteNumber, requireIntIn, requirePosNum } from '../utils/numeric-contracts.js';
-import { evalFunction as floatEvalFunction, normalizeMapConfig, OPS } from './map-evaluator.js';
+import { normalizeMapConfig, OPS } from './map-evaluator.js';
+import { bfGamma, bfLogGamma, bfBessel, bfZeta, bfZetaAc } from './complex-standard-lib.js';
 
 const PREC = LIMITS.precision;
 const GUARD_BITS = PREC.guardBits;
@@ -447,6 +448,14 @@ function pcEvalFunction(fnId, zr, zi, cr, ci, cfg, P) {
             const l = pcLog(one + zi, -zr, null, P);
             return u && l ? [(u[1] - l[1]) >> 1n, -((u[0] - l[0]) >> 1n)] : null;
         }
+        case 11: return bfGamma(zr, zi, P);
+        case 12: return bfLogGamma(zr, zi, P);
+        case 13: {
+            const oRe = bfFromNumber(cfg.besselRe ?? 0, P);
+            const oIm = bfFromNumber(cfg.besselIm ?? 0, P);
+            if (oRe === null || oIm === null) return null;
+            return bfBessel(zr, zi, oRe, oIm, P);
+        }
         case 14: {
             const p = cfg.fractionalPower;
             if (Number.isInteger(p) && Math.abs(p) <= 1000000) return pcPowInt(zr, zi, p, P);
@@ -462,28 +471,13 @@ function pcEvalFunction(fnId, zr, zi, cr, ci, cfg, P) {
             return pcDiv(ar + bfFromNumber(cfg.mBRe, P), ai + bfFromNumber(cfg.mBIm, P),
                          cr2 + bfFromNumber(cfg.mDRe, P), ci2 + bfFromNumber(cfg.mDIm, P), P);
         }
+        case 16: return bfZeta(zr, zi, Boolean(cfg.zetaContinuation), P);
         case 17: return pcEvalPoly(zr, zi, cfg.polyRe, cfg.polyIm, cfg.polyCount, P);
         case 18: return pcEvalAlgebraic(zr, zi, cr, ci, cfg, P);
         case 19: return [zr, zi];
-        default: {
-            // Special functions (gamma, loggamma, bessel, zeta): fall back to high-accuracy float64
-            // when precision is needed outside elementary/polynomial/Mobius/algebraic kernels.
-            const nr = bfToNumber(zr, P), ni = bfToNumber(zi, P);
-            const ncr = bfToNumber(cr, P), nci = bfToNumber(ci, P);
-            if (!Number.isFinite(nr) || !Number.isFinite(ni)) return null;
-            const out = new Float64Array(2);
-            // Lazy dynamic import avoided; handled via float64 approximation of special functions
-            return pcSpecialFloatFallback(fnId, nr, ni, ncr, nci, cfg, P, out);
-        }
+        case 20: return bfZetaAc(zr, zi, P);
+        default: return null;
     }
-}
-
-
-function pcSpecialFloatFallback(fnId, nr, ni, ncr, nci, cfg, P, out) {
-    floatEvalFunction(fnId, nr, ni, ncr, nci, cfg, out);
-    if (!Number.isFinite(out[0]) || !Number.isFinite(out[1])) return null;
-    const r = bfFromNumber(out[0], P), i = bfFromNumber(out[1], P);
-    return r !== null && i !== null ? [r, i] : null;
 }
 
 function pcEvalAlgZExpr(ins, zr, zi, cr, ci, cfg, P) {
@@ -900,32 +894,4 @@ export function buildNativePreciseCurve(options) {
         }
     }
     return out.subarray(0, count * 2);
-}
-
-/**
- * Create a precise image-mesh sampler returning normalized device coords [-1, 1] x [-1, 1].
- */
-export function createPreciseImageSampler(mapOptions, sourceCenter, sourceWidth, sourceHeight, preciseViewport) {
-    const args = preciseViewportArgs(preciseViewport);
-    const P = args.precisionBits + GUARD_BITS;
-    const vp = makePreciseViewport(preciseViewport, P);
-    const cfg = normalizeMapConfig(mapOptions);
-    const cRe = bfFromNumber(sourceCenter.re, P);
-    const cIm = bfFromNumber(sourceCenter.im, P);
-    const swHalf = bfFromNumber(sourceWidth * 0.5, P);
-    const shHalf = bfFromNumber(sourceHeight * 0.5, P);
-
-    return (u, v, out) => {
-        if (!Number.isFinite(u) || !Number.isFinite(v)) return false;
-        const zRe = cRe + bfMul(bfFromNumber(u * 2 - 1, P), swHalf, P);
-        const zIm = cIm - bfMul(bfFromNumber(v * 2 - 1, P), shHalf, P);
-        const mapped = pcEvalMapDerivative(cfg, zRe, zIm, cfg.derivativeOrder, P);
-        if (!mapped) return false;
-        const nx = bfToNumber(((mapped[0] - vp.centerRe) << BigInt(P + 1)) / vp.xSpan, P);
-        const ny = bfToNumber(((mapped[1] - vp.centerIm) << BigInt(P + 1)) / vp.ySpan, P);
-        if (!Number.isFinite(nx) || !Number.isFinite(ny)) return false;
-        out[0] = nx;
-        out[1] = ny;
-        return true;
-    };
 }

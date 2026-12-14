@@ -4,7 +4,7 @@ import { fitConformalGridOutputViewport } from './view-model.js';
 import { pauseUploadedVideoPlayback } from '../utils/raster-media.js';
 import { composeCanvasLayers, downloadCanvasImage } from '../utils/dom-utils.js';
 import { updatePlaneViewportRanges } from '../utils/canvas-utils.js';
-import { bigFixedToNumber, bigFixedToString, numberToBigFixed, stringToBigFixed, syncBigIntCameraFromPlaneParams } from '../rendering/domain-coloring.js';
+import { bigFixedToNumber, bigFixedToString, numberToBigFixed, stringToBigFixed, syncBigIntCameraFromPlaneParams } from '../math/unified-camera.js';
 import { isGraphViewSupported, isFullGridPerspectiveSupported, disposeTransformationGraphRenderer } from '../rendering/transformation-graph.js';
 import { syncGridDensityControls } from './grid-density.js';
 import { setNavigationModeEnabled } from '../navigation-plane.js';

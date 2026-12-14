@@ -3,7 +3,8 @@ import { DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT } from '../constants/render
 import { TAYLOR_CENTER_PRESETS } from '../constants/numerical.js';
 import { updatePlaneViewportRanges } from './canvas-utils.js';
 import { synchronizePreciseViewport } from '../native/precise-viewport.js';
-import { bigFixedToNumber, numberToBigFixed, DOMAIN_TEXTURE_LIMIT } from '../rendering/domain-coloring.js';
+import { bigFixedToNumber, numberToBigFixed } from '../math/unified-camera.js';
+import { DOMAIN_TEXTURE_LIMIT } from '../rendering/domain-coloring.js';
 
 const { controls } = context;
 

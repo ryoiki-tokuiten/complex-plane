@@ -115,7 +115,7 @@ export function cLnAtBase(re, im, baseRe, baseIm, branchCutAngle, branchCutIsRay
     cDiv(out[0], out[1], dRe, dIm, out);
 }
 
-export function cPowInt(re, im, exponent, out) {
+function cPowInt(re, im, exponent, out) {
     if (exponent === 0) { out[0] = 1; out[1] = 0; return; }
     if (exponent === 1) { out[0] = re; out[1] = im; return; }
     if (exponent === 2) { out[0] = re * re - im * im; out[1] = 2 * re * im; return; }
@@ -209,7 +209,7 @@ export function cPowBranch(bRe, bIm, p, branchCutAngle, branchCutIsRay, out) {
     cExp(p * out[0], p * out[1], out);
 }
 
-export function cSqrt(re, im, out) {
+function cSqrt(re, im, out) {
     const r = cHypot(re, im);
     if (r === 0) { out[0] = 0; out[1] = 0; return; }
     if (re >= 0) {
@@ -447,7 +447,7 @@ export function cBessel(zRe, zIm, oRe, oIm, branchCutAngle, branchCutIsRay, out)
     out[1] = sign * sumIm;
 }
 
-export function cZetaEM(sRe, sIm, out) {
+function cZetaEM(sRe, sIm, out) {
     const dr = sRe - 1;
     if (dr * dr + sIm * sIm < POLE_SQ) { out[0] = Infinity; out[1] = NaN; return; }
     let M = Math.ceil(1.25 * Math.abs(sIm) + 12);
@@ -489,7 +489,7 @@ export function cZetaEM(sRe, sIm, out) {
     out[1] = sumIm;
 }
 
-export function cZetaAc(sRe, sIm, out) {
+function cZetaAc(sRe, sIm, out) {
     if (!Number.isFinite(sRe) || !Number.isFinite(sIm)) { out[0] = NaN; out[1] = NaN; return; }
     if (sRe >= 0.5) { cZetaEM(sRe, sIm, out); return; }
     if (sRe === 0 && sIm === 0) { out[0] = -0.5; out[1] = 0; return; }

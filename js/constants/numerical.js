@@ -4,7 +4,6 @@ import { DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH } from './domain-dynamics.js';
 export const PI = Math.PI;
 export const TWO_PI = 2 * PI;
 export const HALF_PI = PI * 0.5;
-export const INV_TWO_PI = 1 / TWO_PI;
 export const LN2 = Math.LN2;
 export const LN_PI = Math.log(PI);
 export const LN_SQRT_2PI = 0.5 * Math.log(TWO_PI);
@@ -65,9 +64,7 @@ export const LIMITS = Object.freeze({
         foldTolRatio: 0.0004,
         foldMaxPts: 8192,
         imageDiscontinuity: 0.2,
-        imageMinSpan: 1e-12,
-        hueLutSize: 4096,
-        maxPixels: 0x3fffffff
+        imageMinSpan: 1e-12
     }),
     precision: Object.freeze({
         guardBits: 32,
@@ -83,14 +80,11 @@ export const LIMITS = Object.freeze({
     }),
     solver: Object.freeze({
         preimageDensityMin: 8,
-        preimageDensityMax: 64,
-        streamlineMaxSteps: 10000,
-        vectorDensityMax: 256
+        preimageDensityMax: 64
     })
 });
 
 export const MAX_POINTS_ADAPTIVE_DEFAULT = 10000;
-export const DEFAULT_POINTS_PER_LINE = 2500;
 
 export const ZETA_POLE = { re: 1, im: 0 };
 export const ZETA_REFLECTION_POINT_RE = 1.0;

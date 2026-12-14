@@ -3,6 +3,7 @@
 
 export {
     EXPRESSION_ERROR_MESSAGES,
+    compileMapEvaluator,
     compileNativeExpressionProgram,
     compileNativeDynamicAggregate,
     validateNativeAlgebraicExpression,
@@ -22,8 +23,6 @@ export {
     buildNativePlanarLines,
     buildNativePlanarPolyline,
     buildNativeManifoldCurves,
-    traceNativeStreamlines,
-    buildNativeVectorField,
     buildNativeTissot
 } from '../math/geometry-engine.js';
 
@@ -49,10 +48,7 @@ export {
 } from '../math/precision-bigint.js';
 
 export {
-    renderNativeMapContour,
     buildNativeImageMesh,
     buildNativeGridFold,
-    buildNativeFoldPreimageMarkers,
-    buildNativeRealSurface,
-    renderNativeRealContour
+    buildNativeFoldPreimageMarkers
 } from '../math/surfaces-engine.js';

@@ -17,7 +17,8 @@ import {
 const FUNCTION_IDS = Object.freeze({
     c: 0, cos: 1, sin: 2, tan: 3, sec: 4, exp: 5, ln: 6, sinh: 7, tanh: 8,
     asin: 9, atan: 10, gamma: 11, loggamma: 12, bessel: 13, power: 14,
-    mobius: 15, zeta: 16, polynomial: 17, algebraic_chaining: 18, identity: 19
+    mobius: 15, zeta: 16, polynomial: 17, algebraic_chaining: 18, identity: 19,
+    zeta_ac: 20
 });
 
 export const EXPRESSION_ERROR_MESSAGES = Object.freeze({
@@ -514,7 +515,7 @@ const _algVarsRe = Array.from({ length: _EXPR_POOL_DEPTH }, () => new Float64Arr
 const _algVarsIm = Array.from({ length: _EXPR_POOL_DEPTH }, () => new Float64Array(2));
 let _exprPoolIdx = 0;
 
-export function evalFunction(fnId, zRe, zIm, cRe, cIm, cfg, out) {
+function evalFunction(fnId, zRe, zIm, cRe, cIm, cfg, out) {
     switch (fnId) {
         case 0: out[0] = cRe; out[1] = cIm; return;
         case 1: cCos(zRe, zIm, out); return;
@@ -543,6 +544,7 @@ export function evalFunction(fnId, zRe, zIm, cRe, cIm, cfg, out) {
         case 17: cEvalPoly(zRe, zIm, cfg.polyRe, cfg.polyIm, cfg.polyCount, out); return;
         case 18: evalAlgebraic(zRe, zIm, cRe, cIm, cfg, 0, out); return;
         case 19: out[0] = zRe; out[1] = zIm; return;
+        case 20: cZeta(zRe, zIm, true, out); return;
         default: out[0] = NaN; out[1] = NaN; return;
     }
 }

@@ -419,7 +419,7 @@ function buildFullGridData(planeParams = zPlaneParams) {
     return syncFullGridSelection(data, pointSets);
 }
 
-export function buildTransformationGraphData(planeParams = zPlaneParams) {
+function buildTransformationGraphData(planeParams = zPlaneParams) {
     if (!graphModeActive() || !isGraphViewSupported()) return null;
     if (state.graphFullGridEnabled) return buildFullGridData(planeParams);
 

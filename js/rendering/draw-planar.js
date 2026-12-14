@@ -3,30 +3,27 @@ import { runtime } from '../store/runtime.js';
 import { requestUiRedraw } from './redraw-scheduler.js';
 import {
     COLOR_PROBE_MARKER, COLOR_PROBE_NEIGHBORHOOD, COLOR_CAUCHY_CONTOUR_Z, COLOR_CAUCHY_CONTOUR_W,
-    COLOR_PARTICLE, COLOR_FOCI, COLOR_PROBE_CONFORMAL_LINE_W_H, COLOR_PROBE_CONFORMAL_LINE_W_V,
-    COLOR_PROBE_CONFORMAL_LINE_Z_H, COLOR_PROBE_CONFORMAL_LINE_Z_V,
-    STREAMLINE_COLOR_MIN_MAG, STREAMLINE_COLOR_MAX_MAG
+    COLOR_FOCI, COLOR_PROBE_CONFORMAL_LINE_W_H, COLOR_PROBE_CONFORMAL_LINE_W_V,
+    COLOR_PROBE_CONFORMAL_LINE_Z_H, COLOR_PROBE_CONFORMAL_LINE_Z_V
 } from '../constants/colors.js';
 import { getCanvasTextColor } from '../frontend/theme.js';
-import { TWO_PI, DEFAULT_POINTS_PER_LINE, PROBE_CROSSHAIR_SIZE_FACTOR } from '../constants/numerical.js';
-import { LINE_WIDTH_NORMAL, PARTICLE_RADIUS } from '../constants/rendering.js';
+import { TWO_PI, PROBE_CROSSHAIR_SIZE_FACTOR } from '../constants/numerical.js';
+import { LINE_WIDTH_NORMAL } from '../constants/rendering.js';
 import { mapToCanvasCoords } from '../utils/canvas-utils.js';
 import { requireVisibleViewport, requireFiniteNumber, isFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
 import { getMappedTransformProfile, nativeOptionsForActiveMap } from '../native/map-runtime.js';
-import { getStreamlineColorByMagnitude } from '../analysis/streamline.js';
 import { getActiveMediaRaster, isMediaInputShape } from '../utils/raster-media.js';
 import { drawRasterWithWebGL } from './draw-image-webgl.js';
+import { drawVectorFieldGPU, updateAndDrawParticlesGPU, drawStreamlinesGPU } from './gpu-flow-renderer.js';
 import { generateCurrentInputShapePointSets, generateRadialDiscreteStepPointSets } from './shape-generators.js';
-import { hslToRgb, withSavedContext, drawCircleMarker } from './canvas-primitives.js';
+import { withSavedContext, drawCircleMarker } from './canvas-primitives.js';
 import { filterGraphFullGridPointSets } from './transformation-graph.js';
 import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
 import { evaluateNativePoints, nativeMapOptions } from '../native/complex-engine.js';
 import { queryComputeChannel } from '../native/compute-scheduler.js';
 
 const EPS = 1e-9;
-const STREAMLINE_COLOR_BUCKETS = 32;
 const PROBE_SEGMENTS = 60;
-const PARTICLE_REF_FPS = 60;
 const LINEAR_ROLES = new Set([
     'grid-horizontal', 'grid-vertical', 'grid-diagonal', 'grid-curvilinear-vertical',
     'polar-angular', 'logpolar-angular', 'line-horizontal', 'line-vertical'
@@ -420,94 +417,8 @@ function drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, options = {}
 }
 
 export function drawStreamlinesOnZPlane(ctx, planeParams, state, map, options = null) {
-    const vp = requireVisibleViewport(planeParams);
-    const [xMin, xMax] = vp.currentVisXRange, [yMin, yMax] = vp.currentVisYRange;
-    const progressKey = options?.cacheKey || [
-        map.signature, state.vectorFieldFunction,
-        requireFiniteNumber(state.streamlineStepSize, 'Streamline step size'),
-        requireFiniteNumber(state.streamlineMaxLength, 'Streamline maximum length'),
-        requireFiniteNumber(state.streamlineSeedDensityFactor, 'Streamline seed-density factor'),
-        xMin, xMax, yMin, yMax, planeParams.width, planeParams.height
-    ].join('|');
-
-    const rows = Math.max(2, Math.floor(Math.min(40, requireFiniteNumber(state.gridDensity * state.streamlineSeedDensityFactor, 'Streamline seed density'))));
-    const seeds = [];
-    for (let r = 0; r <= rows; r++) {
-        const y = yMin + (r / rows) * (yMax - yMin);
-        for (let c = 0; c <= rows; c++) seeds.push({ x: xMin + (c / rows) * (xMax - xMin), y });
-    }
-    const viewSpan = Math.max(xMax - xMin, yMax - yMin);
-    const res = queryComputeChannel('z-flow', `stream|${progressKey}`, 'traceNativeStreamlines', [{
-        map: nativeOptionsForActiveMap(map),
-        seeds, xRange: [xMin, xMax], yRange: [yMin, yMax],
-        stepSize: state.streamlineStepSize * viewSpan * 0.1,
-        maxSteps: state.streamlineMaxLength,
-        inverse: state.vectorFieldFunction === '1/f(z)'
-    }]);
-    if (!res.ready || !res.value) return false;
-
     options?.onReadyClear?.();
-    const { points, offsets } = res.value;
-    if (!points?.length || !offsets?.length) return true;
-
-    const magRange = Math.max(EPS, STREAMLINE_COLOR_MAX_MAG - STREAMLINE_COLOR_MIN_MAG);
-    const invMagRange = STREAMLINE_COLOR_BUCKETS / magRange;
-    const fast = hasFastMap(planeParams);
-    const ox = fast ? planeParams.origin.x : 0, oy = fast ? planeParams.origin.y : 0;
-    const sx = fast ? planeParams.scale.x : 0, sy = fast ? planeParams.scale.y : 0;
-    const PathCtor = getPathCtor(ctx);
-    const paths = new Array(STREAMLINE_COLOR_BUCKETS + 1);
-    const seedCount = offsets.length - 1;
-
-    for (let s = 0; s < seedCount; s++) {
-        const start = offsets[s], end = offsets[s + 1];
-        if (end - start < 2) continue;
-        let prevIdx = start * 3;
-        let ax, ay;
-        if (fast) {
-            ax = ox + points[prevIdx] * sx;
-            ay = oy - points[prevIdx + 1] * sy;
-        } else {
-            const p0 = mapToCanvasCoords(points[prevIdx], points[prevIdx + 1], planeParams);
-            ax = p0.x; ay = p0.y;
-        }
-        let openBucket = -1;
-        for (let k = start + 1; k < end; k++) {
-            const idx = k * 3;
-            let bx, by;
-            if (fast) {
-                bx = ox + points[idx] * sx;
-                by = oy - points[idx + 1] * sy;
-            } else {
-                const p1 = mapToCanvasCoords(points[idx], points[idx + 1], planeParams);
-                bx = p1.x; by = p1.y;
-            }
-            if (Number.isFinite(ax) && Number.isFinite(ay) && Number.isFinite(bx) && Number.isFinite(by)) {
-                let b = Math.round((points[prevIdx + 2] - STREAMLINE_COLOR_MIN_MAG) * invMagRange);
-                if (b < 0) b = 0; else if (b > STREAMLINE_COLOR_BUCKETS) b = STREAMLINE_COLOR_BUCKETS;
-                let path = paths[b];
-                if (!path) path = paths[b] = new PathCtor();
-                if (b !== openBucket) {
-                    path.moveTo(ax, ay);
-                    openBucket = b;
-                }
-                path.lineTo(bx, by);
-            } else {
-                openBucket = -1;
-            }
-            ax = bx; ay = by; prevIdx = idx;
-        }
-    }
-    withSavedContext(ctx, () => {
-        roundStroke(ctx, undefined, state.streamlineThickness);
-        for (let idx = 0; idx <= STREAMLINE_COLOR_BUCKETS; idx++) {
-            const path = paths[idx];
-            if (!path) continue;
-            ctx.strokeStyle = getStreamlineColorByMagnitude(STREAMLINE_COLOR_MIN_MAG + (idx / STREAMLINE_COLOR_BUCKETS) * magRange);
-            ctx.stroke(path);
-        }
-    });
-    return true;
+    return drawStreamlinesGPU(ctx, planeParams, state, map);
 }
 
 export function drawPlanarInputShape(ctx, planeParams) {
@@ -522,72 +433,8 @@ export function drawPlanarInputShape(ctx, planeParams) {
     });
 }
 
-const particleStepState = { gen: 0, lastAppliedGen: -1 };
-
 export function updateAndDrawParticles(ctx, planeParams, state, map, timestamp = null) {
-    if (!state.particleAnimationEnabled) {
-        runtime.particles.length = 0;
-        runtime.particlesLastUpdateTime = null;
-        return;
-    }
-    const vp = requireVisibleViewport(planeParams);
-    const [minX, maxX] = vp.currentVisXRange, [minY, maxY] = vp.currentVisYRange;
-    const spanX = maxX - minX, spanY = maxY - minY;
-    const target = Math.max(0, Math.floor(requireFiniteNumber(state.particleDensity, 'Particle density')));
-    const particles = runtime.particles;
-    while (particles.length < target) particles.push({ x: minX + Math.random() * spanX, y: minY + Math.random() * spanY, lifetime: 0 });
-    particles.length = target;
-
-    const now = isFiniteNumber(timestamp) ? timestamp : nowMs();
-    const prev = runtime.particlesLastUpdateTime;
-    runtime.particlesLastUpdateTime = now;
-    const dt = isFiniteNumber(prev) && now >= prev ? clamp((now - prev) / 1000, 0, 0.05) : 0;
-    const viewSpan = Math.max(spanX, spanY);
-    const dist = requireFiniteNumber(state.particleSpeed, 'Particle speed') * viewSpan * 0.1 * PARTICLE_REF_FPS * dt;
-    const maxLife = Math.max(0, requireFiniteNumber(state.particleMaxLifetime, 'Particle maximum lifetime')) / PARTICLE_REF_FPS;
-    const fast = hasFastMap(planeParams);
-
-    if (dist > 0 && particles.length) {
-        const key = `pt|${particleStepState.gen}|${map.signature}|${state.vectorFieldFunction}`;
-        const res = queryComputeChannel('particles', key, 'traceNativeStreamlines', [{
-            map: nativeOptionsForActiveMap(map),
-            seeds: particles.map(p => ({ x: p.x, y: p.y })),
-            xRange: [minX, maxX], yRange: [minY, maxY],
-            stepSize: dist, maxSteps: 2,
-            inverse: state.vectorFieldFunction === '1/f(z)'
-        }], { onReady: null });
-        if (res.ready && res.value && particleStepState.lastAppliedGen !== particleStepState.gen) {
-            particleStepState.lastAppliedGen = particleStepState.gen;
-            particleStepState.gen++;
-            const { points, offsets } = res.value;
-            particles.forEach((p, i) => {
-                p.lifetime = requireFiniteNumber(p.lifetime, 'Particle lifetime') + dt;
-                const start = offsets[i], count = offsets[i + 1] - start;
-                const alive = count >= 2;
-                if (alive) {
-                    const p1 = (start + 1) * 3;
-                    p.x = points[p1];
-                    p.y = points[p1 + 1];
-                }
-                if (!alive || p.lifetime > maxLife || p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
-                    p.x = minX + Math.random() * spanX; p.y = minY + Math.random() * spanY; p.lifetime = 0;
-                }
-            });
-        }
-    }
-
-    withSavedContext(ctx, () => {
-        ctx.fillStyle = COLOR_PARTICLE;
-        ctx.beginPath();
-        for (const p of particles) {
-            const cp = toCanvasXY(p.x, p.y, planeParams, fast);
-            if (cp.x >= 0 && cp.x <= planeParams.width && cp.y >= 0 && cp.y <= planeParams.height) {
-                ctx.moveTo(cp.x + PARTICLE_RADIUS, cp.y);
-                ctx.arc(cp.x, cp.y, PARTICLE_RADIUS, 0, TWO_PI);
-            }
-        }
-        ctx.fill();
-    });
+    updateAndDrawParticlesGPU(ctx, planeParams, state, map, timestamp);
 }
 
 function drawProbeSegment(ctx, planeParams, a, b, color) {
@@ -767,44 +614,6 @@ export function drawConformalIndicatrices(ctx, planeParams, indicatrices, view) 
 }
 
 export function drawZPlaneVectorField(ctx, planeParams, map, options = null) {
-    const vp = requireVisibleViewport(planeParams);
-    const density = clamp(Math.floor(requireFiniteNumber(appState.gridDensity, 'Vector-field density') * 0.75), 5, 25);
-    const arrowScale = requireFiniteNumber(appState.vectorFieldScale, 'Vector-field arrow scale');
-    const thickness = requireFiniteNumber(appState.vectorArrowThickness, 'Vector-field arrow thickness');
-    const headSize = requireFiniteNumber(appState.vectorArrowHeadSize, 'Vector-field arrow-head size');
-    const brightness = requireFiniteNumber(appState.domainBrightness, 'Vector-field brightness');
-    const cell = Math.min(planeParams.width / density, planeParams.height / density);
-    const len = cell * 0.38 * arrowScale, head = cell * headSize * 0.04;
-    const fast = hasFastMap(planeParams);
-    const vfKey = `vf|${map.signature}|${appState.vectorFieldFunction}|${density}|${vp.currentVisXRange.join(',')}|${vp.currentVisYRange.join(',')}`;
-    const res = queryComputeChannel('z-flow', vfKey, 'buildNativeVectorField', [{
-        map: nativeOptionsForActiveMap(map), xRange: vp.currentVisXRange, yRange: vp.currentVisYRange,
-        density, inverse: appState.vectorFieldFunction === '1/f(z)'
-    }]);
-    if (!res.ready || !res.value) return false;
     options?.onReadyClear?.();
-    const vectors = res.value;
-    withSavedContext(ctx, () => {
-        roundStroke(ctx, undefined, thickness);
-        for (let i = 0; i < vectors.length; i += 5) {
-            const vx = vectors[i], vy = vectors[i + 1], vre = vectors[i + 2], vim = vectors[i + 3], mag = vectors[i + 4];
-            if (!(mag > 0) || !Number.isFinite(mag)) continue;
-            const dx = vre / mag, dy = -vim / mag;
-            let hue = (Math.atan2(vim, vre) / TWO_PI) % 1;
-            if (hue < 0) hue += 1;
-            const rgb = hslToRgb(hue, 0.85, clamp(0.35 + Math.log(1 + mag) * 0.08 * brightness, 0.2, 0.85));
-            const color = `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;
-            const o = toCanvasXY(vx, vy, planeParams, fast);
-            const tipX = o.x + dx * len, tipY = o.y + dy * len;
-            const bx = tipX - dx * head * 2.5, by = tipY - dy * head * 2.5;
-            ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = thickness;
-            ctx.beginPath(); ctx.moveTo(o.x, o.y); ctx.lineTo(tipX, tipY); ctx.stroke();
-            ctx.beginPath();
-            ctx.moveTo(tipX, tipY);
-            ctx.lineTo(bx - dy * head, by + dx * head);
-            ctx.lineTo(bx + dy * head, by - dx * head);
-            ctx.closePath(); ctx.fill();
-        }
-    });
-    return true;
+    return drawVectorFieldGPU(ctx, planeParams, map, appState);
 }

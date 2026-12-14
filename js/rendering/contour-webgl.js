@@ -1,6 +1,14 @@
-import { MAX_POLY_DEGREE, PI } from '../constants/numerical.js';
-import { COMPLEX_MATH_LIBRARY_GLSL, createWebGLProgramShared } from './webgl-shared.js';
+import { state } from '../store/state.js';
+import { createWebGLProgramShared } from './webgl-shared.js';
 import { createDomainPaletteGlslSource, getDomainPaletteShaderId } from '../constants/domain-palettes.js';
+import { paletteLutFor } from '../constants/surface-palettes.js';
+import {
+    GpuFieldEvaluator,
+    compileStateToUnifiedExpression,
+    evaluateRealPullbackField,
+    setProgramUniforms,
+    inspectProgramMetadata
+} from './gpu-math-core.js';
 
 const FULLSCREEN_VS = `#version 300 es
 precision highp float;
@@ -73,42 +81,45 @@ void main() {
 }
 `;
 
-const MAP_CONTOUR_FS = `#version 300 es
+// Unified 2nd-pass isoline shader: reads the 1-pass GpuFieldEvaluator RGBA32F output
+// via 5 texelFetch calls (center + 4 cardinal neighbors) instead of re-evaluating f(z) 5x.
+const FIELD_CONTOUR_FS = `#version 300 es
 precision highp float;
+precision highp int;
 
-${COMPLEX_MATH_LIBRARY_GLSL}
+const float PI = 3.1415926535897932384626433832795;
+const float TWO_PI = 6.283185307179586476925286766559;
+
 ${createDomainPaletteGlslSource('contourPaletteColor')}
 ${CONTOUR_INK_GLSL}
 
-uniform vec2 u_resolution;
-uniform vec2 u_xRange;
-uniform vec2 u_yRange;
-uniform float u_funcId;
-uniform int u_chainCount;
-uniform vec2 u_mA, u_mB, u_mC, u_mD;
-uniform int u_polyDeg;
-uniform vec2 u_polyCoeffs[11];
-uniform float u_zetaCont, u_zetaRefl, u_fracPower;
-uniform int u_component, u_paletteId;
-uniform float u_brightness, u_contrast, u_saturation, u_lightnessCycles;
+uniform highp sampler2D u_fieldReTex;
+uniform highp sampler2D u_fieldImTex;
+uniform highp sampler2D u_paletteLutTex;
+uniform ivec2 u_fieldSize;
+uniform int u_colorMode; // 0 = complex domain coloring, 1 = real surface palette (height), 2 = real surface palette (phase)
+uniform int u_component; // 0 = real, 1 = imaginary, 2 = magnitude, 3 = phase
+uniform int u_paletteId;
+uniform float u_brightness;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_lightnessCycles;
+uniform float u_heightScale;
 uniform int u_contoursEnabled;
-uniform float u_interval, u_thickness;
+uniform float u_interval;
+uniform float u_thickness;
 
 out vec4 outColor;
 
-bool evalChained(vec2 z, out vec2 w) {
-    vec2 cur = z;
-    for (int i = 0; i < 16; i++) {
-        if (i >= u_chainCount) break;
-        vec2 nextVal;
-        if (!evaluateBasicFuncShared(
-            u_funcId, cur, u_mA, u_mB, u_mC, u_mD,
-            u_polyDeg, u_polyCoeffs, u_zetaCont, u_zetaRefl, u_fracPower, nextVal
-        )) return false;
-        cur = nextVal;
+bool fetchField(ivec2 px, out vec2 w) {
+    ivec2 clamped = clamp(px, ivec2(0), u_fieldSize - ivec2(1));
+    vec4 r = texelFetch(u_fieldReTex, clamped, 0);
+    vec4 im = texelFetch(u_fieldImTex, clamped, 0);
+    w = vec2(r.x + r.y, im.x + im.y);
+    if (isnan(w.x) || isnan(w.y) || isinf(w.x) || isinf(w.y) || abs(w.x) > 1.0e28 || abs(w.y) > 1.0e28) {
+        return false;
     }
-    w = cur;
-    return isFiniteVec2Compat(w);
+    return true;
 }
 
 float extractComponent(vec2 w) {
@@ -135,24 +146,38 @@ vec3 domainColor(vec2 w) {
     return clamp(scale * col + bias, 0.0, 1.0);
 }
 
+vec3 realSurfaceColor(vec2 w, float val) {
+    float t;
+    if (u_colorMode == 2) {
+        t = fract((atan(w.y, w.x) + PI) / TWO_PI);
+    } else {
+        float scaled = clamp(val * max(0.05, u_heightScale) * 0.25, -1.0, 1.0);
+        t = 0.5 + 0.5 * scaled;
+    }
+    int idx = clamp(int(floor(t * 255.0 + 0.5)), 0, 255);
+    return texelFetch(u_paletteLutTex, ivec2(idx, 0), 0).rgb;
+}
+
 float wrapDelta(float d) {
     return u_component == 3 ? d - floor((d + PI) / TWO_PI) * TWO_PI : d;
 }
 
 void main() {
-    vec2 uv = gl_FragCoord.xy / u_resolution;
-    vec2 z = vec2(mix(u_xRange.x, u_xRange.y, uv.x), mix(u_yRange.x, u_yRange.y, uv.y));
+    ivec2 px = ivec2(gl_FragCoord.xy);
     vec2 w;
-    if (!evalChained(z, w)) { outColor = vec4(6.0 / 255.0, 8.0 / 255.0, 15.0 / 255.0, 1.0); return; }
-    vec3 rgb = domainColor(w);
+    if (!fetchField(px, w)) {
+        outColor = vec4(6.0 / 255.0, 8.0 / 255.0, 15.0 / 255.0, 1.0);
+        return;
+    }
+    float centerVal = extractComponent(w);
+    vec3 rgb = (u_colorMode == 0) ? domainColor(w) : realSurfaceColor(w, centerVal);
+
     if (u_contoursEnabled != 0 && u_interval > 1e-9 && u_thickness > 0.0) {
-        float centerVal = extractComponent(w);
-        vec2 stepZ = vec2((u_xRange.y - u_xRange.x) / u_resolution.x, (u_yRange.y - u_yRange.x) / u_resolution.y);
         vec2 wL, wR, wD, wU;
-        bool okL = evalChained(z - vec2(stepZ.x, 0.0), wL);
-        bool okR = evalChained(z + vec2(stepZ.x, 0.0), wR);
-        bool okD = evalChained(z - vec2(0.0, stepZ.y), wD);
-        bool okU = evalChained(z + vec2(0.0, stepZ.y), wU);
+        bool okL = fetchField(px - ivec2(1, 0), wL);
+        bool okR = fetchField(px + ivec2(1, 0), wR);
+        bool okD = fetchField(px - ivec2(0, 1), wD);
+        bool okU = fetchField(px + ivec2(0, 1), wU);
         float dx = (okL && okR) ? 0.5 * wrapDelta(extractComponent(wR) - extractComponent(wL))
                  : (okR ? wrapDelta(extractComponent(wR) - centerVal)
                  : (okL ? wrapDelta(centerVal - extractComponent(wL)) : 0.0));
@@ -166,69 +191,84 @@ void main() {
 }
 `;
 
-const SUPPORTED_MAP_FUNC_IDS = Object.freeze({
-    cos: 1, sin: 2, tan: 3, sec: 4, exp: 5, ln: 6, mobius: 8, polynomial: 9,
-    zeta: 11, sinh: 12, tanh: 14, power: 15, asin: 18, atan: 19,
-    gamma: 20, loggamma: 21, bessel: 22
-});
-const COMPONENT_IDS = Object.freeze({ real: 0, imaginary: 1, magnitude: 2, phase: 3 });
-const _polyBuf = new Float32Array((MAX_POLY_DEGREE + 1) * 2);
+const COMPONENT_IDS = Object.freeze({ real: 0, imaginary: 1, imag: 1, magnitude: 2, phase: 3 });
 
 let _gpu = null;
-let _gpuUnavailable = false;
 
 function getContourGPU() {
-    if (_gpuUnavailable) return null;
     if (_gpu?.gl && !_gpu.gl.isContextLost()) return _gpu;
-    if (typeof document === 'undefined') { _gpuUnavailable = true; return null; }
-    try {
-        const canvas = document.createElement('canvas');
-        const gl = canvas.getContext('webgl2', {
-            alpha: true, antialias: false, depth: false, stencil: false,
-            premultipliedAlpha: false, preserveDrawingBuffer: true
-        });
-        if (!gl) { _gpuUnavailable = true; return null; }
-        const vao = gl.createVertexArray();
-        const scalarProgram = createWebGLProgramShared(gl, FULLSCREEN_VS, SCALAR_GRID_FS);
-        const mapProgram = createWebGLProgramShared(gl, FULLSCREEN_VS, MAP_CONTOUR_FS);
-        const gridTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, gridTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-        const getLocs = (prog, names) => Object.fromEntries(names.map(n => [n, gl.getUniformLocation(prog, n)]));
-        _gpu = {
-            canvas, gl, vao, gridTex, packBuf: null,
-            scalarProgram,
-            scalarLocs: getLocs(scalarProgram, [
-                'u_gridTex', 'u_resolution', 'u_srcSize', 'u_contoursEnabled', 'u_interval', 'u_thickness'
-            ]),
-            mapProgram,
-            mapLocs: getLocs(mapProgram, [
-                'u_resolution', 'u_xRange', 'u_yRange', 'u_funcId', 'u_chainCount',
-                'u_expBase', 'u_logBase', 'u_besselOrder', 'u_branchCutAngle',
-                'u_mA', 'u_mB', 'u_mC', 'u_mD', 'u_polyDeg', 'u_polyCoeffs',
-                'u_zetaCont', 'u_zetaRefl', 'u_fracPower',
-                'u_component', 'u_paletteId', 'u_brightness', 'u_contrast', 'u_saturation', 'u_lightnessCycles',
-                'u_contoursEnabled', 'u_interval', 'u_thickness'
-            ])
-        };
-        return _gpu;
-    } catch {
-        _gpuUnavailable = true;
-        return null;
+    if (typeof document === 'undefined') {
+        throw new Error('2D contour WebGL2 rendering requires a browser DOM.');
     }
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2', {
+        alpha: true,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
+        powerPreference: 'high-performance'
+    });
+    if (!gl) {
+        throw new Error('WebGL2 context unavailable for 2D contour rendering.');
+    }
+
+    const vao = gl.createVertexArray();
+    const scalarProgram = createWebGLProgramShared(gl, FULLSCREEN_VS, SCALAR_GRID_FS);
+    const fieldProgram = inspectProgramMetadata(gl, createWebGLProgramShared(gl, FULLSCREEN_VS, FIELD_CONTOUR_FS));
+    const fieldEvaluator = new GpuFieldEvaluator(gl);
+
+    const gridTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, gridTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const paletteLutTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, paletteLutTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array(256 * 4));
+
+    const getLocs = (prog, names) => Object.fromEntries(names.map(n => [n, gl.getUniformLocation(prog, n)]));
+    _gpu = {
+        canvas,
+        gl,
+        vao,
+        gridTex,
+        paletteLutTex,
+        paletteLutBuf: new Float32Array(256 * 4),
+        lastPaletteLutKey: '',
+        packBuf: null,
+        fieldEvaluator,
+        scalarProgram,
+        scalarLocs: getLocs(scalarProgram, [
+            'u_gridTex', 'u_resolution', 'u_srcSize', 'u_contoursEnabled', 'u_interval', 'u_thickness'
+        ]),
+        fieldProgram
+    };
+    return _gpu;
 }
 
-function drawAndBlit(gpu, ctx, width, height) {
+function uploadSurfacePaletteLut(gpu, paletteName, brightness, contrast, saturation) {
+    const key = `${paletteName}|${brightness}|${contrast}|${saturation}`;
+    if (gpu.lastPaletteLutKey === key) return;
+    const lut = paletteLutFor(paletteName, { brightness, contrast, saturation });
+    const buf = gpu.paletteLutBuf;
+    for (let i = 0; i < 256; i++) {
+        buf[i * 4] = lut[i * 3] ?? 0;
+        buf[i * 4 + 1] = lut[i * 3 + 1] ?? 0;
+        buf[i * 4 + 2] = lut[i * 3 + 2] ?? 0;
+        buf[i * 4 + 3] = 1.0;
+    }
     const { gl } = gpu;
-    gl.bindVertexArray(gpu.vao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
-    ctx.clearRect(0, 0, width, height);
-    ctx.drawImage(gpu.canvas, 0, 0, width, height);
+    gl.bindTexture(gl.TEXTURE_2D, gpu.paletteLutTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 1, 0, gl.RGBA, gl.FLOAT, buf);
+    gpu.lastPaletteLutKey = key;
 }
 
 function resizeGPUCanvas(gpu, width, height) {
@@ -236,15 +276,27 @@ function resizeGPUCanvas(gpu, width, height) {
         gpu.canvas.width = width;
         gpu.canvas.height = height;
     }
-    gpu.gl.viewport(0, 0, width, height);
+}
+
+function drawAndBlit(gpu, ctx, width, height) {
+    const { gl } = gpu;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.bindVertexArray(gpu.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(gpu.canvas, 0, 0, width, height);
 }
 
 export function renderScalarGridContourWebGL(ctx, width, height, scalarGrid, contourOpts) {
     const gpu = getContourGPU();
-    if (!gpu || !scalarGrid) return false;
+    if (!scalarGrid) throw new Error('Scalar grid contour rendering requires scalarGrid data.');
     const { values, colors, sourceWidth, sourceHeight } = scalarGrid;
     const count = sourceWidth * sourceHeight;
-    if (!values || !colors || count < 1 || values.length < count || colors.length < count * 3) return false;
+    if (!values || !colors || count < 1 || values.length < count || colors.length < count * 3) {
+        throw new Error('Scalar grid contour data is incomplete.');
+    }
 
     const needFloats = count * 4;
     if (!gpu.packBuf || gpu.packBuf.length < needFloats) gpu.packBuf = new Float32Array(needFloats);
@@ -259,6 +311,8 @@ export function renderScalarGridContourWebGL(ctx, width, height, scalarGrid, con
 
     const { gl } = gpu;
     resizeGPUCanvas(gpu, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, gpu.gridTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sourceWidth, sourceHeight, 0, gl.RGBA, gl.FLOAT, packed.subarray(0, needFloats));
@@ -276,66 +330,132 @@ export function renderScalarGridContourWebGL(ctx, width, height, scalarGrid, con
     return true;
 }
 
+/**
+ * Unified 2-pass WebGL2 Complex Map 2D Contour renderer:
+ *   Pass 1: GpuFieldEvaluator computes f(z) once per pixel (arbitrary OC, AC, Taylor,
+ *           derivatives, Dynamic Aggregates, and 96-bit BigInt camera).
+ *   Pass 2: FIELD_CONTOUR_FS fetches center + 4 cardinal neighbors via texelFetch.
+ * Zero CPU fallbacks.
+ */
 export function renderMapContourWebGL(ctx, width, height, opts) {
     const gpu = getContourGPU();
-    if (!gpu || !opts?.mapOptions) return false;
-
-    const mo = opts.mapOptions;
-    if (mo.derivativeOrder > 0 || mo.dynamicAggregate || (mo.chainingEnabled && mo.chainMode === 'zero_seed')) return false;
-    const chainCount = mo.chainingEnabled ? mo.chainCount : 1;
-    if (chainCount < 1 || chainCount > 16) return false;
-
-    const funcId = SUPPORTED_MAP_FUNC_IDS[mo.functionKey];
+    const runtimeState = opts.runtimeState || state;
     const compId = COMPONENT_IDS[opts.component];
-    if (funcId === undefined || compId === undefined) return false;
+    if (compId === undefined) throw new Error(`Unsupported 2D contour component: ${opts.component}`);
+    const paletteId = getDomainPaletteShaderId(opts.paletteId);
 
-    let paletteId;
-    try { paletteId = getDomainPaletteShaderId(opts.paletteId); } catch { return false; }
+    const compiled = compileStateToUnifiedExpression(runtimeState, { allowDynamic: true, sheetAware: false });
+    const useBigCam = Boolean(opts.planeParams && !opts.forceFloatBounds);
+    const bounds = !useBigCam && opts.xRange && opts.yRange
+        ? [opts.xRange[0], opts.yRange[0], opts.xRange[1], opts.yRange[1]]
+        : null;
+
+    // Pass 1: Evaluate the complex field once into RGBA32F FBO
+    const field = gpu.fieldEvaluator.evaluate({
+        width,
+        height,
+        compiled,
+        runtimeState,
+        planeParams: useBigCam ? opts.planeParams : null,
+        bounds,
+        gridMode: 0,
+        recurrenceMode: 0,
+        allowFastTier0: true
+    });
+
+    // Pass 2: 5-texelFetch neighbor-gradient isoline + domain coloring pass
+    const { gl } = gpu;
+    resizeGPUCanvas(gpu, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.useProgram(gpu.fieldProgram.program);
+    setProgramUniforms(gl, gpu.fieldProgram, {
+        u_fieldReTex: field.reTex,
+        u_fieldImTex: field.imTex,
+        u_paletteLutTex: gpu.paletteLutTex,
+        u_fieldSize: [width, height],
+        u_colorMode: 0,
+        u_component: compId,
+        u_paletteId: paletteId,
+        u_brightness: opts.style?.brightness ?? 1.0,
+        u_contrast: opts.style?.contrast ?? 1.0,
+        u_saturation: opts.style?.saturation ?? 1.0,
+        u_lightnessCycles: opts.style?.lightnessCycles ?? 1.0,
+        u_heightScale: 1.0,
+        u_contoursEnabled: opts.contoursEnabled ? 1 : 0,
+        u_interval: opts.contourInterval,
+        u_thickness: opts.contourThickness
+    });
+    // Explicitly upload ivec2 u_fieldSize (setProgramUniforms handles INT/FLOAT_VEC2)
+    const fieldSizeLoc = gpu.fieldProgram.uniformLocations.get('u_fieldSize')?.loc;
+    if (fieldSizeLoc) gl.uniform2i(fieldSizeLoc, width, height);
+
+    drawAndBlit(gpu, ctx, width, height);
+    return true;
+}
+
+/**
+ * Unified 2-pass WebGL2 Real Plot 2D Contour renderer:
+ *   Pass 1: Compiles real pullback u(x,y) + i*v(x,y) -> f(u + i*v) to canonical bytecode
+ *           and evaluates once per pixel on GPU via GpuFieldEvaluator.
+ *   Pass 2: 5-texelFetch neighbor-gradient isoline + surface palette LUT.
+ * Zero CPU fallbacks.
+ */
+export function renderRealFieldContourWebGL(ctx, width, height, opts) {
+    const gpu = getContourGPU();
+    const runtimeState = opts.runtimeState || state;
+    const compId = COMPONENT_IDS[opts.component ?? runtimeState.realPlotsOutputComponent];
+    if (compId === undefined) throw new Error(`Unsupported real contour component: ${opts.component}`);
+
+    const useBigCam = Boolean(opts.planeParams && !opts.forceFloatBounds);
+    const bounds = !useBigCam && opts.xRange && opts.yRange
+        ? [opts.xRange[0], opts.yRange[0], opts.xRange[1], opts.yRange[1]]
+        : null;
+
+    const field = evaluateRealPullbackField(gpu.fieldEvaluator, {
+        width,
+        height,
+        uExpr: opts.uExpr ?? runtimeState.realPlotsInputExpr ?? 'x',
+        vExpr: opts.vExpr ?? runtimeState.realPlotsImagExpr ?? 'y',
+        runtimeState,
+        planeParams: useBigCam ? opts.planeParams : null,
+        bounds,
+        gridMode: 0,
+        allowFastTier0: true
+    });
+
+    uploadSurfacePaletteLut(
+        gpu,
+        opts.palette ?? runtimeState.surfacePalette,
+        opts.brightness ?? runtimeState.realPlotsBrightness ?? 0.5,
+        opts.contrast ?? runtimeState.realPlotsContrast ?? 1.0,
+        opts.saturation ?? runtimeState.realPlotsSaturation ?? 1.0
+    );
 
     const { gl } = gpu;
     resizeGPUCanvas(gpu, width, height);
-    gl.useProgram(gpu.mapProgram);
-    const L = gpu.mapLocs;
-
-    gl.uniform2f(L.u_resolution, width, height);
-    gl.uniform2f(L.u_xRange, opts.xRange[0], opts.xRange[1]);
-    gl.uniform2f(L.u_yRange, opts.yRange[0], opts.yRange[1]);
-    gl.uniform1f(L.u_funcId, funcId);
-    gl.uniform1i(L.u_chainCount, chainCount);
-    gl.uniform2f(L.u_expBase, mo.expBase?.re ?? Math.E, mo.expBase?.im ?? 0);
-    gl.uniform2f(L.u_logBase, mo.logBase?.re ?? Math.E, mo.logBase?.im ?? 0);
-    gl.uniform2f(L.u_besselOrder, mo.besselOrder?.re ?? 0, mo.besselOrder?.im ?? 0);
-    gl.uniform1f(L.u_branchCutAngle, mo.branchCutAngle ?? PI);
-
-    gl.uniform2f(L.u_mA, mo.mobiusA?.re ?? 1, mo.mobiusA?.im ?? 0);
-    gl.uniform2f(L.u_mB, mo.mobiusB?.re ?? 0, mo.mobiusB?.im ?? 0);
-    gl.uniform2f(L.u_mC, mo.mobiusC?.re ?? 0, mo.mobiusC?.im ?? 0);
-    gl.uniform2f(L.u_mD, mo.mobiusD?.re ?? 1, mo.mobiusD?.im ?? 0);
-
-    const polyDeg = Math.max(0, Math.min(MAX_POLY_DEGREE, mo.polynomialN ?? 0));
-    gl.uniform1i(L.u_polyDeg, polyDeg);
-    _polyBuf.fill(0);
-    const coeffs = mo.polynomialCoeffs ?? [];
-    for (let i = 0; i <= polyDeg && i < coeffs.length; i++) {
-        _polyBuf[i * 2] = coeffs[i]?.re ?? 0;
-        _polyBuf[i * 2 + 1] = coeffs[i]?.im ?? 0;
-    }
-    gl.uniform2fv(L.u_polyCoeffs, _polyBuf);
-
-    gl.uniform1f(L.u_zetaCont, mo.zetaContinuationEnabled ? 1.0 : 0.0);
-    gl.uniform1f(L.u_zetaRefl, mo.zetaReflectionBoundary ?? 1.0);
-    gl.uniform1f(L.u_fracPower, mo.fractionalPowerN ?? 2.0);
-
-    gl.uniform1i(L.u_component, compId);
-    gl.uniform1i(L.u_paletteId, paletteId);
-    gl.uniform1f(L.u_brightness, opts.style?.brightness ?? 1);
-    gl.uniform1f(L.u_contrast, opts.style?.contrast ?? 1);
-    gl.uniform1f(L.u_saturation, opts.style?.saturation ?? 1);
-    gl.uniform1f(L.u_lightnessCycles, opts.style?.lightnessCycles ?? 1);
-
-    gl.uniform1i(L.u_contoursEnabled, opts.contoursEnabled ? 1 : 0);
-    gl.uniform1f(L.u_interval, opts.contourInterval);
-    gl.uniform1f(L.u_thickness, opts.contourThickness);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.useProgram(gpu.fieldProgram.program);
+    const colorMode = (opts.colorMode ?? runtimeState.realPlotsColorMode) === 'phase' ? 2 : 1;
+    setProgramUniforms(gl, gpu.fieldProgram, {
+        u_fieldReTex: field.reTex,
+        u_fieldImTex: field.imTex,
+        u_paletteLutTex: gpu.paletteLutTex,
+        u_colorMode: colorMode,
+        u_component: compId,
+        u_paletteId: 0,
+        u_brightness: 1.0,
+        u_contrast: 1.0,
+        u_saturation: 1.0,
+        u_lightnessCycles: 1.0,
+        u_heightScale: Number(opts.heightScale ?? runtimeState.realPlotsHeightScale ?? 1.0),
+        u_contoursEnabled: opts.contoursEnabled ? 1 : 0,
+        u_interval: opts.contourInterval,
+        u_thickness: opts.contourThickness
+    });
+    const fieldSizeLoc = gpu.fieldProgram.uniformLocations.get('u_fieldSize')?.loc;
+    if (fieldSizeLoc) gl.uniform2i(fieldSizeLoc, width, height);
 
     drawAndBlit(gpu, ctx, width, height);
     return true;

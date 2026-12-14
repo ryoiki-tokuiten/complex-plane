@@ -29,11 +29,8 @@ export const COLOR_PROBE_CONFORMAL_LINE_W_V = 'rgba(255, 165, 0, 0.9)';
 export const COLOR_CAUCHY_CONTOUR_Z = 'rgb(255, 160, 0)';
 export const COLOR_CAUCHY_CONTOUR_W = 'rgb(255, 160, 0)';
 
-// Streamlines and Particles
-export const COLOR_STREAMLINE = 'rgba(200, 200, 255, 0.75)';
+// Streamlines
 export const STREAMLINE_COLOR_MIN_MAG = 0.0;
 export const STREAMLINE_COLOR_MAX_MAG = 5.0;
 export const STREAMLINE_COLOR_LOW_MAG = { r: 0, g: 0, b: 255 };
 export const STREAMLINE_COLOR_HIGH_MAG = { r: 255, g: 0, b: 0 };
-
-export const COLOR_PARTICLE = 'rgba(255, 255, 0, 0.9)';
