@@ -6,7 +6,7 @@ const GRID_DENSITY_LIMITS = Object.freeze({
     extended: 250,
     foldDefault: 100,
     layerLock: 150,
-    dotsDefault: 250
+    dotsDefault: 100
 });
 
 function isExtendedGridDensityNeeded(source = state) {

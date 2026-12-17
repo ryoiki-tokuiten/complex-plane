@@ -10,6 +10,7 @@ import { syncGridDensityControls } from './grid-density.js';
 import { setNavigationModeEnabled } from '../navigation-plane.js';
 import { updateDynamicPlotting } from './ui-state.js';
 import { getDefaultInputShapeForManifold } from '../rendering/manifold-registry.js';
+import { resetManifoldTransformationCycle } from '../rendering/manifold-transformation-animation.js';
 
 const COORD_RE = /^\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*\)$/i;
 let lastCopiedCoords = '';
@@ -205,7 +206,9 @@ export function getZPlaneMenuItems() {
         checkItem('dynamic_plotting_z', 'Dynamic plotting', state.dynamicPlotting?.enabled, () => {
             const next = !state.dynamicPlotting?.enabled;
             updateDynamicPlotting(d => { d.enabled = next; if (!next) d.playback.playing = false; }, { preservePreset: true });
-        })
+        }),
+        { type: 'divider' },
+        { id: 'extra_z', label: 'Extra', type: 'menuitem', children: panelSubmenu('extra') }
     );
     return items;
 }
@@ -233,12 +236,37 @@ export function getWPlaneMenuItems() {
         checkItem('manifold_3d_w', '3D manifolds', state.manifold3dViewEnabled, () => {
             state.manifold3dViewEnabled = !state.manifold3dViewEnabled;
             if (state.manifold3dViewEnabled) {
+                const prevShape = state.currentInputShape;
+                const nextShape = prevShape === 'media'
+                    ? prevShape
+                    : getDefaultInputShapeForManifold(state.selectedManifold);
                 Object.assign(state, {
-                    domainColoringEnabled: false, foldSurface3dEnabled: false, manifoldTransformationEnabled: false,
-                    manifoldTransformationProgressW: 1.0, currentInputShape: getDefaultInputShapeForManifold(state.selectedManifold)
+                    domainColoringEnabled: false,
+                    foldSurface3dEnabled: false,
+                    manifoldTransformationEnabled: true,
+                    manifoldTransformationProgressZ: 0.0,
+                    manifoldTransformationProgressW: 0.0,
+                    manifoldTransformationPlayingZ: true,
+                    manifoldTransformationPlayingW: true,
+                    currentInputShape: nextShape
                 });
+                if (nextShape === 'grid_dots') {
+                    syncGridDensityControls();
+                } else if (prevShape === 'grid_dots' && state.gridDensity > 50) {
+                    state.gridDensity = 15;
+                }
                 if (state.riemannSurfaceEnabled) Object.assign(state, { riemannSurfaceEnabled: false, show2DContourPlot: false });
-            } else state.manifoldTransformationEnabled = false;
+                resetManifoldTransformationCycle({ startProgress: 0, playing: true });
+            } else {
+                Object.assign(state, {
+                    manifoldTransformationEnabled: false,
+                    manifoldTransformationPlayingZ: false,
+                    manifoldTransformationPlayingW: false
+                });
+                if (state.currentInputShape !== 'grid_dots' && state.gridDensity > 50) {
+                    state.gridDensity = 15;
+                }
+            }
             requestDomainRedraw(true); requestUiRedraw();
         }, { children: panelSubmenu('manifold') }),
         checkItem('riemann_surface_w', 'Riemann surface', state.riemannSurfaceEnabled, () => {

@@ -122,7 +122,7 @@ const fadeColor = (rgba, alpha, fade) => (fade > 0 ? rgba.replace(/[\d.]+\)$/, `
 
 export function drawGrid(ctx, params, options = {}) {
     const { currentVisXRange: xRange, currentVisYRange: yRange } = requireVisibleViewport(params, 'Canvas plane');
-    const gridOpacity = state.backgroundGridOpacity ?? 1.0;
+    const gridOpacity = state.backgroundGridOpacity ?? 1.5;
     if (gridOpacity <= 0) return;
 
     const targetCount = options.targetCount ?? requireFiniteNumber(state.gridDensity, 'Grid density');
@@ -231,10 +231,17 @@ export function drawAxes(ctx, params, labelOrOptions, maybeYLabel) {
             ctx.textBaseline = isX ? 'top' : 'middle';
             let lastXRight = -Infinity;
             let lastY = Infinity;
+            const seenLabels = new Set();
             for (let i = 0; i <= maxIdx; i++) {
                 const v = start + i * step;
                 const pt = isX ? mapToCanvasCoords(v, 0, params) : mapToCanvasCoords(0, v, params);
                 let label = formatAxisTick(v, step);
+                if (label !== '') {
+                    const parsed = Number(label);
+                    if (!Number.isFinite(parsed) || Math.abs(parsed - v) > step * 0.25 || seenLabels.has(label)) {
+                        label = '';
+                    }
+                }
                 if (!isX && label === '0' && origin.x > 10 && origin.x < params.width - 10) label = '';
                 if (opts.showTickLabels && label !== '') {
                     if (isX) {
@@ -243,10 +250,12 @@ export function drawAxes(ctx, params, labelOrOptions, maybeYLabel) {
                         if (left >= lastXRight + 8) {
                             ctx.fillText(label, pt.x, pt.y + 5);
                             lastXRight = pt.x + halfW;
+                            seenLabels.add(label);
                         }
                     } else if (Math.abs(lastY - pt.y) >= 14) {
                         ctx.fillText(label, pt.x - 5, pt.y);
                         lastY = pt.y;
+                        seenLabels.add(label);
                     }
                 }
                 ctx.beginPath();

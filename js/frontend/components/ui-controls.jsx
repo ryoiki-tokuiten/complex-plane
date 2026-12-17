@@ -8,6 +8,15 @@ import { toggleUploadedVideoPlayback, videoPlaybackUi } from '../../utils/raster
 import { isComputeGroupBusy, subscribeComputeActivity } from '../../native/compute-scheduler.js';
 import { domainStatus } from '../../rendering/domain-coloring.js';
 import { LIMITS } from '../../constants/numerical.js';
+import {
+    CONTOUR_INTERVAL_SLIDER_MAX,
+    CONTOUR_THICKNESS_MAX,
+    CONTOUR_THICKNESS_MIN,
+    CONTOUR_THICKNESS_STEP,
+    formatContourInterval,
+    formatContourThickness,
+    sliderFromContourInterval
+} from '../contour-scale.js';
 
 const SPEEDS = ['0.01', '0.1', '0.5', '1', '2'];
 const HOST_CHANNELS = {
@@ -61,13 +70,13 @@ export function CheckboxControl({ id, label, textId, tooltip, groupClass = 'cont
 }
 
 export function ContourControls({ prefix, checkboxTooltip, panelClass = '', wrapSlider = false }) {
-    const slider = (field, label, min, max, step, val) => {
-        const input = <Ui as="input" type="range" id={`${prefix}_contour_${field}_slider`} min={min} max={max} step={step} value={val} />;
+    const slider = (field, label, min, max, step, val, displayVal = val, extraProps = {}) => {
+        const input = <Ui as="input" type="range" id={`${prefix}_contour_${field}_slider`} min={min} max={max} step={step} value={val} {...extraProps} />;
         return (
             <div class="control-group contour-slider-field">
                 <div class="contour-slider-label">
                     <label for={`${prefix}_contour_${field}_slider`}>{label}</label>
-                    <Ui as="output" id={`${prefix}_contour_${field}_value_display`}>{val}</Ui>
+                    <Ui as="output" id={`${prefix}_contour_${field}_value_display`}>{displayVal}</Ui>
                 </div>
                 {wrapSlider ? <div class="slider-container">{input}</div> : input}
             </div>
@@ -83,8 +92,11 @@ export function ContourControls({ prefix, checkboxTooltip, panelClass = '', wrap
                 </label>
             </div>
             <Ui as="div" id={`${prefix}_contours_details`} class={`contour-controls-panel${panelClass ? ` ${panelClass}` : ''} hidden`}>
-                {slider('interval', 'Interval', '0.05', '5.00', '0.05', '2.00')}
-                {slider('thickness', 'Line width', '0.2', '5.0', '0.1', '0.5')}
+                {slider('interval', 'Interval', '0', String(CONTOUR_INTERVAL_SLIDER_MAX), '1', String(sliderFromContourInterval(2)), formatContourInterval(2), {
+                    'data-scale': 'contour-log',
+                    'data-tooltip': 'Spacing between contour levels (0.02–500; click value to enter any positive interval)'
+                })}
+                {slider('thickness', 'Line width', String(CONTOUR_THICKNESS_MIN), String(CONTOUR_THICKNESS_MAX), String(CONTOUR_THICKNESS_STEP), '0.5', formatContourThickness(0.5))}
                 <div class="contour-action-row">
                     <Ui as="button" id={`${prefix}_show_2d_contour_btn`} class="contour-2d-toggle-btn" type="button">
                         <Icon name="image" />

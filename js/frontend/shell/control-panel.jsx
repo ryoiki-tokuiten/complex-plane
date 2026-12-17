@@ -125,6 +125,7 @@ function CustomFunctionSection() {
     const isCustomModified = useAppState('algebraicChainingEnabled') || useAppState('chainingEnabled');
     const isFractal = useAppState('controlCategory') === 'fractals';
     const mode = useAppState('customFunctionMode') === 'builder' ? 'builder' : 'expression';
+    const progressiveIter = useAppState('progressiveIterationEnabled');
     return (
         <Ui as="div" id="algebraic_chaining_params" class={`inspector-section${isCustomModified ? ' is-custom-active' : ''}`}>
             <div class="inspector-static-header">
@@ -183,6 +184,24 @@ function CustomFunctionSection() {
                                 <div class="slider-container">
                                     <Ui as="input" type="range" id="chain_count_slider" name="chain_count_slider" min="1" max="3000" step="1" value="1" data-tooltip="Number of iterations" />
                                 </div>
+                            </div>
+                            <div class="control-group control-group-flush">
+                                <label for="enable_progressive_iteration_cb" class="slider-label" data-tooltip="Render output-chained maps iteration by iteration with on-canvas playback controls">
+                                    <input
+                                        type="checkbox"
+                                        id="enable_progressive_iteration_cb"
+                                        checked={Boolean(progressiveIter)}
+                                        onChange={e => {
+                                            const checked = e.currentTarget.checked;
+                                            state.progressiveIterationEnabled = checked;
+                                            if (typeof localStorage !== 'undefined') {
+                                                localStorage.setItem('complex_progressiveIterationEnabled_v2', String(checked));
+                                            }
+                                        }}
+                                    />
+                                    <span class="custom-checkbox-visual" />
+                                    See progressive disclosure iteration by iteration
+                                </label>
                             </div>
                         </Ui>
                     </Ui>
@@ -271,6 +290,7 @@ export function ControlPanel() {
                             <div class="function-button-grid function-button-grid--two">
                                 <Ui as="button" id="select_mandelbrot_btn" class="fn-key-btn" data-tooltip="Mandelbrot: f(w,c) = w² + c from z₀ = 0">Mandelbrot</Ui>
                                 <Ui as="button" id="select_newton_fractal_btn" class="fn-key-btn" data-tooltip="Newton fractal for z³ − 1">Newton</Ui>
+                                <Ui as="button" id="select_tan_sec_btn" class="fn-key-btn fn-key-btn--wide" data-tooltip="Output chaining recursion of tan(sec(z)) for 55 steps">tan(tan(...sec(z)))</Ui>
                             </div>
                         </div>
                     </Ui>

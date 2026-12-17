@@ -1912,7 +1912,9 @@ export function buildUniversalComputeShader(profile = 'PROFILE_DC') {
         ivec2 px = ivec2(gl_FragCoord.xy);
         w = cqs(texelFetch(u_prevRe, px, 0), texelFetch(u_prevIm, px, 0));
         if (w.re.w >= 1e30) {
-          outRe = vec4(w.re.xyz, (u_canMirrorTag == 1) ? 2e30 : 1e30);
+          float rw = (u_canMirrorTag == 1) ? 2e30 : 1e30;
+          ${isField ? 'if (u_recurrenceMode == 0 && (u_completedSteps + u_batchSteps) >= u_totalSteps && !isnan(w.re.x) && !isinf(w.re.x)) rw = 0.0;' : ''}
+          outRe = vec4(w.re.xyz, rw);
           outIm = w.im;
           return;
         }
@@ -1959,7 +1961,7 @@ export function buildUniversalComputeShader(profile = 'PROFILE_DC') {
             float phaseTurn = fract(0.22 * log2(nu + 1.0));
             float phi = phaseTurn * TAU - PI;
             float R = 5.6568542;
-            w = cqs(vec4(R * cos(phi), 0.0, 0.0, 1e30), vec4(R * sin(phi), 0.0, 0.0, 0.0));
+            w = cqs(vec4(R * cos(phi), 0.0, 0.0, 1e30), vec4(R * sin(phi), 0.0, 0.0, ${isField ? 'nu' : '0.0'}));
             break;
           }
           w = wNext;
@@ -1976,7 +1978,7 @@ export function buildUniversalComputeShader(profile = 'PROFILE_DC') {
             float rootAngle = atan(wNext.im.x, wNext.re.x);
             float phi = rootAngle + 0.55 * sin(nu * 0.32);
             float R = 5.6568542;
-            w = cqs(vec4(R * cos(phi), 0.0, 0.0, 1e30), vec4(R * sin(phi), 0.0, 0.0, 0.0));
+            w = cqs(vec4(R * cos(phi), 0.0, 0.0, 1e30), vec4(R * sin(phi), ${isField ? 'wNext.re.x, wNext.im.x, nu' : '0.0, 0.0, 0.0'}));
             break;
           }
           prevDiff2 = max(1e-20, diff2);

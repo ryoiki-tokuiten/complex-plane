@@ -26,6 +26,7 @@ import { applyTheme, loadThemePreferences } from './theme.js';
 import { applyFractalPreset, isFractalPresetKey } from '../analysis/fractal-presets.js';
 import { initPanelLayoutManager, refreshPanelLayout, resetAllPanelLayouts } from '../ui/panel-layout-manager.js';
 import { initScrubbableOutputs } from './scrubbable-outputs.js';
+import { clampContourInterval, contourIntervalFromSlider } from './contour-scale.js';
 import { resolveActiveMap } from '../math/active-map.js';
 import { validateExpression } from '../math/expression/index.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
@@ -42,6 +43,7 @@ import { isFoldableInputShape } from '../rendering/shape-generators.js';
 import { nativeMapOptions, validateNativeAlgebraicExpression } from '../native/complex-engine.js';
 import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { getDefaultInputShapeForManifold } from '../rendering/manifold-registry.js';
+import { resetManifoldTransformationCycle } from '../rendering/manifold-transformation-animation.js';
 import { resetRiemannSurfaceViews } from '../rendering/webgl-riemann-surface.js';
 import { findNearestDynamicSample, formatDynamicSampleTooltip } from '../rendering/draw-dynamic-plotting.js';
 import { drawFourier3DPipeline } from '../rendering/fourier-3d-pipeline.js';
@@ -203,7 +205,7 @@ const FRACTAL_RESTORE_KEYS = [
 const FUNCTION_KEYS = [
     'cos', 'sin', 'tan', 'sec', 'exp', 'ln', 'sinh', 'tanh', 'asin', 'atan',
     'power', 'mobius', 'zeta', 'gamma', 'loggamma', 'bessel', 'polynomial',
-    'mandelbrot', 'newton_fractal', 'laplace'
+    'mandelbrot', 'newton_fractal', 'tan_sec', 'laplace'
 ];
 
 const EVENT_PROPS = {
@@ -216,7 +218,7 @@ const EVENT_PROPS = {
 
 const DOMAIN_DIRTY_KEYS = new Set([
     'a0', 'b0', 'circleR', 'mediaSize', 'mediaOpacity', 'mediaAspectRatio', 'mediaVersion',
-    'vectorFieldScale', 'zPlaneZoom', 'wPlaneZoom', 'fractionalPowerN', 'manifoldSurfaceOpacity', 'manifoldGridOpacity'
+    'vectorFieldScale', 'zPlaneZoom', 'wPlaneZoom', 'fractionalPowerN', 'manifoldSurfaceOpacity', 'manifoldGridOpacity', 'manifoldSurfaceSize'
 ]);
 
 const ANIMATION_RANGES = { a0: [-5, 5, 0.05], b0: [-5, 5, 0.05], circleR: [0.1, 10, 0.05], fractionalPowerN: [-5, 5, 0.05] };
@@ -819,16 +821,43 @@ export function createFrontendActions() {
         on(controlKeyFromId(id), 'click', e => { e.preventDefault(); e.stopPropagation(); smoothZoomPlane(plane, f); });
     }
     bindSelect('manifoldShapeSelector', 'selectedManifold', () => {
-        if (!isMediaInputShape()) state.currentInputShape = getDefaultInputShapeForManifold(state.selectedManifold);
+        if (!isMediaInputShape()) {
+            const prevShape = state.currentInputShape;
+            const nextShape = getDefaultInputShapeForManifold(state.selectedManifold);
+            state.currentInputShape = nextShape;
+            if (nextShape === 'grid_dots') {
+                syncGridDensityControls();
+            } else if (prevShape === 'grid_dots' && state.gridDensity > 50) {
+                state.gridDensity = 15;
+            }
+        }
+        if (state.manifold3dViewEnabled && state.manifoldTransformationEnabled) {
+            resetManifoldTransformationCycle({ startProgress: 0, playing: true });
+        }
         redrawDomain(true);
     });
     bindCheckbox('enableManifoldTransformationCb', 'manifoldTransformationEnabled', () => {
         if (state.manifoldTransformationEnabled) {
-            state.domainColoringEnabled = false; state.foldSurface3dEnabled = false; syncGridDensityControls();
+            state.domainColoringEnabled = false; state.foldSurface3dEnabled = false;
             state.manifold3dViewEnabled = true; state.riemannSurfaceEnabled = false; state.show2DContourPlot = false;
-            Object.assign(state, { manifoldTransformationProgressZ: 0, manifoldTransformationProgressW: 0, manifoldTransformationPlayingZ: true, manifoldTransformationPlayingW: true });
+            if (!isMediaInputShape()) {
+                const prevShape = state.currentInputShape;
+                const nextShape = getDefaultInputShapeForManifold(state.selectedManifold);
+                state.currentInputShape = nextShape;
+                if (nextShape === 'grid_dots') {
+                    syncGridDensityControls();
+                } else if (prevShape === 'grid_dots' && state.gridDensity > 50) {
+                    state.gridDensity = 15;
+                }
+            }
+            resetManifoldTransformationCycle({ startProgress: 0, playing: true });
         } else {
-            Object.assign(state, { manifoldTransformationPlayingZ: false, manifoldTransformationPlayingW: false, manifoldTransformationProgressW: 1 });
+            Object.assign(state, {
+                manifoldTransformationPlayingZ: false,
+                manifoldTransformationPlayingW: false,
+                manifoldTransformationProgressZ: 1,
+                manifoldTransformationProgressW: 1
+            });
         }
         redrawDomain(true);
     });
@@ -852,7 +881,7 @@ export function createFrontendActions() {
     [
         ['gridDensitySlider', 'gridDensity', parseInt10], ['riemannSurfaceResolutionSlider', 'riemannSurfaceResolution', parseInt10],
         ['neighborhoodSizeSlider', 'probeNeighborhoodSize'], ['manifoldSurfaceOpacitySlider', 'manifoldSurfaceOpacity'],
-        ['manifoldGridOpacitySlider', 'manifoldGridOpacity'], ['riemannSurfaceSheetsSlider', 'riemannSurfaceSheets', parseInt10],
+        ['manifoldGridOpacitySlider', 'manifoldGridOpacity'], ['manifoldSurfaceSizeSlider', 'manifoldSurfaceSize'], ['riemannSurfaceSheetsSlider', 'riemannSurfaceSheets', parseInt10],
         ['riemannSurfaceBranchCenterSlider', 'riemannSurfaceBranchCenter', parseInt10],
         ['riemannSurfaceHeightScaleSlider', 'riemannSurfaceHeightScale'], ['gridSurface3DHeightScaleSlider', 'foldSurfaceHeightScale'],
         ['riemannSurfaceHeightClipSlider', 'riemannSurfaceHeightClip'], ['vectorFieldScaleSlider', 'vectorFieldScale'],
@@ -907,7 +936,16 @@ export function createFrontendActions() {
 
     ['realPlots', 'riemannSurface', 'laplace'].forEach(p => {
         bindCheckbox(`${p}ContoursCb`, 'contoursEnabled', requestUiRedraw);
-        bindSlider(`${p}ContourIntervalSlider`, 'contourInterval', parseFloat, requestUiRedraw);
+        on(`${p}ContourIntervalSlider`, 'input', (_e, el) => {
+            if (el.dataset.exactValue) {
+                const exact = parseFloat(el.dataset.exactValue);
+                delete el.dataset.exactValue;
+                if (Number.isFinite(exact) && exact > 0) state.contourInterval = clampContourInterval(exact);
+            } else {
+                state.contourInterval = contourIntervalFromSlider(parseFloat(el.value));
+            }
+            requestUiRedraw();
+        });
         bindSlider(`${p}ContourThicknessSlider`, 'contourThickness', parseFloat, requestUiRedraw);
         on(`${p}Show2DContourBtn`, 'click', () => { state.show2DContourPlot = !state.show2DContourPlot; requestUiRedraw(); });
     });

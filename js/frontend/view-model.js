@@ -21,6 +21,7 @@ import { controlKeyFromId } from './ui-state.js';
 import { animations } from './animation-controller.js';
 import { getCauchyDisplay, getWindingDisplay } from '../analysis/cauchy.js';
 import { isGraphViewSupported } from '../rendering/transformation-graph.js';
+import { formatContourInterval, formatContourThickness, sliderFromContourInterval } from './contour-scale.js';
 
 const EPS = 1e-9;
 const modelProps = new Map();
@@ -116,6 +117,7 @@ const FLOW_VALUE_BINDINGS = [
 const SURFACE_VALUE_BINDINGS = [
     ['manifoldSurfaceOpacityValueDisplay', 'manifoldSurfaceOpacity', 2, 'manifoldSurfaceOpacitySlider'],
     ['manifoldGridOpacityValueDisplay', 'manifoldGridOpacity', 2, 'manifoldGridOpacitySlider'],
+    ['manifoldSurfaceSizeValueDisplay', 'manifoldSurfaceSize', 2, 'manifoldSurfaceSizeSlider'],
     ['riemannSurfaceSheetsValueDisplay', 'riemannSurfaceSheets', null, 'riemannSurfaceSheetsSlider'],
     ['riemannSurfaceBranchCenterValueDisplay', 'riemannSurfaceBranchCenter', null, 'riemannSurfaceBranchCenterSlider'],
     ['riemannSurfaceHeightScaleValueDisplay', 'riemannSurfaceHeightScale', 2, 'riemannSurfaceHeightScaleSlider'],
@@ -321,10 +323,10 @@ function syncComplexParameterControls() {
 
 function syncContourControls(prefix) {
     setChecked(`${prefix}ContoursCb`, state.contoursEnabled);
-    setValue(`${prefix}ContourIntervalSlider`, state.contourInterval);
-    setFixed(`${prefix}ContourIntervalValueDisplay`, state.contourInterval, 2);
+    setValue(`${prefix}ContourIntervalSlider`, sliderFromContourInterval(state.contourInterval));
+    setText(`${prefix}ContourIntervalValueDisplay`, formatContourInterval(state.contourInterval));
     setValue(`${prefix}ContourThicknessSlider`, state.contourThickness);
-    setFixed(`${prefix}ContourThicknessValueDisplay`, state.contourThickness, 1);
+    setText(`${prefix}ContourThicknessValueDisplay`, formatContourThickness(state.contourThickness));
     setHidden(`${prefix}ContoursDetails`, !state.contoursEnabled);
 }
 
@@ -619,6 +621,7 @@ function syncApplicationShell() {
     setHidden('fractalsGridContainer', state.controlCategory !== 'fractals');
     const activeBaseFn = state.algebraicChainingEnabled ? state.selectedBaseFunction : state.currentFunction;
     STANDARD_FUNCTIONS.forEach(k => setActive(`select${k[0].toUpperCase()}${k.slice(1)}Btn`, state.controlCategory === 'complex_functions' && activeBaseFn === k));
+    ['mandelbrot', 'newton_fractal', 'tan_sec'].forEach(k => setActive(controlKeyFromId(`select_${k}_btn`), state.controlCategory === 'fractals' && state.currentFunctionPreset === k));
     patchClass('controlsOptionsSection', 'is-collapsed', state.topControlsCollapsed);
 
     [
@@ -732,7 +735,7 @@ function updateTitlesAndGlobalUI() {
         setHidden('domainColoringOptionsDiv', !state.domainColoringEnabled && state.contextMenuPanel !== 'domain');
         setHidden('orbitColoringModeGroup', !(state.domainColoringEnabled && state.chainingEnabled));
         setValue('orbitColoringModeSelect', normalizeOrbitColoringMode(state.orbitColoringMode));
-        setValue('domainResScaleSelect', String(state.domainResScale || 1.5));
+        setValue('domainResScaleSelect', String(state.domainResScale || 2));
         setChecked('domainShowModulusCb', state.domainShowModulus !== false);
         setChecked('domainShowPhaseCb', Boolean(state.domainShowPhase));
         setChecked('showDomainColoringKeyCb', state.domainColoringKeyVisible);
@@ -751,7 +754,9 @@ function updateTitlesAndGlobalUI() {
         const manifoldActive = Boolean(state.manifold3dViewEnabled);
         const transformActive = Boolean(state.manifoldTransformationEnabled && manifoldActive);
         const foldActive = state.foldSurface3dEnabled && (state.currentInputShape === 'media' || isFoldableInputShape(state.currentInputShape));
-        ['zPlaneTransformationOverlay', 'zPlaneThreejsContainer', 'wPlaneTransformationOverlay'].forEach(k => setHidden(k, !transformActive));
+        setHidden('zPlaneThreejsContainer', !transformActive);
+        setHidden('wPlaneTransformationOverlay', !transformActive);
+        setHidden('zPlaneTransformationOverlay', !(transformActive && state.isZFullScreen));
         setHidden('zPlaneCanvas', transformActive);
         setHidden('wPlaneThreejsContainer', !manifoldActive);
         setHidden('wPlaneCanvas', manifoldActive || state.riemannSurfaceEnabled || foldActive);

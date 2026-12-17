@@ -163,10 +163,12 @@ void main() {
         float valDeriv = length(vec2(dFdx(v_scalarVal), dFdy(v_scalarVal)));
         if (valDeriv > 1.0e-6) {
             float safeInterval = max(u_contourInterval, 1.0e-6);
+            float spacingFade = 1.0 - smoothstep(0.22, 0.45, valDeriv / safeInterval);
             float contourCoord = v_scalarVal / safeInterval;
             float distToContour = abs(contourCoord - floor(contourCoord + 0.5)) * safeInterval;
             float pixelDist = distToContour / valDeriv;
-            float lineIntensity = 1.0 - smoothstep(max(0.0, u_contourThickness - 0.5), u_contourThickness + 0.5, pixelDist);
+            float halfW = 0.5 * u_contourThickness;
+            float lineIntensity = (1.0 - smoothstep(max(0.0, halfW - 0.5), halfW + 0.5, pixelDist)) * spacingFade;
             float contourLum = dot(lit, vec3(0.2126, 0.7152, 0.0722));
             vec3 contourInk = contourLum < 0.45 ? vec3(0.965, 0.976, 1.0) : vec3(0.025, 0.030, 0.055);
             lit = mix(lit, contourInk, lineIntensity * 0.88);
@@ -345,10 +347,12 @@ class SurfaceMeshStore {
                     float valDeriv = length(vec2(dFdx(v_contourValue), dFdy(v_contourValue)));
                     if (valDeriv > 1.0e-6) {
                         float safeInterval = max(uContourInterval, 1.0e-6);
+                        float spacingFade = 1.0 - smoothstep(0.22, 0.45, valDeriv / safeInterval);
                         float contourCoord = v_contourValue / safeInterval;
                         float distToContour = abs(contourCoord - floor(contourCoord + 0.5)) * safeInterval;
                         float pixelDist = distToContour / valDeriv;
-                        float lineIntensity = 1.0 - smoothstep(max(0.0, uContourThickness - 0.5), uContourThickness + 0.5, pixelDist);
+                        float halfW = 0.5 * uContourThickness;
+                        float lineIntensity = (1.0 - smoothstep(max(0.0, halfW - 0.5), halfW + 0.5, pixelDist)) * spacingFade;
                         float contourLum = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
                         vec3 contourInk = contourLum < 0.45 ? vec3(0.965, 0.976, 1.0) : vec3(0.025, 0.030, 0.055);
                         gl_FragColor.rgb = mix(gl_FragColor.rgb, contourInk, lineIntensity * 0.88);

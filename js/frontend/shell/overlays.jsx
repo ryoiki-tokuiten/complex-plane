@@ -1,6 +1,10 @@
 /** @jsxImportSource preact */
+import { state } from '../../store/state.js';
 import { Ui } from '../ui-element.jsx';
+import { useAppState } from '../ui-state.js';
 import { CheckboxControl, ContourControls, RangeControl } from '../components/ui-controls.jsx';
+import { gridDensityMax } from '../grid-density.js';
+import { requestDomainRedraw, requestUiRedraw } from '../../rendering/redraw-scheduler.js';
 import { domainGpu } from '../../rendering/domain-coloring.js';
 
 const DOMAIN_RANGES = [
@@ -15,7 +19,7 @@ const RIEMANN_RANGES = [
     ['riemann_surface_sheets_slider', 'Visible sheets', 'riemann_surface_sheets_value_display', '5', '1', '9', '2', 'Number of branch sheets rendered at once'],
     ['riemann_surface_branch_center_slider', 'Branch center k', 'riemann_surface_branch_center_value_display', '0', '-20', '20', '1', 'Shift the visible window across the branch family'],
     ['riemann_surface_height_scale_slider', 'Height scale', 'riemann_surface_height_scale_value_display', '1.00', '0.15', '2.5', '0.05', 'Vertical scale of the Riemann surface'],
-    ['riemann_surface_height_clip_slider', 'Height clip', 'riemann_surface_height_clip_value_display', '8.0', '0.5', '40', '0.5', 'Symmetric value range mapped into surface height']
+    ['riemann_surface_height_clip_slider', 'Height clip', 'riemann_surface_height_clip_value_display', '25.0', '0.5', '40', '0.5', 'Symmetric value range mapped into surface height']
 ];
 
 const MANIFOLD_OPTIONS = [
@@ -64,8 +68,8 @@ function DomainColoringControls() {
                     <label for="domain_res_scale_select" class="compact-text">Quality (SSAA)</label>
                     <Ui as="select" id="domain_res_scale_select" class="control-select" data-tooltip="Supersampling resolution scale for domain coloring">
                         <option value="1">1× Standard</option>
-                        <option value="1.5" selected>1.5× High</option>
-                        <option value="2">2× Ultra</option>
+                        <option value="1.5">1.5× High</option>
+                        <option value="2" selected>2× Ultra</option>
                         <option value="3">3× Extreme</option>
                     </Ui>
                 </div>
@@ -94,12 +98,13 @@ function ManifoldControls() {
                     {MANIFOLD_OPTIONS.map(([val, label]) => <option key={val} value={val} selected={val === 'sphere'}>{label}</option>)}
                 </Ui>
             </div>
-            <CheckboxControl id="enable_manifold_transformation_cb" label="Animate flat-to-manifold morph"
-                tooltip="Show continuous morph animation from flat plane into 3D manifold" />
+            <CheckboxControl id="enable_manifold_transformation_cb" label="Transformation animation"
+                tooltip="Animate flat-to-manifold transformation (uncheck to stop animation and view static manifold)" />
             <Ui as="div" id="manifold_surface_options_div" class="inspector-slider-stack">
                 <RangeControls controls={[
-                    ['manifold_surface_opacity_slider', 'Surface opacity', 'manifold_surface_opacity_value_display', '0.35', '0', '1', '0.05', 'Adjust opacity of the 3D surface mesh'],
-                    ['manifold_grid_opacity_slider', 'Wireframe opacity', 'manifold_grid_opacity_value_display', '0.25', '0', '1', '0.05', 'Adjust opacity of the manifold wireframe grid']
+                    ['manifold_surface_opacity_slider', 'Surface opacity', 'manifold_surface_opacity_value_display', '0.30', '0', '1', '0.02', 'Adjust opacity of the 3D manifold surface'],
+                    ['manifold_grid_opacity_slider', 'Wireframe opacity', 'manifold_grid_opacity_value_display', '0.25', '0', '1', '0.02', 'Adjust opacity of the intrinsic manifold coordinate grid'],
+                    ['manifold_surface_size_slider', 'Surface size', 'manifold_surface_size_value_display', '1.00', '0.5', '4', '0.1', 'Adjust the domain extent of the translucent manifold surface sheet']
                 ]} />
             </Ui>
         </Ui>
@@ -121,7 +126,7 @@ function RiemannSurfaceControls() {
             <div class="inspector-slider-stack">
                 <RangeControls controls={RIEMANN_RANGES} />
             </div>
-            <CheckboxControl id="riemann_surface_wireframe_cb" label="Surface grid" checked />
+            <CheckboxControl id="riemann_surface_wireframe_cb" label="Surface grid" />
             <ContourControls prefix="riemann_surface" checkboxTooltip="Overlay height level contour lines onto the surface" wrapSlider />
             <div class="riemann-surface-actions">
                 <Ui as="button" id="riemann_surface_reset_view_btn" type="button" class="inspector-action-btn">Reset 3D view</Ui>
@@ -152,6 +157,72 @@ function TaylorSeriesControls() {
     );
 }
 
+function ExtraControls() {
+    const density = useAppState('gridDensity') ?? 15;
+    const opacity = useAppState('backgroundGridOpacity') ?? 1.5;
+    const probeSize = useAppState('probeNeighborhoodSize') ?? 0.2;
+    const zoomControls = useAppState('canvasZoomControlsEnabled');
+
+    const sliderRow = (id, outputId, label, display, value, min, max, step, tooltip, onValue) => (
+        <div class="control-group range-control">
+            <label for={id} class="compact-text">
+                {label}
+                <output id={outputId}>{display}</output>
+            </label>
+            <div class="slider-container">
+                <input
+                    type="range"
+                    id={id}
+                    name={id}
+                    min={min}
+                    max={max}
+                    step={step}
+                    value={value}
+                    data-tooltip={tooltip}
+                    onInput={e => onValue(e.currentTarget.value)}
+                />
+            </div>
+        </div>
+    );
+
+    return (
+        <div id="extra_options_div" class="inspector-subpanel">
+            <div class="inspector-slider-stack">
+                {sliderRow('grid_density_slider', 'grid_density_value_display', 'Grid density', density,
+                    density, '5', String(gridDensityMax(state)), '1', 'Number of lines in the z-plane input grid',
+                    v => { state.gridDensity = parseInt(v, 10); requestDomainRedraw(true); })}
+                {sliderRow('background_grid_opacity_slider', 'background_grid_opacity_value_display', 'Background grid opacity', `${Math.round(opacity * 100)}%`,
+                    opacity, '0', '5', '0.05', 'Background grid opacity across all canvases',
+                    v => { state.backgroundGridOpacity = parseFloat(v); requestDomainRedraw(true); })}
+                {sliderRow('neighborhood_size_slider', 'neighborhood_size_value_display', 'Probe radius (r)', Number(probeSize).toFixed(2),
+                    probeSize, '0.05', '0.5', '0.01', 'Probe radius for local derivative estimation',
+                    v => { state.probeNeighborhoodSize = parseFloat(v); requestUiRedraw(); })}
+            </div>
+            <div class="plane-context-menu-divider" role="separator" />
+            <div class="inspector-check-stack">
+                <div class="control-group control-group-flush">
+                    <label for="enable_canvas_zoom_controls_cb" class="slider-label" data-tooltip="Show zoom controls on the bottom-right corner of canvases">
+                        <input
+                            type="checkbox"
+                            id="enable_canvas_zoom_controls_cb"
+                            checked={Boolean(zoomControls)}
+                            onChange={e => {
+                                const checked = e.currentTarget.checked;
+                                state.canvasZoomControlsEnabled = checked;
+                                if (typeof localStorage !== 'undefined') {
+                                    localStorage.setItem('complex_canvasZoomControlsEnabled', String(checked));
+                                }
+                            }}
+                        />
+                        <span class="custom-checkbox-visual" />
+                        On-canvas zoom buttons (+ / −)
+                    </label>
+                </div>
+            </div>
+        </div>
+    );
+}
+
 export function Overlays({ contextPanel = '' }) {
     return (
         <>
@@ -160,6 +231,7 @@ export function Overlays({ contextPanel = '' }) {
             {contextPanel === 'manifold' && <Ui as="div" id="manifold_context_panel"><ManifoldControls /></Ui>}
             {contextPanel === 'riemann' && <Ui as="div" id="riemann_surface_context_panel"><RiemannSurfaceControls /></Ui>}
             {contextPanel === 'taylor' && <Ui as="div" id="taylor_context_panel"><TaylorSeriesControls /></Ui>}
+            {contextPanel === 'extra' && <Ui as="div" id="extra_context_panel"><ExtraControls /></Ui>}
             {!contextPanel && (
                 <>
                     <Ui as="div" id="dynamic_plotting_root" />

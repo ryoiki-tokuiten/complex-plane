@@ -19,6 +19,7 @@
 /* Function Keypad (17 built-ins) */
 .function-button-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .function-button-grid--two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.fn-key-btn--wide { grid-column: 1 / -1; }
 .fn-key-btn, .function-button-grid > button { height: 28px; min-height: 28px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--border-color); background-color: var(--surface-subtle); color: var(--text-secondary-color); font-family: var(--font-mono-stack); font-size: 12px; font-weight: 400; line-height: 26px; display: block; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fn-key-btn sup, .function-button-grid > button sup { font-size: 9px; line-height: 0; vertical-align: super; }
 .fn-key-btn sub, .function-button-grid > button sub { font-size: 9px; line-height: 0; vertical-align: sub; }

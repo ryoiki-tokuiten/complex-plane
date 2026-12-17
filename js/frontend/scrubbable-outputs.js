@@ -1,3 +1,5 @@
+import { clampContourInterval, sliderFromContourInterval } from './contour-scale.js';
+
 const nativeValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
 let initialized = false;
 
@@ -41,11 +43,14 @@ function commitSliderValue(slider, rawValue) {
 
 function openInlineEditor(output, slider) {
     if (output.dataset.scrubEditing === '1') return;
-    const isPercent = output.textContent.trim().endsWith('%') && sliderSpec(slider).max <= 10;
+    const isContourLog = slider.dataset.scale === 'contour-log';
+    const isPercent = !isContourLog && output.textContent.trim().endsWith('%') && sliderSpec(slider).max <= 10;
     const current = parseFloat(slider.value);
-    const initial = Number.isFinite(current)
-        ? (isPercent ? String(Math.round(current * 100)) : String(Number(current.toFixed(sliderSpec(slider).decimals))))
-        : '';
+    const initial = isContourLog
+        ? output.textContent.trim()
+        : Number.isFinite(current)
+            ? (isPercent ? String(Math.round(current * 100)) : String(Number(current.toFixed(sliderSpec(slider).decimals))))
+            : '';
 
     const rect = output.getBoundingClientRect();
     const input = document.createElement('input');
@@ -67,7 +72,13 @@ function openInlineEditor(output, slider) {
         if (save) {
             const rawText = input.value.trim().replace(/%$/, '');
             const parsed = Number(rawText);
-            if (Number.isFinite(parsed)) {
+            if (isContourLog) {
+                if (Number.isFinite(parsed) && parsed > 0) {
+                    const exact = clampContourInterval(parsed);
+                    slider.dataset.exactValue = String(exact);
+                    commitSliderValue(slider, sliderFromContourInterval(exact));
+                }
+            } else if (Number.isFinite(parsed)) {
                 commitSliderValue(slider, isPercent ? parsed / 100 : parsed);
             }
         }

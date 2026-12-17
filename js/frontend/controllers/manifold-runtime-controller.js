@@ -14,7 +14,10 @@ const RUNTIME_KEYS = new Set([
     'gridDensity', 'gridParameters', 'a0', 'b0', 'circleR',
     'arbitraryShapeMode', 'arbitraryShapeExpression', 'arbitraryShapeTMin',
     'arbitraryShapeTMax', 'arbitraryShapeClosed', 'arbitraryShapePoints',
-    'gridColor1', 'gridColor2', 'mediaSize', 'mediaAspectRatio', 'mediaVersion',
+    'gridColor1', 'gridColor2', 'themeId',
+    'mediaSize', 'mediaAspectRatio', 'mediaVersion', 'mediaOpacity',
+    'probeActive', 'probeZ', 'progressiveIterationStep', 'dynamicPlotting',
+    'manifoldSurfaceOpacity', 'manifoldGridOpacity', 'manifoldSurfaceSize',
     ...MAP_RUNTIME_STATE_KEYS
 ]);
 

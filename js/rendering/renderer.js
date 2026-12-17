@@ -12,6 +12,7 @@ import { getActiveMediaRaster, isMediaInputShape } from '../utils/raster-media.j
 import { drawLaplaceWindingVisualization, drawLaplaceTimeDomain } from './draw-laplace-panels.js';
 import { getLaplaceFrameData } from '../analysis/laplace-transform.js';
 import { ThreeManifoldsRenderer } from './3d-manifolds-renderer.js';
+import { syncManifoldRenderers } from './manifold-transformation-animation.js';
 import { queryComputeChannel, cancelComputeChannel } from '../native/compute-scheduler.js';
 import { generateCurrentInputShapePointSets, buildInputShapeGeometryConfig, isFoldableInputShape } from './shape-generators.js';
 import { drawGraphSelectionOverlay, filterGraphFullGridPointSets } from './transformation-graph.js';
@@ -45,7 +46,7 @@ const PLANAR_KEYS = [
     'graphFullGridEnabled', 'graphGridFamily', 'graphLayerLockEnabled', 'graphSelectedShape',
     'graphSelectedLineIndex', 'gridColor1', 'gridColor2', 'videoProcessingFps'
 ];
-const DOMAIN_KEYS = ['domainPalette', 'domainBrightness', 'domainContrast', 'domainSaturation', 'domainLightnessCycles'];
+const DOMAIN_KEYS = ['domainPalette', 'domainBrightness', 'domainContrast', 'domainSaturation', 'domainLightnessCycles', 'domainShowModulus', 'domainShowPhase'];
 const FLOW_KEYS = [
     'vectorFieldScale', 'vectorArrowThickness', 'vectorArrowHeadSize',
     'streamlineStepSize', 'streamlineMaxLength', 'streamlineThickness', 'streamlineSeedDensityFactor'
@@ -469,7 +470,7 @@ export function drawWPlaneContent(options = {}) {
         }
 
         hideRiemannSurface(canvas);
-        if (state.manifoldTransformationEnabled || state.manifold3dViewEnabled) { stopThree(); return; }
+        if (state.manifoldTransformationEnabled || state.manifold3dViewEnabled) { stopThree(); syncManifoldRenderers(); return; }
         if (state.foldSurface3dEnabled && (isMediaInputShape(state.currentInputShape) || isFoldableInputShape(state.currentInputShape))) {
             renderFoldSurface(threeContainer, params, map);
             return;

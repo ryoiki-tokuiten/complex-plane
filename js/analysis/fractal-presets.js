@@ -55,6 +55,23 @@ const FRACTAL_PRESETS = Object.freeze({
             term(complex(2 / 3), [factor('polynomial')]),
             term(complex(1 / 3), [factor('polynomial', { power: 2, reciprocal: true })])
         ])
+    }),
+    tan_sec: Object.freeze({
+        label: 'tan(tan(...sec(z)))',
+        chainMode: 'recursion',
+        chainSeed: complex(0),
+        chainCount: 55,
+        orbitColoringMode: 'value',
+        currentInputShape: 'empty_grid',
+        domainPalette: 'arctic-frost',
+        polynomialN: 1,
+        polynomialCoeffs: Object.freeze([
+            complex(0),
+            complex(1)
+        ]),
+        algebraicChainingTerms: Object.freeze([
+            term(complex(1), [factor('tan', { chainedFunc: 'sec' })])
+        ])
     })
 });
 

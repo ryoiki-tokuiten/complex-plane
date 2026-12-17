@@ -1,9 +1,10 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { state, subscribeState } from '../store/state.js';
 import { requestUiRedraw } from './redraw-scheduler.js';
 import { clearThreeGroup, createMediaTexture, createThreeSceneHost } from './three-utils.js';
 import { requireFiniteNumber, isFiniteComplex } from '../utils/numeric-contracts.js';
-import { getManifold, DEFAULT_MANIFOLD_ID } from './manifold-registry.js';
+import { getManifold, DEFAULT_MANIFOLD_ID, MANIFOLD_IDS, MANIFOLD_MORPH_GLSL } from './manifold-registry.js';
 import { nativeMapOptions } from '../native/complex-engine.js';
 import { queryComputeChannel } from '../native/compute-scheduler.js';
 import { nativeOptionsForActiveMap } from '../native/map-runtime.js';
@@ -11,127 +12,27 @@ import { baseExpressionHasBranches } from '../analysis/riemann-surface.js';
 import { getMediaDisplayDimensions } from '../utils/raster-media.js';
 import { GpuFieldEvaluator, compileStateToUnifiedExpression } from './gpu-math-core.js';
 
-const CANONICAL_SURFACE_RES = 48;
+const CANONICAL_SURFACE_RES = 68;
+const CANONICAL_GRID_SAMPLES = 96;
 const RASTER_GPU_RES = 128;
 const RASTER_GPU_STRIDE = RASTER_GPU_RES + 1;
 
-const MANIFOLD_IDS = Object.freeze({
-    sphere: 0,
-    cylinder: 1,
-    torus: 2,
-    helicoid: 3,
-    catenoid: 4,
-    enneper: 5,
-    bonnet: 6,
-    klein_bottle: 7,
-    pseudosphere: 8,
-    scherk: 9
-});
+const IS_SOFTWARE_GL = (() => {
+    if (typeof document === 'undefined') return false;
+    try {
+        const gl = document.createElement('canvas').getContext('webgl2');
+        if (!gl) return true;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+        const gpu = String(gl.getParameter(param) || '');
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    } catch {
+        return false;
+    }
+})();
 
-const MANIFOLD_MORPH_GLSL = `
-const float M_PI = 3.14159265358979323846;
-
-vec3 evalBonnetPos(float u, float v, float thetaB) {
-    float us = u * 0.35;
-    float vs = clamp(v * 0.35, -3.0, 3.0);
-    float cb = cos(thetaB), sb = sin(thetaB);
-    float sh = sinh(vs), ch = cosh(vs), su = sin(us), cu = cos(us);
-    return vec3(
-        (cb * sh * su + sb * ch * cu) * 2.4,
-        (us * cb + vs * sb) * 2.4,
-        (-cb * sh * cu + sb * ch * su) * 2.4
-    );
-}
-
-vec3 manifoldProject(float u, float v, int id) {
-    if (id == 0) {
-        float r2 = u * u + v * v;
-        float d = r2 + 1.0;
-        return vec3((10.0 * u) / d, (10.0 * r2) / d, (10.0 * v) / d);
-    }
-    if (id == 1) {
-        return vec3(u, 2.8 * (1.0 - cos(v / 2.8)), 2.8 * sin(v / 2.8));
-    }
-    if (id == 2) {
-        float th = u / 1.8, ph = v / 4.5;
-        float rho = 4.5 + 1.8 * cos(th);
-        return vec3(rho * cos(ph), 1.8 * sin(th), rho * sin(ph));
-    }
-    if (id == 3) {
-        return vec3(u, 1.3 * atan(v, u), v);
-    }
-    if (id == 4) {
-        float vc = clamp(v * 0.5, -3.5, 3.5);
-        float ch = cosh(vc), ua = u * 0.5;
-        return vec3(2.0 * ch * cos(ua), vc * 2.0, 2.0 * ch * sin(ua));
-    }
-    if (id == 5) {
-        float us = u * 0.32, vs = v * 0.32;
-        return vec3(
-            (us - (us * us * us) / 3.0 + us * vs * vs) * 2.0,
-            (us * us - vs * vs) * 2.0,
-            (vs - (vs * vs * vs) / 3.0 + us * us * vs) * 2.0
-        );
-    }
-    if (id == 6) {
-        return evalBonnetPos(u, v, M_PI * 0.5);
-    }
-    if (id == 7) {
-        float h = u * 0.5, ch = cos(h), sh = sin(h), sv = sin(v), s2 = sin(2.0 * v);
-        float r = 4.0 + 1.6 * ch * sv - 1.6 * sh * s2;
-        return vec3(r * cos(u), 1.6 * sh * sv + 1.6 * ch * s2, r * sin(u));
-    }
-    if (id == 8) {
-        float vc = clamp(v * 0.6, -3.5, 3.5);
-        float sech = 1.0 / cosh(vc);
-        return vec3(3.0 * sech * cos(u), 3.0 * (vc - tanh(vc)), 3.0 * sech * sin(u));
-    }
-    // 9: scherk
-    float ratio = max(1e-4, abs(cos(0.5 * u))) / max(1e-4, abs(cos(0.5 * v)));
-    return vec3(u, clamp(2.0 * log(ratio), -6.5, 6.5), v);
-}
-
-vec3 manifoldMorph(float u, float v, int id, float t) {
-    if (t <= 0.0001) return vec3(u, 0.0, v);
-    if (t >= 0.9999) return manifoldProject(u, v, id);
-    float eased = 0.5 * (1.0 - cos(M_PI * t));
-    if (id == 0) {
-        float r = length(vec2(u, v));
-        float alpha = 2.0 * atan(r);
-        if (alpha < 0.0001) return vec3(u, 0.0, v);
-        float theta = atan(v, u);
-        float cur = eased * alpha;
-        float rt = (r / cur) * (1.0 - eased) + 5.0 * eased;
-        return vec3(rt * sin(cur) * cos(theta), rt * (1.0 - cos(cur)), rt * sin(cur) * sin(theta));
-    }
-    if (id == 1) {
-        float R = 2.8 / eased;
-        float a = v / R;
-        return vec3(u, R * (1.0 - cos(a)), R * sin(a));
-    }
-    if (id == 2) {
-        float r1 = min(eased * 1.8, 1.0);
-        float r2 = max((eased - 0.4) / 0.6, 0.0);
-        float R1 = 1.8 / max(0.001, r1);
-        float a1 = u / R1;
-        vec3 p1 = vec3(R1 * sin(a1), R1 * (1.0 - cos(a1)), v);
-        if (r2 <= 0.0001) return p1;
-        return mix(p1, manifoldProject(u, v, 2), r2);
-    }
-    if (id == 3) {
-        return vec3(u, eased * 1.3 * atan(v, u), v);
-    }
-    if (id == 6) {
-        vec3 p = evalBonnetPos(u, v, eased * (M_PI * 0.5));
-        return vec3(mix(u, p.x, eased), eased * p.y, mix(v, p.z, eased));
-    }
-    if (id == 9) {
-        return vec3(u, eased * manifoldProject(u, v, 9).y, v);
-    }
-    vec3 target = manifoldProject(u, v, id);
-    return vec3(mix(u, target.x, eased), eased * target.y, mix(v, target.z, eased));
-}
-`;
+export const isManifoldSoftwareGl = () => IS_SOFTWARE_GL;
 
 const RASTER_MANIFOLD_VS = `
 in vec2 a_gridIJ;
@@ -295,7 +196,6 @@ function createRasterGridGeometry(res) {
 }
 
 function createRasterBorderGeometry(res) {
-    // 4 perimeter edges as pairs of consecutive grid coordinates for LineSegments
     const segCount = res * 4;
     const positions = new Float32Array(segCount * 2 * 3);
     const gridIJ = new Float32Array(segCount * 2 * 2);
@@ -349,11 +249,20 @@ export class ThreeManifoldsRenderer {
         this.probePoint = null;
         this.animationHandle = null;
         this.renderDirty = true;
-        this.lastGeometryProgress = 0.0;
+        this.lastGeometryProgress = -1;
         this.activeMap = null;
         this.transformKey = null;
         this.currentManifoldId = state.selectedManifold || DEFAULT_MANIFOLD_ID;
         this.manifold = getManifold(this.currentManifoldId);
+        this.onCameraChange = options?.onCameraChange || null;
+        this._suppressCameraSync = false;
+        this._userHasOrbited = false;
+
+        this.canonicalSurfaceUVs = null;
+        this.canonicalGridUVs = null;
+        this.envTexture = null;
+        this._currentSurfaceSize = 0;
+
         this.rasterManifoldMesh = this.rasterManifoldSource = null;
         this.rasterBorderLines = null;
         this.rasterManifoldUniforms = null;
@@ -375,10 +284,14 @@ export class ThreeManifoldsRenderer {
         this.container.__threeManifoldsRenderer = this;
 
         this.unsubscribeOpacities = subscribeState(() => {
-            this.updateOpacities(this.lastGeometryProgress);
+            const progress = this.lastGeometryProgress < 0
+                ? (state.manifoldTransformationEnabled ? 0.0 : 1.0)
+                : this.lastGeometryProgress;
+            this.syncSurfaceSize(progress);
+            this.updateOpacities(progress);
             this.renderDirty = true;
             this.render();
-        }, ['manifoldSurfaceOpacity', 'manifoldGridOpacity']);
+        }, ['manifoldSurfaceOpacity', 'manifoldGridOpacity', 'manifoldSurfaceSize', 'themeId']);
     }
 
     #getFieldEvaluator() {
@@ -389,44 +302,124 @@ export class ThreeManifoldsRenderer {
     }
 
     #initScene() {
-        const aspect = this.container.clientWidth / this.container.clientHeight || 1;
+        const aspect = (this.container.clientWidth || 1) / (this.container.clientHeight || 1);
+        const initialCamPos = this.foldSurfaceMode === null ? this.manifold.cameraPosition : [12, 10, 16];
+        const initialCamTarget = this.foldSurfaceMode === null ? this.manifold.cameraTarget : [0, 2.0, 0];
+
         Object.assign(this, createThreeSceneHost(this.container, {
             cameraType: 'perspective',
-            cameraArgs: [45, aspect, 0.1, 1000],
-            cameraPosition: [12, 10, 16],
-            cameraTarget: [0, 2.0, 0],
-            fogDensity: 0.009,
-            maxPixelRatio: 2,
-            controlsOptions: { enableDamping: true, dampingFactor: 0.05 },
-            onControlsChange: () => { this.renderDirty = true; this.startAnimationLoop(); },
+            cameraArgs: [42, aspect, 0.1, 1000],
+            cameraPosition: initialCamPos,
+            cameraTarget: initialCamTarget,
+            fogDensity: 0.007,
+            rendererOptions: { antialias: !IS_SOFTWARE_GL, powerPreference: 'high-performance' },
+            maxPixelRatio: IS_SOFTWARE_GL ? 1 : 2,
+            toneMapping: THREE.ACESFilmicToneMapping,
+            toneMappingExposure: 1.12,
+            controlsOptions: {
+                enableDamping: !IS_SOFTWARE_GL,
+                dampingFactor: 0.07,
+                minDistance: 3.5,
+                maxDistance: 55
+            },
+            onControlsChange: () => {
+                this.renderDirty = true;
+                if (!this._suppressCameraSync) this.onCameraChange?.(this);
+                this.startAnimationLoop();
+            },
             onResize: () => { this.renderDirty = true; this.render(); }
         }));
-        this.renderer.setSize(this.container.clientWidth, this.container.clientHeight, false);
+        if (this.container.clientWidth > 0 && this.container.clientHeight > 0) {
+            this.renderer.setSize(this.container.clientWidth, this.container.clientHeight, false);
+        }
+        this.controls?.addEventListener?.('start', () => {
+            this._userHasOrbited = true;
+        });
+        if (this.foldSurfaceMode === null) {
+            this.frameManifold(this.manifold);
+        }
 
-        const dirLight = new THREE.DirectionalLight(0xffffff, 0.65);
-        dirLight.position.set(15, 25, 20);
-        const fillLight = new THREE.DirectionalLight(0xffffff, 0.35);
-        fillLight.position.set(-15, 10, -15);
-        this.scene.add(new THREE.AmbientLight(0xffffff, 0.85), dirLight, fillLight);
+        // Studio PBR environment reflection for crisp glass/ceramic manifold shading
+        try {
+            const pmrem = new THREE.PMREMGenerator(this.renderer);
+            this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+            this.scene.environment = this.envTexture;
+            pmrem.dispose();
+        } catch {
+            // Continue gracefully if environment generation is unavailable
+        }
 
-        this.staticGrid = new THREE.GridHelper(60, 48, 0x1e2030, 0x10121c);
-        this.staticGrid.position.y = -0.05;
+        // Warm/cool 3-point studio lighting rig
+        const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.95);
+        const keyLight = new THREE.DirectionalLight(0xfff4e6, 1.75);
+        keyLight.position.set(14, 22, 16);
+        const rimLight = new THREE.DirectionalLight(0x7dd3fc, 1.05);
+        rimLight.position.set(-16, 10, -14);
+        const underLight = new THREE.DirectionalLight(0xc084fc, 0.45);
+        underLight.position.set(4, -12, -8);
+        this.scene.add(hemiLight, keyLight, rimLight, underLight);
+
+        // Generous ground reference grid (positioned dynamically below each manifold so it never cuts through)
+        this.staticGrid = new THREE.GridHelper(64, 64, 0x262c42, 0x141826);
+        this.staticGrid.position.y = this.foldSurfaceMode === null ? -0.04 : -0.05;
+        this.staticGrid.material.transparent = true;
+        this.staticGrid.material.opacity = 0.65;
         this.scene.add(this.staticGrid);
 
-        this.surfaceMaterial = new THREE.MeshStandardMaterial({
-            color: 0x121420, vertexColors: false, roughness: 0.9, metalness: 0.05,
-            side: THREE.DoubleSide, transparent: true, opacity: 0.35, depthWrite: false,
-            polygonOffset: true, polygonOffsetFactor: 2.0, polygonOffsetUnits: 2.0
+        // Subtle flat-plane Re/Im anchor axes at Y = 0 (fades out gently as plane lifts into manifold)
+        const axisGeo = new THREE.BufferGeometry();
+        axisGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
+            -32, 0.002, 0, 32, 0.002, 0,
+            0, 0.002, -32, 0, 0.002, 32
+        ]), 3));
+        this.flatAxesMaterial = new THREE.LineBasicMaterial({
+            color: 0x64748b,
+            transparent: true,
+            opacity: 0.45,
+            depthWrite: false
         });
-        this.wireframeMaterial = new THREE.LineBasicMaterial({ color: 0x818cf8, transparent: true, opacity: 0.35, depthWrite: false });
+        this.flatAxesLines = new THREE.LineSegments(axisGeo, this.flatAxesMaterial);
+        this.flatAxesLines.renderOrder = 0;
+        this.scene.add(this.flatAxesLines);
+
+        // Morphing translucent neutral dark-slate surface + crisp cool-slate coordinate curves
+        this.surfaceMaterial = new THREE.MeshPhysicalMaterial({
+            color: 0x1e293b,
+            roughness: 0.34,
+            metalness: 0.08,
+            clearcoat: 0.45,
+            clearcoatRoughness: 0.22,
+            envMapIntensity: 0.65,
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.30,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: 2.0,
+            polygonOffsetUnits: 2.0
+        });
+        this.wireframeMaterial = new THREE.LineBasicMaterial({
+            color: 0x64748b,
+            transparent: true,
+            opacity: 0.25,
+            depthWrite: false
+        });
         this.surfaceMesh = new THREE.Mesh(new THREE.BufferGeometry(), this.surfaceMaterial);
         this.surfaceMesh.renderOrder = 1;
-        this.surfaceMesh.visible = false;
+        this.surfaceMesh.frustumCulled = false;
         this.wireframeMesh = new THREE.LineSegments(new THREE.BufferGeometry(), this.wireframeMaterial);
         this.wireframeMesh.renderOrder = 2;
-        this.wireframeMesh.visible = false;
+        this.wireframeMesh.frustumCulled = false;
         this.scene.add(this.surfaceMesh, this.wireframeMesh);
-        if (this.foldSurfaceMode === null) this.rebuildCanonicalManifoldSurface();
+
+        if (this.foldSurfaceMode === null) {
+            this.rebuildCanonicalManifoldTopology();
+            this.#updateCanonicalManifoldAtProgress(state.manifoldTransformationEnabled ? 0.0 : 1.0);
+        } else {
+            this.surfaceMesh.visible = false;
+            this.wireframeMesh.visible = false;
+            this.flatAxesLines.visible = false;
+        }
 
         const addGroup = (renderOrder = 0, visible = true) => {
             const group = new THREE.Group();
@@ -441,67 +434,218 @@ export class ThreeManifoldsRenderer {
         this.gridFoldSurfaceGroup = addGroup(0, false);
         this.foldPreimageGroup = addGroup(50, false);
         this.foldPreimageKey = '';
-        this.markersGroup = addGroup(0, false);
+        this.markersGroup = addGroup(8, false);
 
-        this.activeMarker = new THREE.Mesh(new THREE.SphereGeometry(0.32, 32, 32), new THREE.MeshBasicMaterial({ color: 0xf43f5e }));
-        this.targetMarker = new THREE.Mesh(new THREE.SphereGeometry(0.28, 32, 32), new THREE.MeshBasicMaterial({ color: 0x818cf8 }));
+        this.activeMarker = new THREE.Mesh(
+            new THREE.SphereGeometry(0.22, 24, 24),
+            new THREE.MeshStandardMaterial({ color: 0xf43f5e, emissive: 0xf43f5e, emissiveIntensity: 0.45, roughness: 0.2 })
+        );
+        this.targetMarker = new THREE.Mesh(
+            new THREE.SphereGeometry(0.16, 20, 20),
+            new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 0.35, roughness: 0.25 })
+        );
         this.projectionRay = new THREE.Line(
             new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
-            new THREE.LineDashedMaterial({ color: 0xfcd34d, dashSize: 0.35, gapSize: 0.2, linewidth: 2, transparent: true, opacity: 0.8 })
+            new THREE.LineDashedMaterial({ color: 0xfcd34d, dashSize: 0.28, gapSize: 0.16, transparent: true, opacity: 0.78 })
         );
         this.projectionRay.computeLineDistances();
         this.markersGroup.add(this.activeMarker, this.targetMarker, this.projectionRay);
     }
 
+    getCameraState() {
+        return {
+            position: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+            target: [this.controls.target.x, this.controls.target.y, this.controls.target.z]
+        };
+    }
+
+    applyCameraState(camState) {
+        if (!camState || !this.camera || !this.controls) return;
+        this._suppressCameraSync = true;
+        this.camera.position.set(camState.position[0], camState.position[1], camState.position[2]);
+        this.controls.target.set(camState.target[0], camState.target[1], camState.target[2]);
+        this.controls.update();
+        this._suppressCameraSync = false;
+        this.renderDirty = true;
+        this.render();
+    }
+
+    frameManifold(manifold = this.manifold) {
+        if (!manifold || !this.camera || !this.controls || this.foldSurfaceMode !== null) return;
+        this._suppressCameraSync = true;
+        this._userHasOrbited = false;
+        const w = this.container?.clientWidth || 0;
+        const h = this.container?.clientHeight || 0;
+        const aspect = (w > 1 && h > 1) ? (w / h) : (this.camera.aspect || 1);
+        const aspectScale = aspect < 1 ? (1 / Math.max(0.56, aspect)) : 1;
+        const [px, py, pz] = manifold.cameraPosition;
+        const [tx, ty, tz] = manifold.cameraTarget;
+        const dx = px - tx;
+        const dy = py - ty;
+        const dz = pz - tz;
+        // Nudge look target slightly downward when transformation HUD is visible so sculpture floats clear above it
+        const hudShiftY = state.manifoldTransformationEnabled ? -0.55 : 0;
+        this.camera.position.set(
+            tx + dx * aspectScale,
+            ty + hudShiftY + dy * aspectScale,
+            tz + dz * aspectScale
+        );
+        this.controls.target.set(tx, ty + hudShiftY, tz);
+        this.controls.update();
+        this._suppressCameraSync = false;
+        this.renderDirty = true;
+    }
+
+    syncSurfaceSize(progress = this.lastGeometryProgress) {
+        if (this.foldSurfaceMode !== null || !this.manifold) return;
+        const raw = Number(state.manifoldSurfaceSize);
+        const nextScale = Math.max(0.5, Math.min(4.0, Number.isFinite(raw) ? raw : 1.0));
+        if (Math.abs((this._currentSurfaceSize || 0) - nextScale) < 1e-4) return;
+        this.rebuildCanonicalManifoldTopology(nextScale);
+        const p = Number.isFinite(progress) && progress >= 0
+            ? progress
+            : (state.manifoldTransformationEnabled ? 0.0 : 1.0);
+        this.#updateCanonicalManifoldAtProgress(p);
+        if (this.controls) {
+            this.controls.maxDistance = Math.max(60, 40 * nextScale);
+        }
+        this.renderDirty = true;
+    }
+
     updateOpacities(progress = 1.0) {
         if (this.foldSurfaceMode !== null) return;
-        const surfOp = typeof state.manifoldSurfaceOpacity === 'number' ? state.manifoldSurfaceOpacity : 0.35;
+        const surfOp = typeof state.manifoldSurfaceOpacity === 'number' ? state.manifoldSurfaceOpacity : 0.30;
         const gridOp = typeof state.manifoldGridOpacity === 'number' ? state.manifoldGridOpacity : 0.25;
-        const show = !state.manifoldTransformationEnabled || progress >= 0.995;
 
-        this.surfaceMaterial.vertexColors = false;
-        this.surfaceMaterial.color.setHex(0x121420);
         this.surfaceMaterial.opacity = surfOp;
-        this.surfaceMesh.visible = show && surfOp > 0.001;
+        this.surfaceMesh.visible = surfOp > 0.001;
         this.wireframeMaterial.opacity = gridOp;
-        this.wireframeMesh.visible = show && gridOp > 0.001;
+        this.wireframeMesh.visible = gridOp > 0.001;
+        this.flatAxesLines.visible = true;
+        this.flatAxesMaterial.opacity = Math.max(0.06, 0.45 * (1 - progress * 0.85));
+
         if (this.rasterManifoldUniforms) {
             this.rasterManifoldUniforms.u_opacity.value = Math.max(0.05, state.mediaOpacity);
         }
         this.renderDirty = true;
     }
 
-    rebuildCanonicalManifoldSurface() {
+    /**
+     * Precomputes canonical surface mesh topology and intrinsic (u, v) parametric grid curves
+     * once per manifold preset or surface size change.
+     */
+    rebuildCanonicalManifoldTopology(scaleOverride = undefined) {
         if (!this.manifold) return;
-        let geometry;
-        if (this.currentManifoldId === 'sphere') {
-            geometry = new THREE.SphereGeometry(5.0, 64, 48);
-            geometry.translate(0, 5.0, 0);
-        } else {
-            const size = CANONICAL_SURFACE_RES;
-            const positions = new Float32Array(size * size * 3);
-            const indices = [];
-            for (let i = 0; i < size; i++) {
-                for (let j = 0; j < size; j++) {
-                    const pt = this.manifold.getDomainPoint(i / (size - 1), j / (size - 1));
-                    writePoint3(positions, i * size + j, this.manifold.project(pt.re, pt.im));
-                }
+        const rawScale = scaleOverride !== undefined ? scaleOverride : Number(state.manifoldSurfaceSize);
+        const surfaceScale = Math.max(0.5, Math.min(4.0, Number.isFinite(rawScale) ? rawScale : 1.0));
+        this._currentSurfaceSize = surfaceScale;
+
+        const resU = Math.max(this.manifold.surfaceResU || CANONICAL_SURFACE_RES, CANONICAL_SURFACE_RES);
+        const resV = Math.max(this.manifold.surfaceResV || CANONICAL_SURFACE_RES, CANONICAL_SURFACE_RES);
+        const vCount = resU * resV;
+
+        const domainUVs = new Float32Array(vCount * 2);
+        const positions = new Float32Array(vCount * 3);
+
+        for (let i = 0; i < resU; i++) {
+            const uNorm = i / (resU - 1);
+            for (let j = 0; j < resV; j++) {
+                const vNorm = j / (resV - 1);
+                const idx = i * resV + j;
+                const pt = this.manifold.getDomainPoint(uNorm, vNorm, surfaceScale);
+                domainUVs[idx * 2] = pt.re;
+                domainUVs[idx * 2 + 1] = pt.im;
             }
-            for (let i = 0; i < size - 1; i++) {
-                for (let j = 0; j < size - 1; j++) {
-                    const a = i * size + j, b = a + 1, c = a + size, d = c + 1;
-                    indices.push(a, b, d, a, d, c);
-                }
-            }
-            geometry = createPosGeometry(positions);
-            geometry.setIndex(indices);
-            geometry.computeVertexNormals();
         }
+
+        const indices = new Uint32Array((resU - 1) * (resV - 1) * 6);
+        let ptr = 0;
+        for (let i = 0; i < resU - 1; i++) {
+            for (let j = 0; j < resV - 1; j++) {
+                const a = i * resV + j;
+                const b = a + 1;
+                const c = a + resV;
+                const d = c + 1;
+                indices[ptr++] = a; indices[ptr++] = b; indices[ptr++] = d;
+                indices[ptr++] = a; indices[ptr++] = d; indices[ptr++] = c;
+            }
+        }
+
+        const surfGeom = new THREE.BufferGeometry();
+        surfGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        surfGeom.setIndex(new THREE.BufferAttribute(indices, 1));
+        surfGeom.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
+
         this.surfaceMesh.geometry.dispose();
-        this.surfaceMesh.geometry = geometry;
+        this.surfaceMesh.geometry = surfGeom;
+        this.canonicalSurfaceUVs = domainUVs;
+
+        // Clean intrinsic parametric coordinate curves (u-const & v-const), zero ugly triangle diagonals
+        const linesU = this.manifold.gridLinesU || 16;
+        const linesV = this.manifold.gridLinesV || 16;
+        const samples = CANONICAL_GRID_SAMPLES;
+        const segCount = (linesU + linesV) * (samples - 1);
+        const gridUVs = new Float32Array(segCount * 2 * 2);
+        const gridPositions = new Float32Array(segCount * 2 * 3);
+        let gPtr = 0;
+
+        for (let li = 0; li < linesU; li++) {
+            const uNorm = linesU > 1 ? li / (linesU - 1) : 0.5;
+            let prev = this.manifold.getDomainPoint(uNorm, 0, surfaceScale);
+            for (let s = 1; s < samples; s++) {
+                const next = this.manifold.getDomainPoint(uNorm, s / (samples - 1), surfaceScale);
+                gridUVs[gPtr++] = prev.re; gridUVs[gPtr++] = prev.im;
+                gridUVs[gPtr++] = next.re; gridUVs[gPtr++] = next.im;
+                prev = next;
+            }
+        }
+        for (let lj = 0; lj < linesV; lj++) {
+            const vNorm = linesV > 1 ? lj / (linesV - 1) : 0.5;
+            let prev = this.manifold.getDomainPoint(0, vNorm, surfaceScale);
+            for (let s = 1; s < samples; s++) {
+                const next = this.manifold.getDomainPoint(s / (samples - 1), vNorm, surfaceScale);
+                gridUVs[gPtr++] = prev.re; gridUVs[gPtr++] = prev.im;
+                gridUVs[gPtr++] = next.re; gridUVs[gPtr++] = next.im;
+                prev = next;
+            }
+        }
+
+        const wireGeom = new THREE.BufferGeometry();
+        wireGeom.setAttribute('position', new THREE.BufferAttribute(gridPositions, 3));
+        wireGeom.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
+
         this.wireframeMesh.geometry.dispose();
-        this.wireframeMesh.geometry = new THREE.WireframeGeometry(geometry);
-        this.updateOpacities(this.lastGeometryProgress);
+        this.wireframeMesh.geometry = wireGeom;
+        this.canonicalGridUVs = gridUVs;
+    }
+
+    #updateCanonicalManifoldAtProgress(progress) {
+        if (!this.manifold || !this.canonicalSurfaceUVs || !this.canonicalGridUVs) return;
+
+        // Smoothly morph canonical PBR surface vertices and recompute smooth normals
+        const surfPos = this.surfaceMesh.geometry.attributes.position.array;
+        const surfUVs = this.canonicalSurfaceUVs;
+        const vCount = surfUVs.length / 2;
+        for (let i = 0; i < vCount; i++) {
+            const pt = this.manifold.morph(surfUVs[i * 2], surfUVs[i * 2 + 1], progress);
+            writePoint3(surfPos, i, pt);
+        }
+        this.surfaceMesh.geometry.attributes.position.needsUpdate = true;
+        this.surfaceMesh.geometry.computeVertexNormals();
+
+        // Smoothly morph intrinsic (u, v) coordinate grid lines
+        const gridPos = this.wireframeMesh.geometry.attributes.position.array;
+        const gridUVs = this.canonicalGridUVs;
+        const gCount = gridUVs.length / 2;
+        for (let i = 0; i < gCount; i++) {
+            const pt = this.manifold.morph(gridUVs[i * 2], gridUVs[i * 2 + 1], progress);
+            writePoint3(gridPos, i, pt);
+        }
+        this.wireframeMesh.geometry.attributes.position.needsUpdate = true;
+
+        // Smoothly position ground reference grid below the morphing manifold
+        const s = progress * progress * (3 - 2 * progress);
+        this.staticGrid.position.y = -0.04 * (1 - s) + this.manifold.groundY * s;
     }
 
     #initInteraction() {
@@ -565,7 +709,7 @@ export class ThreeManifoldsRenderer {
         if (this.rasterBorderLines) this.rasterBorderLines.visible = false;
     }
 
-    setManifold(manifoldId) {
+    setManifold(manifoldId, { reframeCamera = false } = {}) {
         manifoldId = manifoldId || DEFAULT_MANIFOLD_ID;
         if (this.currentManifoldId === manifoldId && this.manifold) return false;
         this.currentManifoldId = manifoldId;
@@ -573,7 +717,13 @@ export class ThreeManifoldsRenderer {
         const mId = MANIFOLD_IDS[manifoldId] ?? 0;
         if (this.rasterManifoldUniforms) this.rasterManifoldUniforms.u_manifoldId.value = mId;
         if (this.rasterBorderUniforms) this.rasterBorderUniforms.u_manifoldId.value = mId;
-        this.rebuildCanonicalManifoldSurface();
+        if (this.foldSurfaceMode === null) {
+            this.rebuildCanonicalManifoldTopology();
+            const progress = this.lastGeometryProgress >= 0 ? this.lastGeometryProgress : (state.manifoldTransformationEnabled ? 0.0 : 1.0);
+            this.#updateCanonicalManifoldAtProgress(progress);
+            if (reframeCamera) this.frameManifold(this.manifold);
+            this.updateOpacities(progress);
+        }
         this.renderDirty = true;
         return true;
     }
@@ -587,17 +737,19 @@ export class ThreeManifoldsRenderer {
         this.rasterManifoldGroup.visible = !isFold;
         this.staticGrid.visible = true;
         this.linesGroup.visible = !isFold;
+        if (this.flatAxesLines) this.flatAxesLines.visible = !isFold;
         if (this.dragPlane) this.dragPlane.visible = !isFold;
         if (isFold) {
             this.clearManifoldGeometry();
             this.surfaceMesh.visible = this.wireframeMesh.visible = this.markersGroup.visible = false;
+            this.staticGrid.position.y = -0.05;
         } else {
             this.rasterSurfaceKey = this.gridFoldSurfaceKey = null;
             this.markersGroup.visible = Boolean(this.probePoint);
             this.foldPreimageGroup.visible = false;
             this.foldPreimageKey = '';
             this.setManifold(state.selectedManifold);
-            this.updateOpacities(this.lastGeometryProgress);
+            this.updateOpacities(this.lastGeometryProgress < 0 ? 0 : this.lastGeometryProgress);
         }
         if (changed) this.renderDirty = true;
         return changed;
@@ -737,7 +889,10 @@ export class ThreeManifoldsRenderer {
                 throw new Error(`Grid-fold point group ${i} has malformed native positions.`);
             }
             if (pts.color == null) throw new Error(`Grid-fold point group ${i} requires a color.`);
-            this.gridFoldSurfaceGroup.add(makePoints(pts.positions, { color: pts.color, size: 0.09 }));
+            const ptCount = pts.positions.length / 3;
+            const density = Math.max(1, Math.sqrt(Math.max(1, ptCount)) - 1);
+            const dotSize = Math.max(0.05, Math.min(0.26, 0.9 / Math.pow(density, 0.56)));
+            this.gridFoldSurfaceGroup.add(makePoints(pts.positions, { color: pts.color, size: dotSize }));
         });
         this.gridFoldSurfaceData = data;
         this.gridFoldHeightScale = nextHeightScale;
@@ -745,11 +900,7 @@ export class ThreeManifoldsRenderer {
         return true;
     }
 
-    #prepareManifoldBuild(progressOverride, label) {
-        this.setManifold(state.selectedManifold);
-        this.resize();
-        this.setManifoldMode();
-        this.clearManifoldGeometry();
+    #resolveProgress(progressOverride, label) {
         return requireFiniteNumber(
             progressOverride !== undefined
                 ? progressOverride
@@ -759,7 +910,9 @@ export class ThreeManifoldsRenderer {
     }
 
     #finishManifoldBuild(progress) {
+        this.#updateCanonicalManifoldAtProgress(progress);
         this.lastGeometryProgress = progress;
+        this.updateProbeGeometry();
         this.updateOpacities(progress);
         this.renderDirty = true;
         this.render();
@@ -846,7 +999,11 @@ export class ThreeManifoldsRenderer {
         const xMin = a0 - w / 2, xMax = a0 + w / 2, yMin = b0 - h / 2, yMax = b0 + h / 2;
         const mapW = this.planeType === 'w' && Boolean(this.activeMap);
 
-        const progress = this.#prepareManifoldBuild(progressOverride, 'Raster manifold progress');
+        this.setManifold(state.selectedManifold);
+        this.resize();
+        this.setManifoldMode();
+        this.clearManifoldGeometry();
+        const progress = this.#resolveProgress(progressOverride, 'Raster manifold progress');
         this.#ensureRasterManifoldObjects(source);
 
         const fieldKey = `${mapW ? this.activeMap.signature : 'identity'}|${xMin}|${yMin}|${xMax}|${yMax}`;
@@ -886,8 +1043,11 @@ export class ThreeManifoldsRenderer {
         this.#finishManifoldBuild(progress);
     }
 
-    buildGridFromPointSets(pointSets, progressOverride = undefined) {
+    buildGridFromPointSets(pointSets, progressOverride = undefined, extraKey = '') {
         if (!Array.isArray(pointSets)) throw new Error('Manifold point sets must be an array.');
+        this.setManifold(state.selectedManifold);
+        this.setManifoldMode();
+
         const mapOpts = this.planeType === 'w' && this.activeMap
             ? nativeOptionsForActiveMap(this.activeMap)
             : nativeMapOptions(state, { functionKey: 'identity', chainingEnabled: false, chainCount: 1 });
@@ -912,14 +1072,22 @@ export class ThreeManifoldsRenderer {
             hasBranchCuts: this.planeType === 'w' && (baseExpressionHasBranches(state) || state.currentFunction === 'power'),
             branchCutAngle: state.branchCutAngle
         };
-        const firstCurve = curveSets[0]?.points?.[0];
-        const lastCurve = curveSets[curveSets.length - 1]?.points?.at(-1);
+
         const key = [
-            this.planeType, this.currentManifoldId, this.activeMap?.signature || 'id',
-            curveSets.length, dotSets.length, firstCurve?.re, firstCurve?.im, lastCurve?.re, lastCurve?.im,
-            state.branchCutAngle
+            this.planeType,
+            this.currentManifoldId,
+            this.activeMap?.signature || 'id',
+            state.currentInputShape,
+            state.gridDensity,
+            state.gridColor1,
+            state.gridColor2,
+            curveSets.length,
+            dotSets.length,
+            state.branchCutAngle,
+            extraKey
         ].join('|');
         this._pendingGridKey = key;
+
         const res = queryComputeChannel(`manifolds-3d-${this.planeType}`, key, 'buildManifoldFrame', [{
             curves: curveSets.length ? curveOptions.curves : null,
             curveOptions,
@@ -927,16 +1095,27 @@ export class ThreeManifoldsRenderer {
             mapPoints: Boolean(this.planeType === 'w' && this.activeMap),
             mapOptions: mapOpts
         }], {
-            onReady: () => { if (this._pendingGridKey === key) this.buildGridFromPointSets(pointSets, progressOverride); }
+            onReady: () => {
+                if (this._pendingGridKey === key) {
+                    const liveProgress = state.manifoldTransformationEnabled
+                        ? (this.planeType === 'z' ? state.manifoldTransformationProgressZ : state.manifoldTransformationProgressW)
+                        : 1.0;
+                    this.buildGridFromPointSets(pointSets, liveProgress, extraKey);
+                }
+            }
         });
         if (!res.ready || !res.value) return;
 
-        const progress = this.#prepareManifoldBuild(progressOverride, 'Manifold morph progress');
+        // Swap geometry atomically only once worker data is ready (prevents flicker)
+        this.resize();
+        this.clearManifoldGeometry();
+        const progress = this.#resolveProgress(progressOverride, 'Manifold morph progress');
+
         const refinedCurves = res.value.curves || [];
         refinedCurves.forEach((pairs, idx) => {
             const ps = curveSets[idx];
             const color = new THREE.Color(ps.color || 0x818cf8);
-            const shared = { color, transparent: true, opacity: 0.95, depthWrite: false, depthTest: true };
+            const shared = { color, transparent: true, opacity: 0.96, depthWrite: false, depthTest: true };
             let segStart = 0;
             const flushSegment = segEnd => {
                 const count = (segEnd - segStart) / 2;
@@ -963,7 +1142,7 @@ export class ThreeManifoldsRenderer {
         const mappedDots = res.value.dots || [];
         dotSets.forEach((ps, idx) => {
             const color = new THREE.Color(ps.color || 0x818cf8);
-            const shared = { color, transparent: true, opacity: 0.95, depthWrite: false, depthTest: true };
+            const shared = { color, transparent: true, opacity: 0.96, depthWrite: false, depthTest: true };
             const validPts = (mappedDots[idx] || []).filter(isFiniteComplex);
             if (!validPts.length) return;
             const positions = new Float32Array(validPts.length * 3);
@@ -971,7 +1150,9 @@ export class ThreeManifoldsRenderer {
                 writePoint3(positions, k, this.manifold.morph(pt.re, pt.im, progress));
                 return { u: pt.re, v: pt.im };
             });
-            this.linesGroup.add(makePoints(positions, { ...shared, size: 0.12 }, { pointsData }));
+            const density = Math.max(1, Math.sqrt(Math.max(1, validPts.length)) - 1);
+            const dotSize = Math.max(0.06, Math.min(0.32, 1.0 / Math.pow(density, 0.56)));
+            this.linesGroup.add(makePoints(positions, { ...shared, size: dotSize }, { pointsData }));
         });
 
         this.#finishManifoldBuild(progress);
@@ -985,17 +1166,19 @@ export class ThreeManifoldsRenderer {
             if (changed) this.renderDirty = true;
             return changed;
         }
-        if (this.markersGroup.visible && this.probePoint?.re === probePoint.re && this.probePoint?.im === probePoint.im) return false;
+        const same = this.markersGroup.visible && this.probePoint?.re === probePoint.re && this.probePoint?.im === probePoint.im;
         this.markersGroup.visible = true;
         this.probePoint = { re: probePoint.re, im: probePoint.im };
         this.updateProbeGeometry();
-        this.renderDirty = true;
-        return true;
+        if (!same) this.renderDirty = true;
+        return !same;
     }
 
     updateProbeGeometry() {
-        if (!this.probePoint || !this.manifold) return;
-        const progress = this.planeType === 'z' ? state.manifoldTransformationProgressZ : state.manifoldTransformationProgressW;
+        if (!this.probePoint || !this.manifold || this.foldSurfaceMode !== null) return;
+        const progress = state.manifoldTransformationEnabled
+            ? (this.planeType === 'z' ? state.manifoldTransformationProgressZ : state.manifoldTransformationProgressW)
+            : 1.0;
         let uv = { u: this.probePoint.re, v: this.probePoint.im };
         if (this.planeType === 'w' && this.activeMap) {
             const pKey = `${this.activeMap.signature}|${this.probePoint.re}|${this.probePoint.im}`;
@@ -1020,23 +1203,25 @@ export class ThreeManifoldsRenderer {
         progress = requireFiniteNumber(progress, 'Manifold geometry progress');
         if (progress < 0 || progress > 1) throw new Error('Manifold progress must be between 0 and 1.');
         this.setManifold(state.selectedManifold);
-        const changed = this.lastGeometryProgress !== progress;
+        const changed = Math.abs(this.lastGeometryProgress - progress) > 1e-6;
         if (changed && this.manifold) {
+            this.#updateCanonicalManifoldAtProgress(progress);
             this.linesGroup.children.forEach(obj => {
                 const pts = obj.geometry?.userData?.pointsData;
                 if (!pts) return;
                 const pos = obj.geometry.attributes.position.array;
-                pts.forEach((pt, k) => writePoint3(pos, k, this.manifold.morph(pt.u, pt.v, progress)));
+                for (let k = 0; k < pts.length; k++) {
+                    writePoint3(pos, k, this.manifold.morph(pts[k].u, pts[k].v, progress));
+                }
                 obj.geometry.attributes.position.needsUpdate = true;
             });
-            // 0ms GPU uniform morph for raster manifolds (zero CPU vertex loop / computeVertexNormals)
             if (this.rasterManifoldUniforms) this.rasterManifoldUniforms.u_progress.value = progress;
             if (this.rasterBorderUniforms) this.rasterBorderUniforms.u_progress.value = progress;
+            this.lastGeometryProgress = progress;
             this.updateProbeGeometry();
             this.updateOpacities(progress);
             this.renderDirty = true;
         }
-        this.lastGeometryProgress = progress;
         return changed;
     }
 
@@ -1046,7 +1231,7 @@ export class ThreeManifoldsRenderer {
             this.animationHandle = null;
             const controlsChanged = Boolean(this.controls?.update?.());
             if (controlsChanged || this.renderDirty) this.render();
-            if (controlsChanged) this.startAnimationLoop();
+            if (controlsChanged && !IS_SOFTWARE_GL) this.startAnimationLoop();
         });
     }
 
@@ -1066,6 +1251,8 @@ export class ThreeManifoldsRenderer {
         this.unsubscribeOpacities?.();
         this.unsubscribeOpacities = null;
         if (this.onPointerUpClean) { window.removeEventListener('pointerup', this.onPointerUpClean); this.onPointerUpClean = null; }
+        this.envTexture?.dispose?.();
+        this.envTexture = null;
         this.fieldEvaluator?.dispose?.();
         this.fieldEvaluator = null;
         this.rasterGridGeom?.dispose?.();

@@ -2,7 +2,13 @@ import { signal } from '@preact/signals';
 import bendEngine from './bend_engine.mjs';
 import { state, context, subscribeState, zPlaneParams, getEffectiveChainCount } from '../store/state.js';
 import { DOMAIN_DYNAMICS_MAX_CHAIN_LENGTH } from '../constants/domain-dynamics.js';
-import { domainPalettes, getDomainPaletteStops } from '../constants/domain-palettes.js';
+import { domainPalettes } from '../constants/domain-palettes.js';
+import {
+    getClosedPaletteStops,
+    sampleCatmullRomStops,
+    buildPaletteLUTTexture,
+    getPaletteRowIndex
+} from './domain-palette-lut.js';
 import { BC_OP } from '../math/expression/gpu-bytecode.js';
 import { requireFiniteNumber } from '../utils/numeric-contracts.js';
 import { requestDomainRedraw } from './redraw-scheduler.js';
@@ -383,14 +389,14 @@ export function computeCertifiedPrecisionTier(planeParams, compiled, runtimeStat
 // resolve buffer retains the full canvas while the work textures rotate.
 export const DOMAIN_TEXTURE_LIMIT = Number(bendEngine.ssaa_effective_tex_cap());
 const MAX_FBO_TEXELS = (576 * 1024 * 1024) / (3 * 2 * 4 * 4);
-function computeWorkstationCanvasSizing(cssW, cssH, dprIn = 1, resScaleIn = 1.5, maxTex = DOMAIN_TEXTURE_LIMIT) {
+function computeWorkstationCanvasSizing(cssW, cssH, dprIn = 1, resScaleIn = 2, maxTex = DOMAIN_TEXTURE_LIMIT) {
     const safeCssW = Math.max(1, Math.floor(Number(cssW) || 1));
     const safeCssH = Math.max(1, Math.floor(Number(cssH) || 1));
     const dpr = Number.isFinite(dprIn) ? Math.max(1, Math.min(dprIn, 2)) : 1;
     const dispScale = Math.min(dpr, maxTex / Math.max(1, safeCssW, safeCssH));
     const dispW = Math.max(1, Math.round(safeCssW * dispScale));
     const dispH = Math.max(1, Math.round(safeCssH * dispScale));
-    const resScale = Number.isFinite(Number(resScaleIn)) && Number(resScaleIn) > 0 ? Number(resScaleIn) : 1.5;
+    const resScale = Number.isFinite(Number(resScaleIn)) && Number(resScaleIn) > 0 ? Number(resScaleIn) : 2;
     const sampleW = Math.max(1, Math.round(dispW * resScale));
     const sampleH = Math.max(1, Math.round(dispH * resScale));
 
@@ -443,7 +449,7 @@ export function computeWorkstationDispatchPlan(
     cssW,
     cssH,
     dprIn = 1,
-    resScaleIn = 1.5,
+    resScaleIn = 2,
     maxTex = DOMAIN_TEXTURE_LIMIT,
     opCostClass = 0,
     astWeight = 1,
@@ -459,76 +465,7 @@ export function computeWorkstationDispatchPlan(
 // ============================================================================
 // 4. WEBGL2 3-FBO + 120 FPS ADAPTIVE BEND 2 LIVE UI WORKSTATION CONTROLLER
 // ============================================================================
-function catmullRomSpline(p0, p1, p2, p3, t) {
-    const t2 = t * t;
-    const t3 = t2 * t;
-    return (
-        0.5 *
-        (2.0 * p1 +
-            (-p0 + p2) * t +
-            (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
-            (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
-    );
-}
-
-function getClosedPaletteStops(paletteId) {
-    const stops = getDomainPaletteStops(paletteId);
-    const last = stops[stops.length - 1];
-    return stops.length > 1 && stops[0][0] === last[0] && stops[0][1] === last[1] && stops[0][2] === last[2]
-        ? stops.slice(0, -1)
-        : stops;
-}
-
-function sampleCatmullRomStops(rgbs, normPhase) {
-    const N = rgbs.length;
-    const u = (((normPhase % 1.0) + 1.0) % 1.0) * N;
-    const i = Math.floor(u) % N;
-    const t = u - Math.floor(u);
-    const p0 = rgbs[(i - 1 + N) % N];
-    const p1 = rgbs[i];
-    const p2 = rgbs[(i + 1) % N];
-    const p3 = rgbs[(i + 2) % N];
-    return [
-        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[0], p1[0], p2[0], p3[0], t))),
-        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[1], p1[1], p2[1], p3[1], t))),
-        Math.max(0.0, Math.min(1.0, catmullRomSpline(p0[2], p1[2], p2[2], p3[2], t)))
-    ];
-}
-
-function buildPaletteLUTTexture(gl) {
-    const W = 1024;
-    const H = domainPalettes.length;
-    const data = new Float32Array(W * H * 4);
-
-    domainPalettes.forEach((p, row) => {
-        const rgbs = getClosedPaletteStops(p.id);
-        for (let x = 0; x < W; x++) {
-            const [r, g, b] = sampleCatmullRomStops(rgbs, x / W);
-            const idx = (row * W + x) * 4;
-            data[idx] = r;
-            data[idx + 1] = g;
-            data[idx + 2] = b;
-            data[idx + 3] = 1.0;
-        }
-    });
-
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    const hasLinearFloat = !!gl.getExtension('OES_texture_float_linear');
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, hasLinearFloat ? gl.LINEAR : gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, hasLinearFloat ? gl.LINEAR : gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, H, 0, gl.RGBA, gl.FLOAT, data);
-    return tex;
-}
-
-function getPaletteRowIndex(paletteId) {
-    const idx = domainPalettes.findIndex(p => p.id === paletteId);
-    return idx >= 0 ? idx : 0;
-}
-
-// Camera and recurrence helpers are imported from ../math/unified-camera.js and ./gpu-math-core.js
+// Camera, palette LUT, and recurrence helpers are imported from shared modules.
 
 // Workstation state driving the unified compute/display pipeline
 const workstationState = {
@@ -538,7 +475,7 @@ const workstationState = {
     chainCount: 1,
     showModulus: true,
     showPhase: false,
-    resScale: 1.5,
+    resScale: 2,
     brightness: 0.0,
     contrast: 1.0,
     saturation: 1.0
@@ -605,7 +542,7 @@ function syncWorkstationStateFromCore(w, runtimeState = state) {
     workstationState.resScale =
         Number.isFinite(Number(runtimeState.domainResScale)) && Number(runtimeState.domainResScale) > 0
             ? Number(runtimeState.domainResScale)
-            : 1.5;
+            : 2;
     workstationState.showModulus =
         runtimeState.domainShowModulus !== undefined
             ? Boolean(runtimeState.domainShowModulus)
@@ -1388,7 +1325,7 @@ function stepWorkstationFrame(w, pP = zPlaneParams, frameTs = null, fromSchedule
         : 1;
     const resScale = Number.isFinite(Number(state.domainResScale)) && Number(state.domainResScale) > 0
         ? Number(state.domainResScale)
-        : 1.5;
+        : 2;
     const sizing = w.sizing?.cssW === cssW && w.sizing.cssH === cssH && w.sizing.dpr === dpr && w.sizing.resScale === resScale
         ? w.sizing
         : computeWorkstationCanvasSizing(cssW, cssH, dpr, resScale, w.maxTex);

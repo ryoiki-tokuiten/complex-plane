@@ -168,28 +168,95 @@ const polyKey = (ps, zPts, p, win, tol) => {
     return `poly|${ps?.role || ''}|${zPts.length}|${first?.re}|${first?.im}|${mid?.re}|${mid?.im}|${last?.re}|${last?.im}|${p.scale.x}|${p.scale.y}|${win.visXMin}|${win.visXMax}|${win.visYMin}|${win.visYMax}|${tol}`;
 };
 
+function computeAdaptiveDotRadius(planeParams, dotCount) {
+    const inferredDensity = dotCount > 1 ? Math.max(1, Math.sqrt(dotCount) - 1) : 1;
+    const density = Math.max(1, Number(appState.gridDensity) || inferredDensity);
+    const minDim = Math.max(200, Math.min(planeParams?.width || 600, planeParams?.height || 600));
+    const cellSpacing = minDim / density;
+    const byDensity = 10.5 / Math.pow(density, 0.48);
+    const bySpacing = cellSpacing * 0.30;
+    return clamp(Math.min(byDensity, bySpacing), 0.65, 4.5);
+}
+
+function drawAdaptiveDotPairs(ctx, planeParams, pairs, color, isCanvasCoords) {
+    const count = pairs.length / 2;
+    const r = computeAdaptiveDotRadius(planeParams, count);
+    const maxX = (planeParams?.width || 4096) + r;
+    const maxY = (planeParams?.height || 4096) + r;
+    ctx.fillStyle = color;
+    if (r <= 1.05) {
+        const d = r * 2;
+        for (let k = 0; k < pairs.length; k += 2) {
+            const a = pairs[k], b = pairs[k + 1];
+            if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+            const x = isCanvasCoords ? a : mapToCanvasCoords(a, b, planeParams).x;
+            const y = isCanvasCoords ? b : mapToCanvasCoords(a, b, planeParams).y;
+            if (x < -r || x > maxX || y < -r || y > maxY) continue;
+            ctx.fillRect(x - r, y - r, d, d);
+        }
+        return;
+    }
+    let batch = 0;
+    ctx.beginPath();
+    for (let k = 0; k < pairs.length; k += 2) {
+        const a = pairs[k], b = pairs[k + 1];
+        if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+        const x = isCanvasCoords ? a : mapToCanvasCoords(a, b, planeParams).x;
+        const y = isCanvasCoords ? b : mapToCanvasCoords(a, b, planeParams).y;
+        if (x < -r || x > maxX || y < -r || y > maxY) continue;
+        ctx.moveTo(x + r, y);
+        ctx.arc(x, y, r, 0, TWO_PI);
+        if (++batch >= 1024) {
+            ctx.fill();
+            ctx.beginPath();
+            batch = 0;
+        }
+    }
+    if (batch > 0) ctx.fill();
+}
+
+function drawAdaptiveDotComplexPoints(ctx, planeParams, points, color) {
+    const r = computeAdaptiveDotRadius(planeParams, points.length);
+    const maxX = (planeParams?.width || 4096) + r;
+    const maxY = (planeParams?.height || 4096) + r;
+    ctx.fillStyle = color;
+    if (r <= 1.05) {
+        const d = r * 2;
+        for (const m of points) {
+            if (!isFiniteComplex(m)) continue;
+            const cp = mapToCanvasCoords(m.re, m.im, planeParams);
+            if (cp.x < -r || cp.x > maxX || cp.y < -r || cp.y > maxY) continue;
+            ctx.fillRect(cp.x - r, cp.y - r, d, d);
+        }
+        return;
+    }
+    let batch = 0;
+    ctx.beginPath();
+    for (const m of points) {
+        if (!isFiniteComplex(m)) continue;
+        const cp = mapToCanvasCoords(m.re, m.im, planeParams);
+        if (cp.x < -r || cp.x > maxX || cp.y < -r || cp.y > maxY) continue;
+        ctx.moveTo(cp.x + r, cp.y);
+        ctx.arc(cp.x, cp.y, r, 0, TWO_PI);
+        if (++batch >= 1024) {
+            ctx.fill();
+            ctx.beginPath();
+            batch = 0;
+        }
+    }
+    if (batch > 0) ctx.fill();
+}
+
 function drawCachedEntry(ctx, planeParams, entry, color, lineWidth) {
     if (!entry?.points || !entry.points.length) return;
     roundStroke(ctx, color, lineWidth);
     if (entry.kind === 'dots') {
-        ctx.fillStyle = color;
-        const r = Math.max(1.5, lineWidth * 0.75);
-        for (let k = 0; k < entry.points.length; k += 2) {
-            const re = entry.points[k], im = entry.points[k + 1];
-            if (!Number.isFinite(re) || !Number.isFinite(im)) continue;
-            const cp = mapToCanvasCoords(re, im, planeParams);
-            ctx.beginPath(); ctx.arc(cp.x, cp.y, r, 0, TWO_PI); ctx.fill();
-        }
+        drawAdaptiveDotPairs(ctx, planeParams, entry.points, color, false);
         return;
     }
     if (entry.kind === 'canvas') {
         if (entry.isDots) {
-            ctx.fillStyle = color;
-            const r = Math.max(1.5, lineWidth * 0.75);
-            for (let k = 0; k < entry.points.length; k += 2) {
-                if (!Number.isFinite(entry.points[k]) || !Number.isFinite(entry.points[k + 1])) continue;
-                ctx.beginPath(); ctx.arc(entry.points[k], entry.points[k + 1], r, 0, TWO_PI); ctx.fill();
-            }
+            drawAdaptiveDotPairs(ctx, planeParams, entry.points, color, true);
         } else {
             ctx.beginPath(); if (appendPairsToTarget(ctx, entry.points)) ctx.stroke();
         }
@@ -387,12 +454,7 @@ function drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, options = {}
             ctx.lineWidth = lw;
             if (ps.canvasPoints && zPlaneParams.preciseViewport) {
                 if (ps.role === 'grid-dots') {
-                    ctx.fillStyle = color;
-                    const r = Math.max(1.5, lw * 0.75);
-                    for (let k = 0; k < ps.canvasPoints.length; k += 2) {
-                        if (!Number.isFinite(ps.canvasPoints[k]) || !Number.isFinite(ps.canvasPoints[k + 1])) continue;
-                        ctx.beginPath(); ctx.arc(ps.canvasPoints[k], ps.canvasPoints[k + 1], r, 0, TWO_PI); ctx.fill();
-                    }
+                    drawAdaptiveDotPairs(ctx, planeParams, ps.canvasPoints, color, true);
                 } else {
                     ctx.strokeStyle = color;
                     ctx.beginPath(); if (appendPairsToTarget(ctx, ps.canvasPoints)) ctx.stroke();
@@ -401,13 +463,7 @@ function drawPointSetCollectionOnPlane(ctx, planeParams, pointSets, options = {}
             }
             if (!Array.isArray(ps.points)) continue;
             if (ps.role === 'grid-dots') {
-                ctx.fillStyle = color;
-                const r = Math.max(1.5, lw * 0.75);
-                for (const m of ps.points) {
-                    if (!isFiniteComplex(m)) continue;
-                    const cp = mapToCanvasCoords(m.re, m.im, planeParams);
-                    ctx.beginPath(); ctx.arc(cp.x, cp.y, r, 0, TWO_PI); ctx.fill();
-                }
+                drawAdaptiveDotComplexPoints(ctx, planeParams, ps.points, color);
             } else {
                 ctx.strokeStyle = color;
                 strokeComplexArrayOnPlane(ctx, planeParams, ps.points);
